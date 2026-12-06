@@ -1,0 +1,191 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 S=2 Expert-Deduplicated Super-Fused MoE Down-Proj + Combine + Shared Expert + HC Inject!
+// Handles BOTH token 0 and token 1 in ONE dispatch: any expert shared between s=0 and s=1 is loaded ONCE!
+// Preserves exact 0..7 reduction order for both tokens (100% bit-exact to qwen4_moe_down_fused.comp!).
+// Dispatch: (ceil(M / 4), 1, 1) = (512, 1, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;       // bf16 [2, 8, 512]
+    uint64_t w_addr;         // u32  [256, 2048, 64] (affine4 g=64)
+    uint64_t s_addr;         // bf16 [256, 2048, 8]
+    uint64_t b_addr;         // bf16 [256, 2048, 8]
+    uint64_t idx_addr;       // u32  [2, 8]
+    uint64_t rw_addr;        // f32  [2, 8]
+    uint64_t sh_out_addr;    // bf16 [2, 2048]
+    uint64_t sh_egate_addr;  // bf16 [2, 1]
+    uint64_t hc_inject_addr; // f32  [2, 4]
+    uint64_t hyper_addr;     // bf16 [2, 4, 2048] (RW!)
+    uint M;                  // 2048
+    uint K;                  // 512
+} p;
+
+shared uint  s_e[16];
+shared float s_rw[16];
+shared uint  s_uexp[16];
+shared int   s_uk0[16];
+shared int   s_uk1[16];
+shared uint  s_ncnt;
+shared float s_v1[4][8];
+
+float dot16_q4(Uvec4BufRO x_v4, uint xb, uvec2 pw, float sc, float bi) {
+    uvec4 xa = x_v4.v[xb + 0u];
+    uvec4 xb_v = x_v4.v[xb + 1u];
+
+    float x0  = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+    float x1  = uintBitsToFloat(xa.x & 0xFFFF0000u);
+    float x2  = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+    float x3  = uintBitsToFloat(xa.y & 0xFFFF0000u);
+    float x4  = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+    float x5  = uintBitsToFloat(xa.z & 0xFFFF0000u);
+    float x6  = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+    float x7  = uintBitsToFloat(xa.w & 0xFFFF0000u);
+    float x8  = uintBitsToFloat((xb_v.x & 0xFFFFu) << 16u);
+    float x9  = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
+    float x10 = uintBitsToFloat((xb_v.y & 0xFFFFu) << 16u);
+    float x11 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
+    float x12 = uintBitsToFloat((xb_v.z & 0xFFFFu) << 16u);
+    float x13 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
+    float x14 = uintBitsToFloat((xb_v.w & 0xFFFFu) << 16u);
+    float x15 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
+
+    float dot = x0  * float((pw.x >>  0u) & 0xFu) + x1  * float((pw.x >>  4u) & 0xFu)
+              + x2  * float((pw.x >>  8u) & 0xFu) + x3  * float((pw.x >> 12u) & 0xFu)
+              + x4  * float((pw.x >> 16u) & 0xFu) + x5  * float((pw.x >> 20u) & 0xFu)
+              + x6  * float((pw.x >> 24u) & 0xFu) + x7  * float((pw.x >> 28u) & 0xFu)
+              + x8  * float((pw.y >>  0u) & 0xFu) + x9  * float((pw.y >>  4u) & 0xFu)
+              + x10 * float((pw.y >>  8u) & 0xFu) + x11 * float((pw.y >> 12u) & 0xFu)
+              + x12 * float((pw.y >> 16u) & 0xFu) + x13 * float((pw.y >> 20u) & 0xFu)
+              + x14 * float((pw.y >> 24u) & 0xFu) + x15 * float((pw.y >> 28u) & 0xFu);
+    float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
+               + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+    return subgroupAdd(fma(dot, sc, xsum * bi));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 16u) {
+        s_e[tid] = UintBufRO(p.idx_addr).v[tid];
+        s_rw[tid] = F32BufRO(p.rw_addr).v[tid];
+    }
+    barrier();
+    // Build compact deduplicated unique-expert list [0..s_ncnt-1] once per WG for pipelined PCIe prefetch!
+    if (tid == 0u) {
+        uint done1 = 0u;
+        uint cnt = 0u;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint e = s_e[k];
+            int p1 = -1;
+            for (uint k2 = 0u; k2 < 8u; ++k2) {
+                if (s_e[8u + k2] == e) {
+                    p1 = int(k2);
+                    done1 |= (1u << k2);
+                    break;
+                }
+            }
+            s_uexp[cnt] = e;
+            s_uk0[cnt] = int(k);
+            s_uk1[cnt] = p1;
+            cnt += 1u;
+        }
+        for (uint k2 = 0u; k2 < 8u; ++k2) {
+            if ((done1 & (1u << k2)) == 0u) {
+                s_uexp[cnt] = s_e[8u + k2];
+                s_uk0[cnt] = -1;
+                s_uk1[cnt] = int(k2);
+                cnt += 1u;
+            }
+        }
+        s_ncnt = cnt;
+    }
+    barrier();
+
+    uint sg = gl_SubgroupID;
+    uint m = gl_WorkGroupID.x * 4u + sg;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;   // 64 uvec4/row
+    uint gpr = p.K >> 6u;   // 8 groups/row
+    uint g = lane >> 2u;    // 0..7
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+
+    float routed_acc0 = 0.0;
+    uint n_uniq = s_ncnt;
+
+    // 1-step software-pipelined PCIe prefetch across all unique experts!
+    uint row_cur = s_uexp[0u] * p.M + m;
+    uvec2 pw_cur = w_v2.v[row_cur * 32u + lane];
+    float sc_cur = bf16_to_f32(s_b.v[row_cur * gpr + g]);
+    float bi_cur = bf16_to_f32(b_b.v[row_cur * gpr + g]);
+
+    for (uint i = 0u; i < n_uniq; ++i) {
+        uvec2 pw = pw_cur;
+        float sc = sc_cur;
+        float bi = bi_cur;
+
+        if (i + 1u < n_uniq) {
+            uint row_nxt = s_uexp[i + 1u] * p.M + m;
+            pw_cur = w_v2.v[row_nxt * 32u + lane];
+            sc_cur = bf16_to_f32(s_b.v[row_nxt * gpr + g]);
+            bi_cur = bf16_to_f32(b_b.v[row_nxt * gpr + g]);
+        }
+
+        int k0 = s_uk0[i];
+        int k1 = s_uk1[i];
+        if (k0 >= 0) {
+            float val0 = dot16_q4(x_v4, uint(k0) * wpr + lane * 2u, pw, sc, bi);
+            if (lane == 0u) {
+                routed_acc0 = fma(bf16_to_f32(f32_to_bf16(val0)), s_rw[uint(k0)], routed_acc0);
+            }
+        }
+        if (k1 >= 0) {
+            float val1 = dot16_q4(x_v4, (8u + uint(k1)) * wpr + lane * 2u, pw, sc, bi);
+            if (lane == 0u) s_v1[sg][uint(k1)] = val1;
+        }
+    }
+
+    if (lane == 0u) {
+        float routed_acc1 = 0.0;
+        for (uint k2 = 0u; k2 < 8u; ++k2) {
+            routed_acc1 = fma(bf16_to_f32(f32_to_bf16(s_v1[sg][k2])), s_rw[8u + k2], routed_acc1);
+        }
+
+        U16BufRO sh_out = U16BufRO(p.sh_out_addr);
+        U16BufRO sh_eg = U16BufRO(p.sh_egate_addr);
+        F32BufRO inj = F32BufRO(p.hc_inject_addr);
+        U16BufRW hyp = U16BufRW(p.hyper_addr);
+
+        // Token 0 combine + HC inject
+        {
+            float routed = bf16_to_f32(f32_to_bf16(routed_acc0));
+            float sg_logit = bf16_to_f32(sh_eg.v[0u]);
+            float sg_w = 1.0 / (1.0 + exp(-sg_logit));
+            float sh_val = bf16_to_f32(sh_out.v[m]);
+            float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg_w, sh_val, routed)));
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[c * p.M + m]);
+                hyp.v[c * p.M + m] = f32_to_bf16(fma(mlp_out, inj.v[c], hv));
+            }
+        }
+        // Token 1 combine + HC inject
+        {
+            float routed = bf16_to_f32(f32_to_bf16(routed_acc1));
+            float sg_logit = bf16_to_f32(sh_eg.v[1u]);
+            float sg_w = 1.0 / (1.0 + exp(-sg_logit));
+            float sh_val = bf16_to_f32(sh_out.v[p.M + m]);
+            float mlp_out = bf16_to_f32(f32_to_bf16(fma(sg_w, sh_val, routed)));
+            uint h_base = 4u * p.M + m;
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[h_base + c * p.M]);
+                hyp.v[h_base + c * p.M] = f32_to_bf16(fma(mlp_out, inj.v[4u + c], hv));
+            }
+        }
+    }
+}

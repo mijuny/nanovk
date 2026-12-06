@@ -48,24 +48,31 @@ void main() {
     U16BufRO us = U16BufRO(p.us_addr);
     U16BufRO ub = U16BufRO(p.ub_addr);
 
-    // 1 group (64 elements = 8 u32 = 2 uvec4) per lane! Loads sc/bi ONCE and uses 128-bit uvec4 weight loads!
-    float sc_g = bf16_to_f32(gs.v[g_base + lane]);
-    float bi_g = bf16_to_f32(gb.v[g_base + lane]);
-    float sc_u = bf16_to_f32(us.v[g_base + lane]);
-    float bi_u = bf16_to_f32(ub.v[g_base + lane]);
+    // Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128, zero stride-2 sector waste!):
+    // Each uvec4 holds 32 4-bit weights (half a group), so g0 = lane >> 1 (0..15), g1 = 16 + g0 (16..31).
+    uint g0 = lane >> 1u;
+    uint g1 = 16u + g0;
+    float sc_g0 = bf16_to_f32(gs.v[g_base + g0]);
+    float bi_g0 = bf16_to_f32(gb.v[g_base + g0]);
+    float sc_g1 = bf16_to_f32(gs.v[g_base + g1]);
+    float bi_g1 = bf16_to_f32(gb.v[g_base + g1]);
+    float sc_u0 = bf16_to_f32(us.v[g_base + g0]);
+    float bi_u0 = bf16_to_f32(ub.v[g_base + g0]);
+    float sc_u1 = bf16_to_f32(us.v[g_base + g1]);
+    float bi_u1 = bf16_to_f32(ub.v[g_base + g1]);
 
-    uvec4 gwa = gw_v4.v[w_v4_base + lane * 2u + 0u];
-    uvec4 gwb = gw_v4.v[w_v4_base + lane * 2u + 1u];
-    uvec4 uwa = uw_v4.v[w_v4_base + lane * 2u + 0u];
-    uvec4 uwb = uw_v4.v[w_v4_base + lane * 2u + 1u];
+    uvec4 gwa = gw_v4.v[w_v4_base + lane];
+    uvec4 gwb = gw_v4.v[w_v4_base + 32u + lane];
+    uvec4 uwa = uw_v4.v[w_v4_base + lane];
+    uvec4 uwb = uw_v4.v[w_v4_base + 32u + lane];
 
-    float dg = 0.0;
-    float du = 0.0;
-    float xsum = 0.0;
-    uint x_grp = x_base + lane * 8u;
+    float dg0 = 0.0, du0 = 0.0, xsum0 = 0.0;
+    float dg1 = 0.0, du1 = 0.0, xsum1 = 0.0;
+    uint xa_base = x_base + lane * 4u;
+    uint xb_base = x_base + 128u + lane * 4u;
 
-#define ACC_W8(OFF, PG, PU) { \
-    uvec4 xv = x_v4.v[x_grp + (OFF)]; \
+#define ACC_W8(XBASE, OFF, PG, PU, DG, DU, XSUM) { \
+    uvec4 xv = x_v4.v[(XBASE) + (OFF)]; \
     float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
     float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
     float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
@@ -74,28 +81,28 @@ void main() {
     float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
     float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
     float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
-    xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
-    dg += x0 * float(((PG) >>  0u) & 0xFu) + x1 * float(((PG) >>  4u) & 0xFu) \
-        + x2 * float(((PG) >>  8u) & 0xFu) + x3 * float(((PG) >> 12u) & 0xFu) \
-        + x4 * float(((PG) >> 16u) & 0xFu) + x5 * float(((PG) >> 20u) & 0xFu) \
-        + x6 * float(((PG) >> 24u) & 0xFu) + x7 * float(((PG) >> 28u) & 0xFu); \
-    du += x0 * float(((PU) >>  0u) & 0xFu) + x1 * float(((PU) >>  4u) & 0xFu) \
-        + x2 * float(((PU) >>  8u) & 0xFu) + x3 * float(((PU) >> 12u) & 0xFu) \
-        + x4 * float(((PU) >> 16u) & 0xFu) + x5 * float(((PU) >> 20u) & 0xFu) \
-        + x6 * float(((PU) >> 24u) & 0xFu) + x7 * float(((PU) >> 28u) & 0xFu); \
+    (XSUM) += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+    (DG) += x0 * float(((PG) >>  0u) & 0xFu) + x1 * float(((PG) >>  4u) & 0xFu) \
+          + x2 * float(((PG) >>  8u) & 0xFu) + x3 * float(((PG) >> 12u) & 0xFu) \
+          + x4 * float(((PG) >> 16u) & 0xFu) + x5 * float(((PG) >> 20u) & 0xFu) \
+          + x6 * float(((PG) >> 24u) & 0xFu) + x7 * float(((PG) >> 28u) & 0xFu); \
+    (DU) += x0 * float(((PU) >>  0u) & 0xFu) + x1 * float(((PU) >>  4u) & 0xFu) \
+          + x2 * float(((PU) >>  8u) & 0xFu) + x3 * float(((PU) >> 12u) & 0xFu) \
+          + x4 * float(((PU) >> 16u) & 0xFu) + x5 * float(((PU) >> 20u) & 0xFu) \
+          + x6 * float(((PU) >> 24u) & 0xFu) + x7 * float(((PU) >> 28u) & 0xFu); \
 }
-    ACC_W8(0u, gwa.x, uwa.x)
-    ACC_W8(1u, gwa.y, uwa.y)
-    ACC_W8(2u, gwa.z, uwa.z)
-    ACC_W8(3u, gwa.w, uwa.w)
-    ACC_W8(4u, gwb.x, uwb.x)
-    ACC_W8(5u, gwb.y, uwb.y)
-    ACC_W8(6u, gwb.z, uwb.z)
-    ACC_W8(7u, gwb.w, uwb.w)
+    ACC_W8(xa_base, 0u, gwa.x, uwa.x, dg0, du0, xsum0)
+    ACC_W8(xa_base, 1u, gwa.y, uwa.y, dg0, du0, xsum0)
+    ACC_W8(xa_base, 2u, gwa.z, uwa.z, dg0, du0, xsum0)
+    ACC_W8(xa_base, 3u, gwa.w, uwa.w, dg0, du0, xsum0)
+    ACC_W8(xb_base, 0u, gwb.x, uwb.x, dg1, du1, xsum1)
+    ACC_W8(xb_base, 1u, gwb.y, uwb.y, dg1, du1, xsum1)
+    ACC_W8(xb_base, 2u, gwb.z, uwb.z, dg1, du1, xsum1)
+    ACC_W8(xb_base, 3u, gwb.w, uwb.w, dg1, du1, xsum1)
 #undef ACC_W8
 
-    float acc_g = fma(dg, sc_g, xsum * bi_g);
-    float acc_u = fma(du, sc_u, xsum * bi_u);
+    float acc_g = fma(dg0, sc_g0, xsum0 * bi_g0) + fma(dg1, sc_g1, xsum1 * bi_g1);
+    float acc_u = fma(du0, sc_u0, xsum0 * bi_u0) + fma(du1, sc_u1, xsum1 * bi_u1);
 
     float g_val = subgroupAdd(acc_g);
     float u_val = subgroupAdd(acc_u);

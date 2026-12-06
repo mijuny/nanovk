@@ -494,8 +494,9 @@ fn prefillWithCache(
         if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
             target_end = sys_end;
         }
-        // Short prompts / remainders <= 64 tokens are ~2.5-3x faster via S=16 stepBatch than S=512-tuned prefillChunk!
-        if (target_end - off <= 64 and target_end - off > qwen4.MAX_BATCH) {
+        // On UMA, short prompts / remainders <= 64 tokens are faster via S=16 stepBatch than S=512-tuned prefillChunk;
+        // on discrete PCIe GPUs, grouped Tensor Core MoE deduplication makes prefillChunk faster for all S > 16!
+        if (!st.ctx.info.is_discrete and target_end - off <= 64 and target_end - off > qwen4.MAX_BATCH) {
             target_end = off + qwen4.MAX_BATCH;
         }
         const chunk = prompt[off..target_end];
@@ -513,13 +514,11 @@ fn prefillWithCache(
                 while (sub < chunk.len) {
                     const n: usize = @min(qwen4.MAX_BATCH, chunk.len - sub);
                     if (off == 0 and sub == 0) {
-                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(j, j);
-                        m.savePrefillTail(n - 1);
+                        m.copyPrefillMtpChunk(0, 0, n - 1, n - 1);
                         if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
                     } else {
                         m.copyTailToMtpIn(0);
-                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(sub + j, j + 1);
-                        m.savePrefillTail(sub + n - 1);
+                        m.copyPrefillMtpChunk(sub, 1, n - 1, sub + n - 1);
                         try m.mtpObserveBatch(chunk[sub .. sub + n]);
                     }
                     sub += n;

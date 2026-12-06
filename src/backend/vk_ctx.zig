@@ -24,6 +24,7 @@ pub const GpuBuf = struct {
     size: u64,
     addr: u64,
     mapped: [*]u8,
+    is_host_visible: bool = true,
 
     pub fn slice(self: GpuBuf) []u8 {
         return self.mapped[0..@intCast(self.size)];
@@ -45,6 +46,7 @@ pub const ComputePipeline = struct {
 pub const DeviceInfo = struct {
     name: [vk.VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
     name_len: usize,
+    vendor_id: u32,
     driver_version: u32,
     api_version: u32,
     max_storage_buffer_range: u32,
@@ -53,12 +55,17 @@ pub const DeviceInfo = struct {
     subgroup_size: u32,
     timestamp_period_ns: f32,
     heap0_bytes: u64,
+    device_local_bytes: u64,
+    device_local_avail_bytes: u64,
+    host_visible_bytes: u64,
+    is_discrete: bool,
     has_bda: bool,
     has_fp16: bool,
     has_int8: bool,
     has_storage_16bit: bool,
     has_storage_8bit: bool,
     has_coop_mat: bool,
+    has_apple_frag_rc: bool,
 
     pub fn nameSlice(self: *const DeviceInfo) []const u8 {
         return self.name[0..self.name_len];
@@ -113,16 +120,21 @@ pub const VkCtx = struct {
         var count_inout: u32 = n_devs;
         try vkCheck(vk.vkEnumeratePhysicalDevices(instance, &count_inout, &devs));
 
-        // Prefer first non-CPU (integrated/discrete) device
+        // Prefer DISCRETE_GPU over INTEGRATED_GPU over CPU
         var phys: vk.VkPhysicalDevice = devs[0];
+        var best_rank: u8 = 0;
         for (devs[0..count_inout]) |d| {
             var p: vk.VkPhysicalDeviceProperties = undefined;
             vk.vkGetPhysicalDeviceProperties(d, &p);
-            if (p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU or
-                p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-            {
+            const rank: u8 = switch (p.deviceType) {
+                vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 3,
+                vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 2,
+                vk.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
+                else => 0,
+            };
+            if (rank > best_rank) {
+                best_rank = rank;
                 phys = d;
-                break;
             }
         }
 
@@ -135,19 +147,21 @@ pub const VkCtx = struct {
         props2.pNext = &subgroup_props;
         vk.vkGetPhysicalDeviceProperties2(phys, &props2);
 
-        // Check if VK_KHR_cooperative_matrix device extension is available
+        // Check optional device extensions (VK_KHR_cooperative_matrix, VK_EXT_memory_budget)
         var ext_count: u32 = 0;
         var has_coop_ext = false;
+        var has_mem_budget_ext = false;
         if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &ext_count, null) == vk.VK_SUCCESS and ext_count > 0) {
-            var ext_buf: [256]vk.VkExtensionProperties = undefined;
-            var n_ext: u32 = @min(ext_count, 256);
-            if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &n_ext, &ext_buf) == vk.VK_SUCCESS) {
-                const target = "VK_KHR_cooperative_matrix";
+            var ext_buf: [1024]vk.VkExtensionProperties = undefined;
+            var n_ext: u32 = @min(ext_count, ext_buf.len);
+            const ext_res = vk.vkEnumerateDeviceExtensionProperties(phys, null, &n_ext, &ext_buf);
+            if (ext_res == vk.VK_SUCCESS or ext_res == vk.VK_INCOMPLETE) {
                 for (ext_buf[0..n_ext]) |ep| {
                     const name_slice = std.mem.sliceTo(&ep.extensionName, 0);
-                    if (std.mem.eql(u8, name_slice, target)) {
+                    if (std.mem.eql(u8, name_slice, "VK_KHR_cooperative_matrix")) {
                         has_coop_ext = true;
-                        break;
+                    } else if (std.mem.eql(u8, name_slice, "VK_EXT_memory_budget")) {
+                        has_mem_budget_ext = true;
                     }
                 }
             }
@@ -306,9 +320,39 @@ pub const VkCtx = struct {
         try vkCheck(vk.vkCreateQueryPool(device, &qp_ci, null, &query_pool));
         errdefer vk.vkDestroyQueryPool(device, query_pool, null);
 
+        const is_discrete = props2.properties.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        var mem_budget = std.mem.zeroes(vk.VkPhysicalDeviceMemoryBudgetPropertiesEXT);
+        mem_budget.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        if (has_mem_budget_ext) {
+            var mem_props2 = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties2);
+            mem_props2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+            mem_props2.pNext = &mem_budget;
+            vk.vkGetPhysicalDeviceMemoryProperties2(phys, &mem_props2);
+        }
+
+        var device_local_bytes: u64 = 0;
+        var device_local_avail_bytes: u64 = 0;
+        var host_visible_bytes: u64 = 0;
+        for (0..mem_props.memoryHeapCount) |hi| {
+            const h = mem_props.memoryHeaps[hi];
+            if ((h.flags & vk.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                if (h.size > device_local_bytes) {
+                    device_local_bytes = h.size;
+                    device_local_avail_bytes = if (has_mem_budget_ext and mem_budget.heapBudget[hi] > mem_budget.heapUsage[hi])
+                        mem_budget.heapBudget[hi] - mem_budget.heapUsage[hi]
+                    else
+                        h.size;
+                }
+            } else {
+                if (h.size > host_visible_bytes) host_visible_bytes = h.size;
+            }
+        }
+        if (host_visible_bytes == 0) host_visible_bytes = device_local_bytes;
+
         var info = DeviceInfo{
             .name = undefined,
             .name_len = 0,
+            .vendor_id = props2.properties.vendorID,
             .driver_version = props2.properties.driverVersion,
             .api_version = props2.properties.apiVersion,
             .max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange,
@@ -317,12 +361,17 @@ pub const VkCtx = struct {
             .subgroup_size = subgroup_props.subgroupSize,
             .timestamp_period_ns = props2.properties.limits.timestampPeriod,
             .heap0_bytes = if (mem_props.memoryHeapCount > 0) mem_props.memoryHeaps[0].size else 0,
+            .device_local_bytes = device_local_bytes,
+            .device_local_avail_bytes = device_local_avail_bytes,
+            .host_visible_bytes = host_visible_bytes,
+            .is_discrete = is_discrete,
             .has_bda = f12.bufferDeviceAddress == vk.VK_TRUE,
             .has_fp16 = f12.shaderFloat16 == vk.VK_TRUE,
             .has_int8 = f12.shaderInt8 == vk.VK_TRUE,
             .has_storage_16bit = f11.storageBuffer16BitAccess == vk.VK_TRUE,
             .has_storage_8bit = f12.storageBuffer8BitAccess == vk.VK_TRUE,
             .has_coop_mat = enable_coop,
+            .has_apple_frag_rc = (props2.properties.vendorID == 0x106B),
         };
         for (props2.properties.deviceName, 0..) |ch, i| {
             info.name[i] = @bitCast(ch);
@@ -363,9 +412,21 @@ pub const VkCtx = struct {
         const fallback = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
             vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+        // On discrete GPUs, DEVICE_LOCAL | HOST_VISIBLE is often a tiny 256 MiB BAR1 aperture;
+        // prefer pure HOST_VISIBLE | HOST_COHERENT (system RAM heap) so we never exhaust BAR1.
+        if (!self.info.is_discrete) {
+            for (0..self.mem_props.memoryTypeCount) |i| {
+                const bit = @as(u32, 1) << @intCast(i);
+                if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & preferred) == preferred) {
+                    return @intCast(i);
+                }
+            }
+        }
+        // Prefer HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL (avoids 256 MiB BAR1 on dGPU)
         for (0..self.mem_props.memoryTypeCount) |i| {
             const bit = @as(u32, 1) << @intCast(i);
-            if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & preferred) == preferred) {
+            const flags = self.mem_props.memoryTypes[i].propertyFlags;
+            if ((type_bits & bit) != 0 and (flags & fallback) == fallback and (flags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
                 return @intCast(i);
             }
         }
@@ -376,6 +437,24 @@ pub const VkCtx = struct {
             }
         }
         return VkError.NoSuitableMemoryType;
+    }
+
+    fn findDeviceLocalMemoryType(self: *const VkCtx, type_bits: u32) VkError!u32 {
+        // Prefer pure DEVICE_LOCAL (full GDDR/HBM VRAM heap, not tiny BAR1)
+        var best: ?u32 = null;
+        var best_heap_sz: u64 = 0;
+        for (0..self.mem_props.memoryTypeCount) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            const mt = self.mem_props.memoryTypes[i];
+            if ((type_bits & bit) != 0 and (mt.propertyFlags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                const hsz = self.mem_props.memoryHeaps[mt.heapIndex].size;
+                if (best == null or hsz > best_heap_sz) {
+                    best = @intCast(i);
+                    best_heap_sz = hsz;
+                }
+            }
+        }
+        return best orelse VkError.NoSuitableMemoryType;
     }
 
     pub fn allocBuf(self: *const VkCtx, size: u64) !GpuBuf {
@@ -436,11 +515,144 @@ pub const VkCtx = struct {
             .size = alloc_size,
             .addr = addr,
             .mapped = @ptrCast(raw_ptr.?),
+            .is_host_visible = true,
         };
     }
 
+    /// Allocates a full-bandwidth DEVICE_LOCAL VRAM buffer on discrete GPUs (or UMA on integrated).
+    pub fn allocDeviceBuf(self: *const VkCtx, size: u64) !GpuBuf {
+        if (!self.info.is_discrete) return self.allocBuf(size);
+        const alloc_size = @max(size, 16);
+        const buf_ci = vk.VkBufferCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .size = alloc_size,
+            .usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = null,
+        };
+        var buffer: vk.VkBuffer = null;
+        try vkCheck(vk.vkCreateBuffer(self.device, &buf_ci, null, &buffer));
+        errdefer vk.vkDestroyBuffer(self.device, buffer, null);
+
+        var req: vk.VkMemoryRequirements = undefined;
+        vk.vkGetBufferMemoryRequirements(self.device, buffer, &req);
+
+        const mem_type = try self.findDeviceLocalMemoryType(req.memoryTypeBits);
+        var alloc_flags = vk.VkMemoryAllocateFlagsInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .pNext = null,
+            .flags = vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            .deviceMask = 0,
+        };
+        const mem_ai = vk.VkMemoryAllocateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &alloc_flags,
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type,
+        };
+        var memory: vk.VkDeviceMemory = null;
+        try vkCheck(vk.vkAllocateMemory(self.device, &mem_ai, null, &memory));
+        errdefer vk.vkFreeMemory(self.device, memory, null);
+
+        try vkCheck(vk.vkBindBufferMemory(self.device, buffer, memory, 0));
+
+        const addr_info = vk.VkBufferDeviceAddressInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .pNext = null,
+            .buffer = buffer,
+        };
+        const addr = vk.vkGetBufferDeviceAddress(self.device, &addr_info);
+
+        return GpuBuf{
+            .buffer = buffer,
+            .memory = memory,
+            .size = alloc_size,
+            .addr = addr,
+            .mapped = undefined,
+            .is_host_visible = false,
+        };
+    }
+
+    pub fn zeroBuf(self: *const VkCtx, dst: GpuBuf, dst_off: u64, size: u64) !void {
+        if (size == 0) return;
+        if (dst.is_host_visible) {
+            const off: usize = @intCast(dst_off);
+            const len: usize = @intCast(size);
+            @memset(dst.mapped[off .. off + len], 0);
+            return;
+        }
+        var b = self.batch();
+        try b.begin();
+        const aligned_sz = (size + 3) & ~@as(u64, 3);
+        vk.vkCmdFillBuffer(self.cmd_buf, dst.buffer, dst_off, @min(aligned_sz, dst.size - dst_off), 0);
+        try b.submitAndWait();
+    }
+
+    pub fn uploadBufWithStaging(self: *const VkCtx, staging: GpuBuf, dst: GpuBuf, dst_off: u64, src: []const u8) !void {
+        if (src.len == 0) return;
+        if (dst.is_host_visible) {
+            const off: usize = @intCast(dst_off);
+            @memcpy(dst.mapped[off .. off + src.len], src);
+            return;
+        }
+        var pos: usize = 0;
+        const cap: usize = @intCast(staging.size);
+        while (pos < src.len) {
+            const n = @min(cap, src.len - pos);
+            @memcpy(staging.mapped[0..n], src[pos .. pos + n]);
+            var b = self.batch();
+            try b.begin();
+            b.copyBuf(staging, 0, dst, dst_off + pos, n);
+            try b.submitAndWait();
+            pos += n;
+        }
+    }
+
+    pub fn uploadBuf(self: *const VkCtx, dst: GpuBuf, dst_off: u64, src: []const u8) !void {
+        if (src.len == 0) return;
+        if (dst.is_host_visible) {
+            const off: usize = @intCast(dst_off);
+            @memcpy(dst.mapped[off .. off + src.len], src);
+            return;
+        }
+        const stg = try self.allocBuf(@min(@as(u64, src.len), 64 * 1024 * 1024));
+        defer self.freeBuf(stg);
+        try self.uploadBufWithStaging(stg, dst, dst_off, src);
+    }
+
+    pub fn downloadBuf(self: *const VkCtx, src: GpuBuf, src_off: u64, dst: []u8) !void {
+        if (dst.len == 0) return;
+        if (src.is_host_visible) {
+            const off: usize = @intCast(src_off);
+            @memcpy(dst, src.mapped[off .. off + dst.len]);
+            return;
+        }
+        const stg = try self.allocBuf(@min(@as(u64, dst.len), 64 * 1024 * 1024));
+        defer self.freeBuf(stg);
+        var pos: usize = 0;
+        const cap: usize = @intCast(stg.size);
+        while (pos < dst.len) {
+            const n = @min(cap, dst.len - pos);
+            var b = self.batch();
+            try b.begin();
+            b.copyBuf(src, src_off + pos, stg, 0, n);
+            try b.submitAndWait();
+            @memcpy(dst[pos .. pos + n], stg.mapped[0..n]);
+            pos += n;
+        }
+    }
+
     pub fn freeBuf(self: *const VkCtx, buf: GpuBuf) void {
-        vk.vkUnmapMemory(self.device, buf.memory);
+        if (buf.is_host_visible) {
+            vk.vkUnmapMemory(self.device, buf.memory);
+        }
         vk.vkDestroyBuffer(self.device, buf.buffer, null);
         vk.vkFreeMemory(self.device, buf.memory, null);
     }
@@ -706,6 +918,28 @@ pub const VkCtx = struct {
                 .size = size,
             };
             vk.vkCmdCopyBuffer(self.ctx.cmd_buf, src.buffer, dst.buffer, 1, &region);
+        }
+
+        pub fn barrierComputeToTransfer(self: *CmdBatch) void {
+            const mem_barrier = vk.VkMemoryBarrier{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = null,
+                .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            vk.vkCmdPipelineBarrier(
+                self.ctx.cmd_buf,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                &mem_barrier,
+                0,
+                null,
+                0,
+                null,
+            );
+            self.barriers += 1;
         }
 
         pub fn barrier(self: *CmdBatch) void {

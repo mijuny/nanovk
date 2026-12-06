@@ -41,14 +41,27 @@ void main() {
 
     float routed_acc = 0.0;
     uint base_sk = s * 8u;
+
+    // 1-step software-pipelined PCIe prefetch: keep next expert's weights/scales in flight during dot+subgroupAdd!
+    uint e_cur = idx_b.v[base_sk];
+    uint row_cur = e_cur * p.M + m;
+    uvec2 pw_cur = w_v2.v[row_cur * 32u + lane];
+    float sc_cur = bf16_to_f32(s_b.v[row_cur * gpr + g]);
+    float bi_cur = bf16_to_f32(b_b.v[row_cur * gpr + g]);
+
     for (uint k = 0u; k < 8u; ++k) {
         uint sk = base_sk + k;
-        uint expert = idx_b.v[sk];
-        uint row = expert * p.M + m;
+        uvec2 pw = pw_cur;
+        float sc = sc_cur;
+        float bi = bi_cur;
 
-        uvec2 pw = w_v2.v[row * 32u + lane];
-        float sc = bf16_to_f32(s_b.v[row * gpr + g]);
-        float bi = bf16_to_f32(b_b.v[row * gpr + g]);
+        if (k + 1u < 8u) {
+            uint e_nxt = idx_b.v[sk + 1u];
+            uint row_nxt = e_nxt * p.M + m;
+            pw_cur = w_v2.v[row_nxt * 32u + lane];
+            sc_cur = bf16_to_f32(s_b.v[row_nxt * gpr + g]);
+            bi_cur = bf16_to_f32(b_b.v[row_nxt * gpr + g]);
+        }
 
         uint xb = sk * wpr + lane * 2u;
         uvec4 xa = x_v4.v[xb + 0u];

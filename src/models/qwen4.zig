@@ -33,11 +33,15 @@ const spv_rmsnorm_gated align(4) = @embedFile("spv_qwen4_rmsnorm_gated").*;
 const spv_attn_qk_rope align(4) = @embedFile("spv_qwen4_attn_qk_rope").*;
 const spv_attn_sdpa align(4) = @embedFile("spv_qwen4_attn_sdpa").*;
 const spv_attn_flash align(4) = @embedFile("spv_qwen4_attn_flash").*;
+const spv_attn_flash_p align(4) = @embedFile("spv_qwen4_attn_flash_p").*;
 const spv_moe_router align(4) = @embedFile("spv_qwen4_moe_router").*;
 const spv_moe_router_gemm align(4) = @embedFile("spv_qwen4_moe_router_gemm").*;
+const spv_moe_router_gemm_p align(4) = @embedFile("spv_qwen4_moe_router_gemm_p").*;
 const spv_moe_gate_up align(4) = @embedFile("spv_qwen4_moe_gate_up").*;
+const spv_moe_gate_up_s2 align(4) = @embedFile("spv_qwen4_moe_gate_up_s2").*;
 const spv_moe_down_combine align(4) = @embedFile("spv_qwen4_moe_down_combine").*;
 const spv_moe_down_fused align(4) = @embedFile("spv_qwen4_moe_down_fused").*;
+const spv_moe_down_fused_s2 align(4) = @embedFile("spv_qwen4_moe_down_fused_s2").*;
 const spv_sh_gate_up align(4) = @embedFile("spv_qwen4_sh_gate_up").*;
 const spv_sh_gate_up_s2 align(4) = @embedFile("spv_qwen4_sh_gate_up_s2").*;
 const spv_moe_group align(4) = @embedFile("spv_qwen4_moe_group").*;
@@ -45,6 +49,8 @@ const spv_moe_gate_up_batched align(4) = @embedFile("spv_qwen4_moe_gate_up_batch
 const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*;
 const spv_moe_gate_up_gemm align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm").*;
 const spv_moe_down_gemm align(4) = @embedFile("spv_qwen4_moe_down_gemm").*;
+const spv_moe_gate_up_gemm_p align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_p").*;
+const spv_moe_down_gemm_p align(4) = @embedFile("spv_qwen4_moe_down_gemm_p").*;
 const spv_mtp_prep align(4) = @embedFile("spv_qwen4_mtp_prep").*;
 const spv_dflash_tap align(4) = @embedFile("spv_qwen4_dflash_tap").*;
 
@@ -788,8 +794,10 @@ pub const Pipelines = struct {
     moe_router: vk_ctx.ComputePipeline,
     moe_router_gemm: vk_ctx.ComputePipeline,
     moe_gate_up: vk_ctx.ComputePipeline,
+    moe_gate_up_s2: vk_ctx.ComputePipeline,
     moe_down_combine: vk_ctx.ComputePipeline,
     moe_down_fused: vk_ctx.ComputePipeline,
+    moe_down_fused_s2: vk_ctx.ComputePipeline,
     sh_gate_up: vk_ctx.ComputePipeline,
     sh_gate_up_s2: vk_ctx.ComputePipeline,
     moe_group: vk_ctx.ComputePipeline,
@@ -823,19 +831,27 @@ pub const Pipelines = struct {
             .rmsnorm_gated = try ctx.createPipeline(&spv_rmsnorm_gated, @sizeOf(RmsNormGatedPush)),
             .attn_qk_rope = try ctx.createPipeline(&spv_attn_qk_rope, @sizeOf(AttnQkRopePush)),
             .attn_sdpa = try ctx.createPipeline(&spv_attn_sdpa, @sizeOf(AttnSdpaPush)),
-            .attn_flash = try ctx.createPipeline(&spv_attn_flash, @sizeOf(AttnFlashPush)),
+            .attn_flash = try ctx.createPipeline(if (ctx.info.has_apple_frag_rc) &spv_attn_flash else &spv_attn_flash_p, @sizeOf(AttnFlashPush)),
             .moe_router = try ctx.createPipeline(&spv_moe_router, @sizeOf(MoeRouterPush)),
-            .moe_router_gemm = try ctx.createPipeline(&spv_moe_router_gemm, @sizeOf(MoeRouterGemmPush)),
+            .moe_router_gemm = try ctx.createPipeline(if (ctx.info.has_apple_frag_rc) &spv_moe_router_gemm else &spv_moe_router_gemm_p, @sizeOf(MoeRouterGemmPush)),
             .moe_gate_up = try ctx.createPipeline(&spv_moe_gate_up, @sizeOf(MoeGateUpPush)),
+            .moe_gate_up_s2 = try ctx.createPipeline(&spv_moe_gate_up_s2, @sizeOf(MoeGateUpPush)),
             .moe_down_combine = try ctx.createPipeline(&spv_moe_down_combine, @sizeOf(MoeDownCombinePush)),
             .moe_down_fused = try ctx.createPipeline(&spv_moe_down_fused, @sizeOf(MoeDownFusedPush)),
+            .moe_down_fused_s2 = try ctx.createPipeline(&spv_moe_down_fused_s2, @sizeOf(MoeDownFusedPush)),
             .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s2 = try ctx.createPipeline(&spv_sh_gate_up_s2, @sizeOf(ShGateUpPush)),
             .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
-            .moe_gate_up_gemm = try ctx.createPipeline(&spv_moe_gate_up_gemm, @sizeOf(MoeGateUpBatchedPush)),
-            .moe_down_gemm = try ctx.createPipeline(&spv_moe_down_gemm, @sizeOf(MoeDownBatchedPush)),
+            .moe_gate_up_gemm = try ctx.createPipeline(
+                if (ctx.info.has_apple_frag_rc) &spv_moe_gate_up_gemm else &spv_moe_gate_up_gemm_p,
+                @sizeOf(MoeGateUpBatchedPush),
+            ),
+            .moe_down_gemm = try ctx.createPipeline(
+                if (ctx.info.has_apple_frag_rc) &spv_moe_down_gemm else &spv_moe_down_gemm_p,
+                @sizeOf(MoeDownBatchedPush),
+            ),
             .mtp_prep = try ctx.createPipeline(&spv_mtp_prep, @sizeOf(MtpPrepPush)),
             .dflash_tap = try ctx.createPipeline(&spv_dflash_tap, @sizeOf(DflashTapPush)),
         };
@@ -867,8 +883,10 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_router);
         ctx.destroyPipeline(self.moe_router_gemm);
         ctx.destroyPipeline(self.moe_gate_up);
+        ctx.destroyPipeline(self.moe_gate_up_s2);
         ctx.destroyPipeline(self.moe_down_combine);
         ctx.destroyPipeline(self.moe_down_fused);
+        ctx.destroyPipeline(self.moe_down_fused_s2);
         ctx.destroyPipeline(self.sh_gate_up);
         ctx.destroyPipeline(self.sh_gate_up_s2);
         ctx.destroyPipeline(self.moe_group);
@@ -1051,8 +1069,10 @@ pub const Qwen4Model = struct {
     ple_table: PleMmapTable,
     pipes: Pipelines,
     scratch: vk_ctx.GpuBuf,
+    vram_scratch: ?vk_ctx.GpuBuf,
     sl: ScratchLayout,
     prefill_scratch: ?vk_ctx.GpuBuf,
+    prefill_io: ?vk_ctx.GpuBuf,
     psl: ScratchLayout,
 
     gdn_state_slab: vk_ctx.GpuBuf, // 120 MiB (2x ping-pong 60 MiB halves for O(1) zero-cost MTP accept!)
@@ -1115,7 +1135,11 @@ pub const Qwen4Model = struct {
     }
 
     pub fn initOpts(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_ctx: u32, load_mtp: bool) !Qwen4Model {
-        var store = weights.WeightStore.init(allocator, ctx);
+        // Reserve exact VRAM for KV caches + GDN state/conv (138 MiB) + decode/prefill scratch (136 MiB) + driver headroom (384 MiB).
+        const kv_layers: u64 = NUM_ATTN_LAYERS + (if (load_mtp) @as(u64, 1) else 0);
+        const kv_bytes: u64 = kv_layers * 2 * ATTN_NKV * max_ctx * ATTN_HD * 2;
+        const vram_reserve: u64 = kv_bytes + (300 + 384) * 1024 * 1024;
+        var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
         errdefer store.deinit();
 
         // Skip vision tower, 11.9 GiB PLE shards (zero-copy mmap'd!), and optionally built-in MTP head
@@ -1135,14 +1159,27 @@ pub const Qwen4Model = struct {
         const skip_prefixes: []const []const u8 = if (load_mtp) &skip_with_mtp else &skip_no_mtp;
         const skip_substrs = [_][]const u8{
             ".ngram_embedding.shards.",
+            ".indexer.",
         };
         const loaded = try store.loadShardedDirMultiFilter(model_dir, skip_prefixes, &skip_substrs);
-        std.debug.print("Qwen4 loaded {d} tensors ({d:.2} GiB across {d} UMA slabs; PLE zero-copy mmap'd{s})\n", .{
-            loaded,
-            @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
-            store.slabs.items.len,
-            if (load_mtp) "; MTP enabled" else "",
-        });
+        if (ctx.info.is_discrete) {
+            std.debug.print("Qwen4 loaded {d} tensors ({d:.2} GiB total: {d:.2} GiB VRAM/{d} slabs + {d:.2} GiB RAM/{d} slabs; PLE zero-copy mmap'd{s})\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(store.vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.vram_slabs.items.len,
+                @as(f64, @floatFromInt(store.host_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.slabs.items.len,
+                if (load_mtp) "; MTP enabled" else "",
+            });
+        } else {
+            std.debug.print("Qwen4 loaded {d} tensors ({d:.2} GiB across {d} UMA slabs; PLE zero-copy mmap'd{s})\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.slabs.items.len,
+                if (load_mtp) "; MTP enabled" else "",
+            });
+        }
 
         var ple_table = try PleMmapTable.init(allocator, model_dir, &store);
         errdefer ple_table.deinit();
@@ -1154,6 +1191,15 @@ pub const Qwen4Model = struct {
         const scratch = try ctx.allocBuf(sl.total_size);
         errdefer ctx.freeBuf(scratch);
         @memset(scratch.slice(), 0);
+
+        var vram_scratch: ?vk_ctx.GpuBuf = null;
+        if (ctx.info.is_discrete) {
+            if (ctx.allocDeviceBuf(sl.total_size)) |vs| {
+                try ctx.zeroBuf(vs, 0, vs.size);
+                vram_scratch = vs;
+            } else |_| {}
+        }
+        errdefer if (vram_scratch) |vs| ctx.freeBuf(vs);
 
         const embed_tokens = try loadQuant(&store, "language_model.model.embed_tokens", .{});
         const final_mixer = try loadHc(&store, "language_model.model.hyper_connection_mixer", .{}, false);
@@ -1222,9 +1268,9 @@ pub const Qwen4Model = struct {
         // Allocate double-buffered GDN state slab (2 x 60 MiB = 120 MiB -> O(1) zero-cost commit on MTP accept!)
         const one_state_sz: u64 = (@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4 + 255) & ~@as(u64, 255);
         const gdn_state_stride: u64 = NUM_GDN_LAYERS * one_state_sz;
-        const gdn_state_slab = try ctx.allocBuf(2 * gdn_state_stride);
+        const gdn_state_slab = try ctx.allocDeviceBuf(2 * gdn_state_stride);
         errdefer ctx.freeBuf(gdn_state_slab);
-        @memset(gdn_state_slab.slice(), 0);
+        try ctx.zeroBuf(gdn_state_slab, 0, gdn_state_slab.size);
 
         // Allocate GDN conv + rollback history + tiny spec input slab (~18 MiB total)
         const conv_sz: u64 = (3 * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255);
@@ -1232,9 +1278,9 @@ pub const Qwen4Model = struct {
         const sqkv_sz: u64 = (@as(u64, MAX_BATCH) * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255);
         const sab_sz: u64 = (@as(u64, MAX_BATCH) * GDN_NV * 2 + 255) & ~@as(u64, 255);
         const per_gdn_conv = conv_sz + hist_sz + sqkv_sz + 2 * sab_sz;
-        const gdn_conv_slab = try ctx.allocBuf(NUM_GDN_LAYERS * per_gdn_conv);
+        const gdn_conv_slab = try ctx.allocDeviceBuf(NUM_GDN_LAYERS * per_gdn_conv);
         errdefer ctx.freeBuf(gdn_conv_slab);
-        @memset(gdn_conv_slab.slice(), 0);
+        try ctx.zeroBuf(gdn_conv_slab, 0, gdn_conv_slab.size);
 
         var gdn_caches: [NUM_GDN_LAYERS]GdnCacheEntry = undefined;
         for (0..NUM_GDN_LAYERS) |idx| {
@@ -1265,9 +1311,9 @@ pub const Qwen4Model = struct {
 
         // Allocate FullAttention KV slab (10 x 2 x [2, max_ctx, 256] bf16 -> 80 MiB at max_ctx=4096)
         const one_kv_sz: u64 = (@as(u64, ATTN_NKV) * max_ctx * ATTN_HD * 2 + 255) & ~@as(u64, 255);
-        const attn_kv_slab = try ctx.allocBuf(NUM_ATTN_LAYERS * 2 * one_kv_sz);
+        const attn_kv_slab = try ctx.allocDeviceBuf(NUM_ATTN_LAYERS * 2 * one_kv_sz);
         errdefer ctx.freeBuf(attn_kv_slab);
-        @memset(attn_kv_slab.slice(), 0);
+        try ctx.zeroBuf(attn_kv_slab, 0, attn_kv_slab.size);
 
         var attn_caches: [NUM_ATTN_LAYERS]AttnCacheEntry = undefined;
         for (0..NUM_ATTN_LAYERS) |idx| {
@@ -1309,8 +1355,8 @@ pub const Qwen4Model = struct {
                 .layer = mlw,
                 .final_mixer = try loadHc(&store, "mtp.hyper_connection_mixer", .{}, false),
             };
-            const mkv = try ctx.allocBuf(2 * one_kv_sz);
-            @memset(mkv.slice(), 0);
+            const mkv = try ctx.allocDeviceBuf(2 * one_kv_sz);
+            try ctx.zeroBuf(mkv, 0, mkv.size);
             mtp_kv_slab = mkv;
             mtp_kv_cache = .{
                 .k_addr = mkv.addr,
@@ -1326,8 +1372,10 @@ pub const Qwen4Model = struct {
             .ple_table = ple_table,
             .pipes = pipes,
             .scratch = scratch,
+            .vram_scratch = vram_scratch,
             .sl = sl,
             .prefill_scratch = null,
+            .prefill_io = null,
             .psl = ScratchLayout.computeFor(512, 1),
             .gdn_state_slab = gdn_state_slab,
             .gdn_state_stride = gdn_state_stride,
@@ -1353,11 +1401,13 @@ pub const Qwen4Model = struct {
     }
 
     pub fn deinit(self: *Qwen4Model) void {
+        if (self.prefill_io) |pio| self.ctx.freeBuf(pio);
         if (self.prefill_scratch) |ps| self.ctx.freeBuf(ps);
         if (self.mtp_kv_slab) |mkv| self.ctx.freeBuf(mkv);
         self.ctx.freeBuf(self.attn_kv_slab);
         self.ctx.freeBuf(self.gdn_conv_slab);
         self.ctx.freeBuf(self.gdn_state_slab);
+        if (self.vram_scratch) |vs| self.ctx.freeBuf(vs);
         self.ctx.freeBuf(self.scratch);
         self.pipes.deinit(self.ctx);
         self.ple_table.deinit();
@@ -1367,10 +1417,9 @@ pub const Qwen4Model = struct {
     pub fn resetCache(self: *Qwen4Model) void {
         // Only zero active 60 MiB GDN state half + conv states! FullAttn & MTP KV caches are
         // strictly causal append-only (0..pos), so zeroing 704 MiB of KV slabs is unnecessary.
-        const stride_usize: usize = @intCast(self.gdn_state_stride);
-        @memset(self.gdn_state_slab.slice()[0..stride_usize], 0);
+        self.ctx.zeroBuf(self.gdn_state_slab, 0, self.gdn_state_stride) catch {};
         self.gdn_state_buf_idx = 0;
-        @memset(self.gdn_conv_slab.slice(), 0);
+        self.ctx.zeroBuf(self.gdn_conv_slab, 0, self.gdn_conv_slab.size) catch {};
         const ple_st_off: usize = @intCast(self.sl.ple_conv_state);
         @memset(self.scratch.mapped[ple_st_off .. ple_st_off + 9 * HC_DIM * 2], 0);
         self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
@@ -1384,6 +1433,10 @@ pub const Qwen4Model = struct {
 
     fn sAddr(self: *const Qwen4Model, off: u64) u64 {
         return self.scratch.addr + off;
+    }
+
+    fn dAddr(self: *const Qwen4Model, off: u64) u64 {
+        return if (self.vram_scratch) |vs| vs.addr + off else self.scratch.addr + off;
     }
 
     fn gdnStateAddr(self: *const Qwen4Model, gc: GdnCacheEntry) u64 {
@@ -1519,7 +1572,7 @@ pub const Qwen4Model = struct {
         run_sh_down: bool,
     ) void {
         const base = ps.addr;
-        if (S >= 32) {
+        if (S >= 32 and self.ctx.info.has_coop_mat) {
             const total_pairs = S * TOP_K;
             const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
             const grp_pc = MoeGroupPush{
@@ -1610,7 +1663,7 @@ pub const Qwen4Model = struct {
     }
 
     fn recordHcMix(self: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, hc: HcWeights, S: u32) void {
-        self.recordHcMixFrom(b, hc, self.sAddr(self.sl.hyper), S);
+        self.recordHcMixFrom(b, hc, self.dAddr(self.sl.hyper), S);
     }
 
     fn recordHcMixFrom(self: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, hc: HcWeights, hyper_addr: u64, S: u32) void {
@@ -1620,15 +1673,15 @@ pub const Qwen4Model = struct {
         const nd_pc = HcNormDownPush{
             .hyper_addr = hyper_addr,
             .hc_norm_addr = hc.hc_norm,
-            .hc_normed_addr = self.sAddr(self.sl.hc_normed),
+            .hc_normed_addr = self.dAddr(self.sl.hc_normed),
             .down_w_addr = hc.down.w,
             .down_s_addr = hc.down.s,
             .down_b_addr = hc.down.b,
-            .down_out_addr = self.sAddr(self.sl.hc_down_act),
+            .down_out_addr = self.dAddr(self.sl.hc_down_act),
             .inj_w_addr = hc.inject.w,
             .inj_s_addr = hc.inject.s,
             .inj_b_addr = hc.inject.b,
-            .inj_out_addr = self.sAddr(self.sl.hc_inject),
+            .inj_out_addr = self.dAddr(self.sl.hc_inject),
             .eps = RMS_EPS,
             .S = S,
         };
@@ -1638,12 +1691,12 @@ pub const Qwen4Model = struct {
         // 2. Fused up_proj + sigmoid * normed + mean_4 -> mixed[S, 2048]
         const pair_up = (S >= 2 and (S & 1) == 0);
         const up_pc = HcFusePush{
-            .a_addr = self.sAddr(self.sl.hc_down_act),
+            .a_addr = self.dAddr(self.sl.hc_down_act),
             .b_addr = hc.up.w,
             .c_addr = hc.up.s,
             .d_addr = hc.up.b,
-            .e_addr = self.sAddr(self.sl.hc_normed),
-            .f_addr = self.sAddr(self.sl.mixed),
+            .e_addr = self.dAddr(self.sl.hc_normed),
+            .f_addr = self.dAddr(self.sl.mixed),
             .dim = DIM,
             .lowrank = HC_LOWRANK,
             .eps = RMS_EPS,
@@ -1668,12 +1721,12 @@ pub const Qwen4Model = struct {
         out_tok_addr: u64,
         compute_logits: bool,
     ) void {
-        // 1. Embed affine8 (tile_count=1) -> ple_emb[S, 2048]
+        // 1. Embed affine8 (tile_count=1) -> ple_emb[S, 2048] (in VRAM scratch!)
         const emb_pc = EmbedAffine8Push{
             .w_addr = self.embed_tokens.w,
             .s_addr = self.embed_tokens.s,
             .b_addr = self.embed_tokens.b,
-            .out_bf16 = self.sAddr(self.sl.ple_emb),
+            .out_bf16 = self.dAddr(self.sl.ple_emb),
             .tok_ids_addr = tok_ids_addr,
             .tok_id = 0,
             .dim = DIM,
@@ -1684,19 +1737,19 @@ pub const Qwen4Model = struct {
         b.barrier();
 
         // 2. Concurrent pre_fc_norm_embedding (2048) & pre_fc_norm_hidden (8192)
-        const ne_pc = MtpPrepPush{ .a_addr = self.sAddr(self.sl.ple_emb), .b_addr = mtp.pre_fc_norm_embedding, .c_addr = self.sAddr(self.sl.ple_val), .dim = DIM, .eps = RMS_EPS, .mode = 0 };
-        const nh_pc = MtpPrepPush{ .a_addr = hidden_in_addr, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = self.sAddr(self.sl.hc_normed), .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 };
+        const ne_pc = MtpPrepPush{ .a_addr = self.dAddr(self.sl.ple_emb), .b_addr = mtp.pre_fc_norm_embedding, .c_addr = self.dAddr(self.sl.ple_val), .dim = DIM, .eps = RMS_EPS, .mode = 0 };
+        const nh_pc = MtpPrepPush{ .a_addr = hidden_in_addr, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = self.dAddr(self.sl.hc_normed), .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 };
         b.dispatch(self.pipes.mtp_prep, &ne_pc, S, 1, 1);
         b.dispatch(self.pipes.mtp_prep, &nh_pc, S, 1, 1);
         b.barrier();
 
         // 3. Concurrent fc_embedding (S rows) & fc_hidden (S*4 stream rows!)
-        self.dispatchQmm8(b, mtp.fc_embedding, self.sAddr(self.sl.ple_val), self.sAddr(self.sl.block_out), DIM, DIM, 64, S, 0);
-        self.dispatchQmm8(b, mtp.fc_hidden, self.sAddr(self.sl.hc_normed), self.sAddr(self.sl.ple_key), DIM, DIM, 64, S * HC_COUNT, 0);
+        self.dispatchQmm8(b, mtp.fc_embedding, self.dAddr(self.sl.ple_val), self.dAddr(self.sl.block_out), DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(b, mtp.fc_hidden, self.dAddr(self.sl.hc_normed), self.dAddr(self.sl.ple_key), DIM, DIM, 64, S * HC_COUNT, 0);
         b.barrier();
 
         // 4. Unit-weight combine into 4 HC streams -> sl.hyper[S, 8192]
-        const cb_pc = MtpPrepPush{ .a_addr = self.sAddr(self.sl.ple_key), .b_addr = self.sAddr(self.sl.block_out), .c_addr = self.sAddr(self.sl.hyper), .dim = DIM, .eps = RMS_EPS, .mode = 1 };
+        const cb_pc = MtpPrepPush{ .a_addr = self.dAddr(self.sl.ple_key), .b_addr = self.dAddr(self.sl.block_out), .c_addr = self.dAddr(self.sl.hyper), .dim = DIM, .eps = RMS_EPS, .mode = 1 };
         b.dispatch(self.pipes.mtp_prep, &cb_pc, DIM / 256, S, 1);
         b.barrier();
 
@@ -1704,18 +1757,18 @@ pub const Qwen4Model = struct {
         const lw = mtp.layer;
         const ac = self.mtp_kv_cache;
         self.recordHcMix(b, lw.attn_hc, S);
-        self.dispatchQmm8(b, lw.q_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
-        self.dispatchQmm8(b, lw.k_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
-        self.dispatchQmm8(b, lw.v_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
         b.barrier();
 
         const qkr_pc = AttnQkRopePush{
-            .qg_in_addr = self.sAddr(self.sl.attn_qg),
-            .k_in_addr = self.sAddr(self.sl.attn_k),
-            .v_in_addr = self.sAddr(self.sl.attn_v),
+            .qg_in_addr = self.dAddr(self.sl.attn_qg),
+            .k_in_addr = self.dAddr(self.sl.attn_k),
+            .v_in_addr = self.dAddr(self.sl.attn_v),
             .q_norm_addr = lw.q_norm,
             .k_norm_addr = lw.k_norm,
-            .q_out_addr = self.sAddr(self.sl.attn_q),
+            .q_out_addr = self.dAddr(self.sl.attn_q),
             .k_cache_addr = ac.k_addr,
             .v_cache_addr = ac.v_addr,
             .pos0 = pos0,
@@ -1727,11 +1780,11 @@ pub const Qwen4Model = struct {
         b.barrier();
 
         const sdpa_pc = AttnSdpaPush{
-            .q_addr = self.sAddr(self.sl.attn_q),
-            .qg_addr = self.sAddr(self.sl.attn_qg),
+            .q_addr = self.dAddr(self.sl.attn_q),
+            .qg_addr = self.dAddr(self.sl.attn_qg),
             .k_cache_addr = ac.k_addr,
             .v_cache_addr = ac.v_addr,
-            .out_addr = self.sAddr(self.sl.attn_out),
+            .out_addr = self.dAddr(self.sl.attn_out),
             .pos0 = pos0,
             .kv_stride = ac.kv_stride,
             .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)),
@@ -1740,45 +1793,53 @@ pub const Qwen4Model = struct {
         b.barrier();
 
         // Super-fused o_proj + HC inject directly into hyper (eliminates 1 barrier + block_out R/W!)
-        self.dispatchQmm8Extra(b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
+        self.dispatchQmm8Extra(b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
         b.barrier();
 
         self.recordHcMix(b, lw.mlp_hc, S);
         const pair_r = (S >= 2 and (S & 1) == 0);
-        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
+        const rp0 = MoeRouterPush{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.dAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
         b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
-        const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
+        const sh_gu = ShGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.dAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
         if (S == 2) {
             b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
         } else {
             b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
         }
-        self.dispatchQmm8(b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
+        self.dispatchQmm8(b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
         b.barrier();
 
-        const rp1 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.sAddr(self.sl.top8_idx), .w_out_addr = self.sAddr(self.sl.top8_w), .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+        const rp1 = MoeRouterPush{ .x_addr = self.dAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.dAddr(self.sl.top8_idx), .w_out_addr = self.dAddr(self.sl.top8_w), .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
         b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
-        self.dispatchQmm8(b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
+        self.dispatchQmm8(b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
         b.barrier();
 
-        const gu_pc = MoeGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
-        b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+        const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+        if (S == 2) {
+            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+        } else {
+            b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+        }
         b.barrier();
 
-        const dnf = MoeDownFusedPush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .rw_addr = self.sAddr(self.sl.top8_w), .sh_out_addr = self.sAddr(self.sl.sh_out), .sh_egate_addr = self.sAddr(self.sl.sh_egate), .hc_inject_addr = self.sAddr(self.sl.hc_inject), .hyper_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
-        b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
+        if (S == 2) {
+            b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
+        } else {
+            b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+        }
         b.barrier();
 
         // 6. Save last token's multi-stream -> mtp_own_hidden CONCURRENTLY with final_mixer (saves 1 barrier!)
-        const last_h_addr = self.sAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2;
-        const cp_pc = MtpPrepPush{ .a_addr = last_h_addr, .b_addr = 0, .c_addr = self.sAddr(self.sl.mtp_own_hidden), .dim = HC_DIM, .eps = 0.0, .mode = 2 };
+        const last_h_addr = self.dAddr(self.sl.hyper) + @as(u64, S - 1) * HC_DIM * 2;
+        const cp_pc = MtpPrepPush{ .a_addr = last_h_addr, .b_addr = 0, .c_addr = self.dAddr(self.sl.mtp_own_hidden), .dim = HC_DIM, .eps = 0.0, .mode = 2 };
         b.dispatch(self.pipes.mtp_prep, &cp_pc, HC_DIM / 256, 1, 1);
 
         if (compute_logits) {
             // Final HC mixer reads last_h_addr directly (in parallel with mtp_prep copy!) -> lm_head -> argmax
             self.recordHcMixFrom(b, mtp.final_mixer, last_h_addr, 1);
             const lm_pc = QmmAffine6Push{
-                .x_addr = self.sAddr(self.sl.mixed),
+                .x_addr = self.dAddr(self.sl.mixed),
                 .w_addr = self.lm_head.w,
                 .s_addr = self.lm_head.s,
                 .b_addr = self.lm_head.b,
@@ -1819,20 +1880,71 @@ pub const Qwen4Model = struct {
         @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], self.scratch.mapped[src_off .. src_off + bytes]);
     }
 
+    /// Copy `count` contiguous rows of `prefill_scratch.hyper[prefill_start..]` into `mtp_hidden_in[mtp_start..]`
+    /// AND save `prefill_scratch.hyper[tail_slot]` into `mtp_prev_tail` in ONE zero-alloc GPU transfer!
+    pub fn copyPrefillMtpChunk(self: *Qwen4Model, prefill_start: usize, mtp_start: usize, count: usize, tail_slot: usize) void {
+        const ps = self.prefill_scratch orelse return;
+        const row_bytes: u64 = HC_DIM * 2;
+        const tail_src: u64 = self.psl.hyper + @as(u64, tail_slot) * row_bytes;
+        const tail_dst: u64 = self.sl.mtp_prev_tail;
+        if (ps.is_host_visible) {
+            if (count > 0) {
+                const s: usize = @intCast(self.psl.hyper + @as(u64, prefill_start) * row_bytes);
+                const d: usize = @intCast(self.sl.mtp_hidden_in + @as(u64, mtp_start) * row_bytes);
+                const n: usize = @intCast(@as(u64, count) * row_bytes);
+                @memcpy(self.scratch.mapped[d .. d + n], ps.mapped[s .. s + n]);
+            }
+            const ts: usize = @intCast(tail_src);
+            const td: usize = @intCast(tail_dst);
+            const rb: usize = @intCast(row_bytes);
+            @memcpy(self.scratch.mapped[td .. td + rb], ps.mapped[ts .. ts + rb]);
+            return;
+        }
+        var b = self.ctx.batch();
+        b.begin() catch return;
+        if (count > 0) {
+            b.copyBuf(
+                ps,
+                self.psl.hyper + @as(u64, prefill_start) * row_bytes,
+                self.scratch,
+                self.sl.mtp_hidden_in + @as(u64, mtp_start) * row_bytes,
+                @as(u64, count) * row_bytes,
+            );
+        }
+        b.copyBuf(ps, tail_src, self.scratch, tail_dst, row_bytes);
+        b.submitAndWait() catch {};
+    }
+
     pub fn copyPrefillHyperToMtpIn(self: *Qwen4Model, prefill_slot: usize, mtp_slot: usize) void {
         const ps = self.prefill_scratch orelse return;
         const bytes: usize = HC_DIM * 2;
-        const src_off: usize = @as(usize, @intCast(self.psl.hyper)) + prefill_slot * bytes;
+        const src_off: u64 = self.psl.hyper + @as(u64, prefill_slot) * bytes;
         const dst_off: usize = @as(usize, @intCast(self.sl.mtp_hidden_in)) + mtp_slot * bytes;
-        @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[src_off .. src_off + bytes]);
+        if (ps.is_host_visible) {
+            const s: usize = @intCast(src_off);
+            @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[s .. s + bytes]);
+        } else {
+            var b = self.ctx.batch();
+            b.begin() catch return;
+            b.copyBuf(ps, src_off, self.scratch, @intCast(dst_off), bytes);
+            b.submitAndWait() catch {};
+        }
     }
 
     pub fn savePrefillTail(self: *Qwen4Model, prefill_slot: usize) void {
         const ps = self.prefill_scratch orelse return;
         const bytes: usize = HC_DIM * 2;
-        const src_off: usize = @as(usize, @intCast(self.psl.hyper)) + prefill_slot * bytes;
+        const src_off: u64 = self.psl.hyper + @as(u64, prefill_slot) * bytes;
         const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
-        @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[src_off .. src_off + bytes]);
+        if (ps.is_host_visible) {
+            const s: usize = @intCast(src_off);
+            @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[s .. s + bytes]);
+        } else {
+            var b = self.ctx.batch();
+            b.begin() catch return;
+            b.copyBuf(ps, src_off, self.scratch, @intCast(dst_off), bytes);
+            b.submitAndWait() catch {};
+        }
     }
 
     pub fn getLogitsBf16(self: *const Qwen4Model, slot: usize) []const u16 {
@@ -1843,6 +1955,7 @@ pub const Qwen4Model = struct {
 
     pub fn getPrefillLogitsBf16(self: *const Qwen4Model) []const u16 {
         const ps = self.prefill_scratch.?;
+        if (!ps.is_host_visible) return self.getLogitsBf16(0);
         const off: usize = @intCast(self.psl.logits_bf16);
         const ptr: [*]const u16 = @ptrCast(@alignCast(ps.mapped + off));
         return ptr[0..VOCAB];
@@ -1867,6 +1980,7 @@ pub const Qwen4Model = struct {
 
     pub fn getPrefillGpuCands(self: *const Qwen4Model) GpuCands {
         const ps = self.prefill_scratch orelse return .{ .ids = &.{}, .vals = &.{}, .overflow = true };
+        if (!ps.is_host_visible) return self.getGpuCands(0);
         const cnt_ptr: [*]const u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(self.psl.cand_cnt))));
         const raw_cnt = cnt_ptr[0];
         if (raw_cnt == 0 or raw_cnt > MAX_GPU_CANDS) {
@@ -1900,11 +2014,17 @@ pub const Qwen4Model = struct {
         const ple_off: usize = @intCast(self.sl.ple_conv_state);
         const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
         const stride_usize: usize = @intCast(self.gdn_state_stride);
-        const cur_off: usize = @as(usize, self.gdn_state_buf_idx) * stride_usize;
+        const cur_off: u64 = @as(u64, self.gdn_state_buf_idx) * self.gdn_state_stride;
+        const gdn_state = try allocator.alloc(u8, stride_usize);
+        errdefer allocator.free(gdn_state);
+        try self.ctx.downloadBuf(self.gdn_state_slab, cur_off, gdn_state);
+        const gdn_conv = try allocator.alloc(u8, @intCast(self.gdn_conv_slab.size));
+        errdefer allocator.free(gdn_conv);
+        try self.ctx.downloadBuf(self.gdn_conv_slab, 0, gdn_conv);
         var snap = PrefixSnapshot{
             .tokens = try allocator.dupe(u32, tokens),
-            .gdn_state = try allocator.dupe(u8, self.gdn_state_slab.slice()[cur_off .. cur_off + stride_usize]),
-            .gdn_conv = try allocator.dupe(u8, self.gdn_conv_slab.slice()),
+            .gdn_state = gdn_state,
+            .gdn_conv = gdn_conv,
             .ple_conv = try allocator.dupe(u8, self.scratch.mapped[ple_off .. ple_off + ple_sz]),
             .mtp_prev_tail = undefined,
             .ple_prev_toks = self.ple_prev_toks,
@@ -1919,10 +2039,9 @@ pub const Qwen4Model = struct {
         const ple_sz: usize = 9 * HC_DIM * 2;
         const ple_off: usize = @intCast(self.sl.ple_conv_state);
         const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
-        const stride_usize: usize = @intCast(self.gdn_state_stride);
-        @memcpy(self.gdn_state_slab.slice()[0..stride_usize], snap.gdn_state);
+        self.ctx.uploadBuf(self.gdn_state_slab, 0, snap.gdn_state) catch {};
         self.gdn_state_buf_idx = 0;
-        @memcpy(self.gdn_conv_slab.slice(), snap.gdn_conv);
+        self.ctx.uploadBuf(self.gdn_conv_slab, 0, snap.gdn_conv) catch {};
         @memcpy(self.scratch.mapped[ple_off .. ple_off + ple_sz], snap.ple_conv);
         @memcpy(self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2], &snap.mtp_prev_tail);
         self.ple_prev_toks = snap.ple_prev_toks;
@@ -1987,7 +2106,7 @@ pub const Qwen4Model = struct {
             b.barrier();
             const prev_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k - 1) * 4;
             const next_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k) * 4;
-            self.recordMtpStep(&b, mtp, prev_tok_addr, self.sAddr(self.sl.mtp_own_hidden), 1, cur_pos, next_tok_addr, true);
+            self.recordMtpStep(&b, mtp, prev_tok_addr, self.dAddr(self.sl.mtp_own_hidden), 1, cur_pos, next_tok_addr, true);
             cur_pos += 1;
         }
         // 2. Trunk GDN commit: O(1) ping-pong pointer flip on full accept (ZERO dispatches!),
@@ -2022,7 +2141,7 @@ pub const Qwen4Model = struct {
             b.barrier();
             const prev_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k - 1) * 4;
             const next_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k) * 4;
-            self.recordMtpStep(&b, mtp, prev_tok_addr, self.sAddr(self.sl.mtp_own_hidden), 1, cur_pos, next_tok_addr, true);
+            self.recordMtpStep(&b, mtp, prev_tok_addr, self.dAddr(self.sl.mtp_own_hidden), 1, cur_pos, next_tok_addr, true);
             cur_pos += 1;
         }
         try b.submitAndWait();
@@ -2062,12 +2181,12 @@ pub const Qwen4Model = struct {
         var b = self.ctx.batch();
         try b.begin();
 
-        // 1. Embed affine8 g=64 + tile 4x -> hyper[S, 8192]
+        // 1. Embed affine8 g=64 + tile 4x -> hyper[S, 8192] (in VRAM scratch!)
         const emb_pc = EmbedAffine8Push{
             .w_addr = self.embed_tokens.w,
             .s_addr = self.embed_tokens.s,
             .b_addr = self.embed_tokens.b,
-            .out_bf16 = self.sAddr(self.sl.hyper),
+            .out_bf16 = self.dAddr(self.sl.hyper),
             .tok_ids_addr = self.sAddr(self.sl.tok_ids),
             .tok_id = tokens[0],
             .dim = DIM,
@@ -2093,7 +2212,7 @@ pub const Qwen4Model = struct {
                 };
                 if (tap_slot) |slot| {
                     const tap_pc = DflashTapPush{
-                        .hyper_addr = self.sAddr(self.sl.hyper),
+                        .hyper_addr = self.dAddr(self.sl.hyper),
                         .tap_addr = self.dflash_tap_addr,
                         .dim = DIM,
                         .num_taps = 5,
@@ -2105,19 +2224,19 @@ pub const Qwen4Model = struct {
 
             // Layer 1 PLE injection (runs ONCE per step!)
             if (lw.has_ple) {
-                self.dispatchQmm8(&b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.sAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, self.ple.value_proj, self.sAddr(self.sl.ple_emb), self.sAddr(self.sl.ple_val), DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, self.ple.value_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_val), DIM, DIM, 64, S, 0);
                 b.barrier();
 
                 const pg_pc = PlePostPush{
-                    .a_addr = self.sAddr(self.sl.ple_key),
-                    .b_addr = self.sAddr(self.sl.hyper),
-                    .c_addr = self.sAddr(self.sl.ple_val),
+                    .a_addr = self.dAddr(self.sl.ple_key),
+                    .b_addr = self.dAddr(self.sl.hyper),
+                    .c_addr = self.dAddr(self.sl.ple_val),
                     .d_addr = self.ple.norm_key,
                     .e_addr = self.ple.norm_query,
                     .f_addr = self.ple.norm_conv,
-                    .g_addr = self.sAddr(self.sl.ple_gated),
-                    .h_addr = self.sAddr(self.sl.ple_conv_in),
+                    .g_addr = self.dAddr(self.sl.ple_gated),
+                    .h_addr = self.dAddr(self.sl.ple_conv_in),
                     .dim = DIM,
                     .S = S,
                     .eps = RMS_EPS,
@@ -2127,9 +2246,9 @@ pub const Qwen4Model = struct {
                 b.barrier();
 
                 const pc_pc = PlePostPush{
-                    .a_addr = self.sAddr(self.sl.ple_conv_in),
-                    .b_addr = self.sAddr(self.sl.ple_gated),
-                    .c_addr = self.sAddr(self.sl.hyper),
+                    .a_addr = self.dAddr(self.sl.ple_conv_in),
+                    .b_addr = self.dAddr(self.sl.ple_gated),
+                    .c_addr = self.dAddr(self.sl.hyper),
                     .d_addr = self.ple.conv1d_w,
                     .e_addr = self.sAddr(self.sl.ple_conv_state),
                     .f_addr = if (spec_verify) self.sAddr(self.sl.ple_conv_hist) else 0,
@@ -2150,20 +2269,20 @@ pub const Qwen4Model = struct {
             // B. Token Mixer (30x GatedDeltaNet or 10x FullAttention)
             if (!lw.is_full_attn) {
                 const gc = self.gdn_caches[lw.gdn_idx];
-                const qkv_silu_addr = if (spec_verify) gc.spec_qkv_addr else self.sAddr(self.sl.gdn_qkv_silu);
-                const a_addr = if (spec_verify) gc.spec_a_addr else self.sAddr(self.sl.gdn_a);
-                const b_addr = if (spec_verify) gc.spec_b_addr else self.sAddr(self.sl.gdn_b);
+                const qkv_silu_addr = if (spec_verify) gc.spec_qkv_addr else self.dAddr(self.sl.gdn_qkv_silu);
+                const a_addr = if (spec_verify) gc.spec_a_addr else self.dAddr(self.sl.gdn_a);
+                const b_addr = if (spec_verify) gc.spec_b_addr else self.dAddr(self.sl.gdn_b);
 
                 // Stage 0: Concurrent in_proj_qkv, in_proj_z, in_proj_a, in_proj_b
-                self.dispatchQmm8(&b, lw.in_proj_qkv, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_z, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_a, self.sAddr(self.sl.mixed), a_addr, GDN_NV, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_b, self.sAddr(self.sl.mixed), b_addr, GDN_NV, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.in_proj_a, self.dAddr(self.sl.mixed), a_addr, GDN_NV, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.in_proj_b, self.dAddr(self.sl.mixed), b_addr, GDN_NV, DIM, 64, S, 0);
                 b.barrier();
 
                 // Stage 1: Fused Conv1d+SiLU+L2Norm
                 const cv_pc = GdnConvPush{
-                    .x_addr = self.sAddr(self.sl.gdn_qkv),
+                    .x_addr = self.dAddr(self.sl.gdn_qkv),
                     .state_addr = gc.conv_addr,
                     .w_addr = lw.gdn_conv_w,
                     .out_addr = qkv_silu_addr,
@@ -2188,7 +2307,7 @@ pub const Qwen4Model = struct {
                     .dt_bias_addr = lw.gdn_dt_bias,
                     .state_addr = cur_st,
                     .state_out_addr = out_st,
-                    .y_addr = self.sAddr(self.sl.gdn_y),
+                    .y_addr = self.dAddr(self.sl.gdn_y),
                     .S = S,
                     .flags = 3, // write_y | write_state
                 };
@@ -2197,34 +2316,34 @@ pub const Qwen4Model = struct {
 
                 // RMSNormGated (sigmoid(z)) -> fused out_proj + HC inject directly into hyper!
                 const ng_pc = RmsNormGatedPush{
-                    .x_addr = self.sAddr(self.sl.gdn_y),
-                    .z_addr = self.sAddr(self.sl.gdn_z),
+                    .x_addr = self.dAddr(self.sl.gdn_y),
+                    .z_addr = self.dAddr(self.sl.gdn_z),
                     .w_addr = lw.gdn_norm_w,
-                    .out_addr = self.sAddr(self.sl.gdn_norm_out),
+                    .out_addr = self.dAddr(self.sl.gdn_norm_out),
                     .eps = RMS_EPS,
                 };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                 b.barrier();
 
-                self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
+                self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                 b.barrier();
             } else {
                 const ac = self.attn_caches[lw.attn_idx];
 
                 // Concurrent q_proj (q+gate), k_proj, v_proj
-                self.dispatchQmm8(&b, lw.q_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.k_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.v_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(&b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
                 b.barrier();
 
                 // Fused Q/K RMSNorm + Partial NeoX RoPE (rotary_dim=64) + KV Cache Write
                 const qkr_pc = AttnQkRopePush{
-                    .qg_in_addr = self.sAddr(self.sl.attn_qg),
-                    .k_in_addr = self.sAddr(self.sl.attn_k),
-                    .v_in_addr = self.sAddr(self.sl.attn_v),
+                    .qg_in_addr = self.dAddr(self.sl.attn_qg),
+                    .k_in_addr = self.dAddr(self.sl.attn_k),
+                    .v_in_addr = self.dAddr(self.sl.attn_v),
                     .q_norm_addr = lw.q_norm,
                     .k_norm_addr = lw.k_norm,
-                    .q_out_addr = self.sAddr(self.sl.attn_q),
+                    .q_out_addr = self.dAddr(self.sl.attn_q),
                     .k_cache_addr = ac.k_addr,
                     .v_cache_addr = ac.v_addr,
                     .pos0 = self.pos,
@@ -2237,11 +2356,11 @@ pub const Qwen4Model = struct {
 
                 // Split-K FlashDecoding Causal GQA + Fused Output Sigmoid Gate
                 const sdpa_pc = AttnSdpaPush{
-                    .q_addr = self.sAddr(self.sl.attn_q),
-                    .qg_addr = self.sAddr(self.sl.attn_qg),
+                    .q_addr = self.dAddr(self.sl.attn_q),
+                    .qg_addr = self.dAddr(self.sl.attn_qg),
                     .k_cache_addr = ac.k_addr,
                     .v_cache_addr = ac.v_addr,
-                    .out_addr = self.sAddr(self.sl.attn_out),
+                    .out_addr = self.dAddr(self.sl.attn_out),
                     .pos0 = self.pos,
                     .kv_stride = ac.kv_stride,
                     .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)),
@@ -2250,7 +2369,7 @@ pub const Qwen4Model = struct {
                 b.barrier();
 
                 // Fused o_proj + HC inject directly into hyper (eliminates 10 barriers!)
-                self.dispatchQmm8Extra(&b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
+                self.dispatchQmm8Extra(&b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
                 b.barrier();
             }
 
@@ -2261,9 +2380,9 @@ pub const Qwen4Model = struct {
             //    Phase 0: Router GEMV + Fused Shared Expert gate+up+SiLU + shared_expert_gate ALL IN PARALLEL!
             const pair_r = (S >= 2 and (S & 1) == 0);
             const rp0 = MoeRouterPush{
-                .x_addr = self.sAddr(self.sl.mixed),
+                .x_addr = self.dAddr(self.sl.mixed),
                 .w_addr = lw.router_w,
-                .idx_out_addr = self.sAddr(self.sl.router_logits),
+                .idx_out_addr = self.dAddr(self.sl.router_logits),
                 .w_out_addr = 0,
                 .dim = DIM,
                 .num_experts = NUM_EXPERTS,
@@ -2272,14 +2391,14 @@ pub const Qwen4Model = struct {
             };
             b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
             const sh_gu = ShGateUpPush{
-                .x_addr = self.sAddr(self.sl.mixed),
+                .x_addr = self.dAddr(self.sl.mixed),
                 .gw_addr = lw.sh_gate.w,
                 .gs_addr = lw.sh_gate.s,
                 .gb_addr = lw.sh_gate.b,
                 .uw_addr = lw.sh_up.w,
                 .us_addr = lw.sh_up.s,
                 .ub_addr = lw.sh_up.b,
-                .out_addr = self.sAddr(self.sl.sh_mid),
+                .out_addr = self.dAddr(self.sl.sh_mid),
                 .H = SHARED_INTER,
                 .K = DIM,
             };
@@ -2288,60 +2407,76 @@ pub const Qwen4Model = struct {
             } else {
                 b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
             }
-            self.dispatchQmm8(&b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
+            self.dispatchQmm8(&b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
             b.barrier();
 
             //    Phase 1: Router top-8 softmax HIDDEN BEHIND Shared Expert down_proj CONCURRENTLY!
             const rp1 = MoeRouterPush{
-                .x_addr = self.sAddr(self.sl.router_logits),
+                .x_addr = self.dAddr(self.sl.router_logits),
                 .w_addr = 0,
-                .idx_out_addr = self.sAddr(self.sl.top8_idx),
-                .w_out_addr = self.sAddr(self.sl.top8_w),
+                .idx_out_addr = self.dAddr(self.sl.top8_idx),
+                .w_out_addr = self.dAddr(self.sl.top8_w),
                 .dim = S,
                 .num_experts = NUM_EXPERTS,
                 .top_k = TOP_K,
                 .phase = 1,
             };
             b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
-            self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
+            self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
-            //    Phase 2: Routed MoE Gate+Up+SiLU
+            //    Phase 2: Routed MoE Gate+Up+SiLU (expert-deduplicated for S=2!)
             const gu_pc = MoeGateUpPush{
-                .x_addr = self.sAddr(self.sl.mixed),
+                .x_addr = self.dAddr(self.sl.mixed),
                 .gw_addr = lw.sw_gate.w,
                 .gs_addr = lw.sw_gate.s,
                 .gb_addr = lw.sw_gate.b,
                 .uw_addr = lw.sw_up.w,
                 .us_addr = lw.sw_up.s,
                 .ub_addr = lw.sw_up.b,
-                .idx_addr = self.sAddr(self.sl.top8_idx),
-                .out_addr = self.sAddr(self.sl.moe_mid),
+                .idx_addr = self.dAddr(self.sl.top8_idx),
+                .out_addr = self.dAddr(self.sl.moe_mid),
                 .H = MOE_INTER,
                 .K = DIM,
                 .top_k = TOP_K,
                 .group_size = 64,
             };
-            b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+            if (S == 2) {
+                b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+            } else {
+                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+            }
             b.barrier();
 
             //    Phase 3: Super-fused MoE down_proj (all 8 experts) + weighted combine + shared_out + HC Inject!
             const dnf = MoeDownFusedPush{
-                .mid_addr = self.sAddr(self.sl.moe_mid),
+                .mid_addr = self.dAddr(self.sl.moe_mid),
                 .w_addr = lw.sw_down.w,
                 .s_addr = lw.sw_down.s,
                 .b_addr = lw.sw_down.b,
-                .idx_addr = self.sAddr(self.sl.top8_idx),
-                .rw_addr = self.sAddr(self.sl.top8_w),
-                .sh_out_addr = self.sAddr(self.sl.sh_out),
-                .sh_egate_addr = self.sAddr(self.sl.sh_egate),
-                .hc_inject_addr = self.sAddr(self.sl.hc_inject),
-                .hyper_addr = self.sAddr(self.sl.hyper),
+                .idx_addr = self.dAddr(self.sl.top8_idx),
+                .rw_addr = self.dAddr(self.sl.top8_w),
+                .sh_out_addr = self.dAddr(self.sl.sh_out),
+                .sh_egate_addr = self.dAddr(self.sl.sh_egate),
+                .hc_inject_addr = self.dAddr(self.sl.hc_inject),
+                .hyper_addr = self.dAddr(self.sl.hyper),
                 .M = DIM,
                 .K = MOE_INTER,
             };
-            b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+            if (S == 2) {
+                b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
+            } else {
+                b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+            }
             b.barrier();
+        }
+
+        // Copy tiny final hyper[S, 8192] (16 KiB * S) back to host scratch if MTP needs it
+        if (self.mtp != null) {
+            if (self.vram_scratch) |vs| {
+                b.barrierComputeToTransfer();
+                b.copyBuf(vs, self.sl.hyper, self.scratch, self.sl.hyper, @as(u64, S) * HC_DIM * 2);
+            }
         }
 
         // 3. Final Hyper-Connection Mixer + Affine6 LM Head + Greedy Argmax (NO softcap!)
@@ -2349,7 +2484,7 @@ pub const Qwen4Model = struct {
             self.recordHcMix(&b, self.final_mixer, S);
 
             const lm_pc = QmmAffine6Push{
-                .x_addr = self.sAddr(self.sl.mixed),
+                .x_addr = self.dAddr(self.sl.mixed),
                 .w_addr = self.lm_head.w,
                 .s_addr = self.lm_head.s,
                 .b_addr = self.lm_head.b,
@@ -2417,11 +2552,17 @@ pub const Qwen4Model = struct {
 
         const gdn_row_bytes: usize = GDN_CONV_DIM * 2;
         const gdn_shift: usize = @as(usize, keep) * gdn_row_bytes;
-        for (self.gdn_caches) |gc| {
-            @memcpy(
-                self.gdn_conv_slab.mapped[gc.conv_off .. gc.conv_off + 3 * gdn_row_bytes],
-                self.gdn_conv_slab.mapped[gc.hist_off + gdn_shift .. gc.hist_off + gdn_shift + 3 * gdn_row_bytes],
-            );
+        if (self.gdn_conv_slab.is_host_visible) {
+            for (self.gdn_caches) |gc| {
+                @memcpy(
+                    self.gdn_conv_slab.mapped[gc.conv_off .. gc.conv_off + 3 * gdn_row_bytes],
+                    self.gdn_conv_slab.mapped[gc.hist_off + gdn_shift .. gc.hist_off + gdn_shift + 3 * gdn_row_bytes],
+                );
+            }
+        } else {
+            for (self.gdn_caches) |gc| {
+                b.copyBuf(self.gdn_conv_slab, gc.hist_off + gdn_shift, self.gdn_conv_slab, gc.conv_off, 3 * gdn_row_bytes);
+            }
         }
 
         // 2. Advance all 30 active GDN states in-place by exact `keep` tokens (cur half is untouched!)
@@ -2713,20 +2854,39 @@ pub const Qwen4Model = struct {
         const use_ane = (ane_se != null and S == 512);
 
         if (self.prefill_scratch == null) {
-            const buf = try self.ctx.allocBuf(self.psl.total_size);
-            @memset(buf.slice(), 0);
+            const buf = self.ctx.allocDeviceBuf(self.psl.total_size) catch try self.ctx.allocBuf(self.psl.total_size);
+            try self.ctx.zeroBuf(buf, 0, buf.size);
             self.prefill_scratch = buf;
         }
         const ps = self.prefill_scratch.?;
         const pl = self.psl;
         const base = ps.addr;
 
+        var tok_ids_addr: u64 = base + pl.tok_ids;
+        var ple_emb_addr: u64 = base + pl.ple_emb;
+        var tok_dst: [*]u32 = undefined;
+        var ple_emb_dst: [*]u16 = undefined;
+        if (ps.is_host_visible) {
+            tok_dst = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.tok_ids))));
+            ple_emb_dst = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.ple_emb))));
+        } else {
+            if (self.prefill_io == null) {
+                const io_sz: u64 = 2048 + 512 * DIM * 2;
+                const iob = try self.ctx.allocBuf(io_sz);
+                @memset(iob.slice(), 0);
+                self.prefill_io = iob;
+            }
+            const pio = self.prefill_io.?;
+            tok_ids_addr = pio.addr;
+            ple_emb_addr = pio.addr + 2048;
+            tok_dst = @ptrCast(@alignCast(pio.mapped));
+            ple_emb_dst = @ptrCast(@alignCast(pio.mapped + 2048));
+        }
+
         const t_all0 = nowNs();
 
         // 0. Zero-copy mmap PLE lookup in MAX_BATCH slices (batch-parallel MADV_WILLNEED)
-        const tok_dst: [*]u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.tok_ids))));
         for (tokens, 0..) |t, i| tok_dst[i] = t;
-        const ple_emb_dst: [*]u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.ple_emb))));
         var poff: usize = 0;
         while (poff < tokens.len) {
             const n: usize = @min(MAX_BATCH, tokens.len - poff);
@@ -2736,7 +2896,7 @@ pub const Qwen4Model = struct {
         const ple_ms = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1e6;
 
         const recordTokenMixerAndMlpHc = struct {
-            fn run(m: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, l: usize, base_a: u64, pl_a: ScratchLayout, S_a: u32) void {
+            fn run(m: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, l: usize, base_a: u64, pl_a: ScratchLayout, S_a: u32, tok_addr_a: u64, ple_addr_a: u64) void {
                 const lw = m.layers[l];
                 if (l == 0) {
                     const emb_pc = EmbedAffine8Push{
@@ -2744,7 +2904,7 @@ pub const Qwen4Model = struct {
                         .s_addr = m.embed_tokens.s,
                         .b_addr = m.embed_tokens.b,
                         .out_bf16 = base_a + pl_a.hyper,
-                        .tok_ids_addr = base_a + pl_a.tok_ids,
+                        .tok_ids_addr = tok_addr_a,
                         .tok_id = 0,
                         .dim = DIM,
                         .group_size = 64,
@@ -2774,8 +2934,8 @@ pub const Qwen4Model = struct {
                     }
                 }
                 if (lw.has_ple) {
-                    m.dispatchQmm8(b, m.ple.key_proj, base_a + pl_a.ple_emb, base_a + pl_a.ple_key, HC_DIM, DIM, 64, S_a, 0);
-                    m.dispatchQmm8(b, m.ple.value_proj, base_a + pl_a.ple_emb, base_a + pl_a.ple_val, DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, m.ple.key_proj, ple_addr_a, base_a + pl_a.ple_key, HC_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, m.ple.value_proj, ple_addr_a, base_a + pl_a.ple_val, DIM, DIM, 64, S_a, 0);
                     b.barrier();
                     const pg_pc = PlePostPush{
                         .a_addr = base_a + pl_a.ple_key,
@@ -2856,7 +3016,7 @@ pub const Qwen4Model = struct {
                     b.dispatch(m.pipes.attn_qk_rope, &qkr_pc, 20, S_a, 1);
                     b.barrier();
 
-                    if (S_a >= 32) {
+                    if (S_a >= 32 and m.ctx.info.has_coop_mat) {
                         const fl_pc = AttnFlashPush{ .q_addr = base_a + pl_a.attn_q, .qg_addr = base_a + pl_a.attn_qg, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = base_a + pl_a.attn_out, .pos0 = m.pos, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)), .S = S_a };
                         b.dispatch(m.pipes.attn_flash, &fl_pc, ATTN_NH, (S_a + 31) / 32, 1);
                     } else {
@@ -2883,9 +3043,9 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
+                recordTokenMixerAndMlpHc(self, &b, l, base, pl, S, tok_ids_addr, ple_emb_addr);
 
-                if (S >= 32) {
+                if (S >= 32 and self.ctx.info.has_coop_mat) {
                     const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
                     b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
                 } else {
@@ -2914,10 +3074,12 @@ pub const Qwen4Model = struct {
             if (compute_last_logits) {
                 const last_h = base + pl.hyper + @as(u64, S - 1) * HC_DIM * 2;
                 self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
-                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                const out_base = if (ps.is_host_visible) base else self.scratch.addr;
+                const out_l = if (ps.is_host_visible) pl else self.sl;
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = out_base + out_l.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
                 b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                 b.barrier();
-                self.recordArgmaxFast(&b, base + pl.logits_bf16, base, pl, base + pl.out_tok, base + pl.out_val, 1, write_logits_f32);
+                self.recordArgmaxFast(&b, out_base + out_l.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
             }
             const t_g0 = nowNs();
             try b.submitAndWait();
@@ -3015,7 +3177,7 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
                         b.barrier();
                     }
-                    recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
+                    recordTokenMixerAndMlpHc(self, &b, l, base, pl, S, tok_ids_addr, ple_emb_addr);
                     try b.submitAndWait();
                     gpu_attn_ns += nowNs() - ta0;
                 }
@@ -3023,8 +3185,13 @@ pub const Qwen4Model = struct {
                 // Submit B (ASYNC): Borealis GPU runs coopmat router + indirect Routed MoE || Dual-ANE runs Shared Expert!
                 const tb0 = nowNs();
                 try b.begin();
-                const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
-                b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                if (self.ctx.info.has_apple_frag_rc) {
+                    const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
+                    b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                } else {
+                    const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
+                    b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
+                }
                 self.dispatchQmm8(&b, lw.sh_expert_gate, base + pl.mixed, base + pl.sh_egate, 1, DIM, 64, S, 0);
                 b.barrier();
 
@@ -3052,17 +3219,22 @@ pub const Qwen4Model = struct {
             if (compute_last_logits) {
                 const last_h = base + pl.hyper + @as(u64, S - 1) * HC_DIM * 2;
                 self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
-                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                const out_base = if (ps.is_host_visible) base else self.scratch.addr;
+                const out_l = if (ps.is_host_visible) pl else self.sl;
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = out_base + out_l.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
                 b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                 b.barrier();
-                self.recordArgmaxFast(&b, base + pl.logits_bf16, base, pl, base + pl.out_tok, base + pl.out_val, 1, write_logits_f32);
+                self.recordArgmaxFast(&b, out_base + out_l.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
             }
             try b.submitAndWait();
             gpu_attn_ns += nowNs() - tf0;
         }
 
         self.pos += S;
-        const tok_out: [*]const u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.out_tok))));
+        const tok_out: [*]const u32 = if (ps.is_host_visible)
+            @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.out_tok))))
+        else
+            @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_tok))));
         return PrefillResult{
             .next_tok = if (compute_last_logits) tok_out[0] else 0,
             .ple_ms = ple_ms,
@@ -3083,8 +3255,8 @@ pub const Qwen4Model = struct {
         }.f;
 
         if (self.prefill_scratch == null) {
-            const buf = try self.ctx.allocBuf(self.psl.total_size);
-            @memset(buf.slice(), 0);
+            const buf = self.ctx.allocDeviceBuf(self.psl.total_size) catch try self.ctx.allocBuf(self.psl.total_size);
+            try self.ctx.zeroBuf(buf, 0, buf.size);
             self.prefill_scratch = buf;
         }
         const ps = self.prefill_scratch.?;
@@ -3239,8 +3411,13 @@ pub const Qwen4Model = struct {
                 const qkr_pc = AttnQkRopePush{ .qg_in_addr = base + pl.attn_qg, .k_in_addr = base + pl.attn_k, .v_in_addr = base + pl.attn_v, .q_norm_addr = lw.q_norm, .k_norm_addr = lw.k_norm, .q_out_addr = base + pl.attn_q, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .pos0 = 0, .kv_stride = ac.kv_stride, .rope_theta = ROPE_THETA, .eps = RMS_EPS };
                 b.dispatch(self.pipes.attn_qk_rope, &qkr_pc, 20, S, 1);
                 b.barrier();
-                const fl_pc = AttnFlashPush{ .q_addr = base + pl.attn_q, .qg_addr = base + pl.attn_qg, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = base + pl.attn_out, .pos0 = 0, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)), .S = S };
-                b.dispatch(self.pipes.attn_flash, &fl_pc, ATTN_NH, (S + 31) / 32, 1);
+                if (self.ctx.info.has_coop_mat) {
+                    const fl_pc = AttnFlashPush{ .q_addr = base + pl.attn_q, .qg_addr = base + pl.attn_qg, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = base + pl.attn_out, .pos0 = 0, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)), .S = S };
+                    b.dispatch(self.pipes.attn_flash, &fl_pc, ATTN_NH, (S + 31) / 32, 1);
+                } else {
+                    const sdpa_pc = AttnSdpaPush{ .q_addr = base + pl.attn_q, .qg_addr = base + pl.attn_qg, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = base + pl.attn_out, .pos0 = 0, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)) };
+                    b.dispatch(self.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S, 1);
+                }
                 b.barrier();
                 self.dispatchQmm8(&b, lw.o_proj, base + pl.attn_out, base + pl.block_out, DIM, ATTN_Q_DIM, 64, S, 0);
                 b.barrier();
@@ -3254,8 +3431,13 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
-                b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                if (self.ctx.info.has_coop_mat) {
+                    const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
+                    b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                } else {
+                    const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
+                    b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
+                }
                 b.barrier();
                 const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
                 b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
@@ -3271,11 +3453,16 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
-                b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
-                b.barrierIndirect();
-                const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM };
-                b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
+                if (self.ctx.info.has_coop_mat) {
+                    const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
+                    b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
+                    b.barrierIndirect();
+                    const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM };
+                    b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
+                } else {
+                    const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+                    b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                }
                 b.barrier();
             }
             try b.submitAndWait();
@@ -3285,8 +3472,13 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER };
-                b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
+                if (self.ctx.info.has_coop_mat) {
+                    const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER };
+                    b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
+                } else {
+                    const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
+                    b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
+                }
                 b.barrier();
             }
             try b.submitAndWait();
@@ -3370,22 +3562,22 @@ pub const Qwen4Model = struct {
                         const lw = self.layers[l];
                         if (lw.is_full_attn) continue;
                         const gc = self.gdn_caches[lw.gdn_idx];
-                        self.dispatchQmm8(&b, lw.in_proj_qkv, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
-                        self.dispatchQmm8(&b, lw.in_proj_z, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
-                        self.dispatchQmm8(&b, lw.in_proj_a, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_a), GDN_NV, DIM, 64, S, 0);
-                        self.dispatchQmm8(&b, lw.in_proj_b, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_b), GDN_NV, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.in_proj_a, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_a), GDN_NV, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.in_proj_b, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_b), GDN_NV, DIM, 64, S, 0);
                         b.barrier();
-                        const cv_pc = GdnConvPush{ .x_addr = self.sAddr(self.sl.gdn_qkv), .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = self.sAddr(self.sl.gdn_qkv_silu), .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 2 };
+                        const cv_pc = GdnConvPush{ .x_addr = self.dAddr(self.sl.gdn_qkv), .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = self.dAddr(self.sl.gdn_qkv_silu), .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 2 };
                         b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                         b.barrier();
                         const cur_st = self.gdnStateAddr(gc);
-                        const dl_pc = GdnDeltaPush{ .qkv_addr = self.sAddr(self.sl.gdn_qkv_silu), .a_addr = self.sAddr(self.sl.gdn_a), .b_addr = self.sAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = self.sAddr(self.sl.gdn_y), .S = S, .flags = 3 };
+                        const dl_pc = GdnDeltaPush{ .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu), .a_addr = self.dAddr(self.sl.gdn_a), .b_addr = self.dAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = self.dAddr(self.sl.gdn_y), .S = S, .flags = 3 };
                         b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                         b.barrier();
-                        const ng_pc = RmsNormGatedPush{ .x_addr = self.sAddr(self.sl.gdn_y), .z_addr = self.sAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.sAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
+                        const ng_pc = RmsNormGatedPush{ .x_addr = self.dAddr(self.sl.gdn_y), .z_addr = self.dAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.dAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
                         b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                         b.barrier();
-                        self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
+                        self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -3403,17 +3595,17 @@ pub const Qwen4Model = struct {
                         const lw = self.layers[l];
                         if (!lw.is_full_attn) continue;
                         const ac = self.attn_caches[lw.attn_idx];
-                        self.dispatchQmm8(&b, lw.q_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
-                        self.dispatchQmm8(&b, lw.k_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
-                        self.dispatchQmm8(&b, lw.v_proj, self.sAddr(self.sl.mixed), self.sAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
                         b.barrier();
-                        const qkr_pc = AttnQkRopePush{ .qg_in_addr = self.sAddr(self.sl.attn_qg), .k_in_addr = self.sAddr(self.sl.attn_k), .v_in_addr = self.sAddr(self.sl.attn_v), .q_norm_addr = lw.q_norm, .k_norm_addr = lw.k_norm, .q_out_addr = self.sAddr(self.sl.attn_q), .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .pos0 = 16, .kv_stride = ac.kv_stride, .rope_theta = ROPE_THETA, .eps = RMS_EPS };
+                        const qkr_pc = AttnQkRopePush{ .qg_in_addr = self.dAddr(self.sl.attn_qg), .k_in_addr = self.dAddr(self.sl.attn_k), .v_in_addr = self.dAddr(self.sl.attn_v), .q_norm_addr = lw.q_norm, .k_norm_addr = lw.k_norm, .q_out_addr = self.dAddr(self.sl.attn_q), .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .pos0 = 16, .kv_stride = ac.kv_stride, .rope_theta = ROPE_THETA, .eps = RMS_EPS };
                         b.dispatch(self.pipes.attn_qk_rope, &qkr_pc, 20, S, 1);
                         b.barrier();
-                        const sdpa_pc = AttnSdpaPush{ .q_addr = self.sAddr(self.sl.attn_q), .qg_addr = self.sAddr(self.sl.attn_qg), .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = self.sAddr(self.sl.attn_out), .pos0 = 16, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)) };
+                        const sdpa_pc = AttnSdpaPush{ .q_addr = self.dAddr(self.sl.attn_q), .qg_addr = self.dAddr(self.sl.attn_qg), .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = self.dAddr(self.sl.attn_out), .pos0 = 16, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)) };
                         b.dispatch(self.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S, 1);
                         b.barrier();
-                        self.dispatchQmm8(&b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.block_out), DIM, ATTN_Q_DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.block_out), DIM, ATTN_Q_DIM, 64, S, 0);
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -3430,25 +3622,33 @@ pub const Qwen4Model = struct {
                     for (0..NUM_LAYERS) |l| {
                         const lw = self.layers[l];
                         const pair_r = (S >= 2 and (S & 1) == 0);
-                        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
+                        const rp0 = MoeRouterPush{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.dAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
                         b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
-                        const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
+                        const sh_gu = ShGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.dAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
                         if (S == 2) {
                             b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
                         } else {
                             b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
                         }
-                        self.dispatchQmm8(&b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
                         b.barrier();
-                        const rp1 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.sAddr(self.sl.top8_idx), .w_out_addr = self.sAddr(self.sl.top8_w), .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+                        const rp1 = MoeRouterPush{ .x_addr = self.dAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.dAddr(self.sl.top8_idx), .w_out_addr = self.dAddr(self.sl.top8_w), .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
                         b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
-                        self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
+                        self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
                         b.barrier();
-                        const gu_pc = MoeGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
-                        b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                        const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+                        if (S == 2) {
+                            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+                        } else {
+                            b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                        }
                         b.barrier();
-                        const dnf = MoeDownFusedPush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .rw_addr = self.sAddr(self.sl.top8_w), .sh_out_addr = self.sAddr(self.sl.sh_out), .sh_egate_addr = self.sAddr(self.sl.sh_egate), .hc_inject_addr = self.sAddr(self.sl.hc_inject), .hyper_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
-                        b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+                        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
+                        if (S == 2) {
+                            b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
+                        } else {
+                            b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+                        }
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -3462,7 +3662,7 @@ pub const Qwen4Model = struct {
                 const t0 = nowNs();
                 for (0..iters) |_| {
                     try b.begin();
-                    const lm_pc = QmmAffine6Push{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = self.sAddr(self.sl.logits_bf16), .M = VOCAB, .K = DIM, .group_size = 64, .S = S };
+                    const lm_pc = QmmAffine6Push{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = self.sAddr(self.sl.logits_bf16), .M = VOCAB, .K = DIM, .group_size = 64, .S = S };
                     if (S == 1) {
                         b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                     } else {

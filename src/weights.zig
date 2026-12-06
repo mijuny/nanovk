@@ -15,25 +15,60 @@ pub const TensorGpu = struct {
     ndim: u8,
 };
 
-/// Chunked 512 MiB UMA slab allocator for GPU weights (keeps vkAllocateMemory count ~30
-/// even for 15+ GB checkpoints, with 256-byte BDA alignment for every tensor).
+/// Chunked 512 MiB UMA / hybrid discrete-VRAM + pinned-RAM slab allocator for GPU weights
+/// (keeps vkAllocateMemory count ~30 even for 20+ GB checkpoints, with 256-byte BDA alignment).
 pub const WeightStore = struct {
     allocator: std.mem.Allocator,
     ctx: *const vk_ctx.VkCtx,
     slabs: std.ArrayList(vk_ctx.GpuBuf),
     cur_offset: u64,
     slab_size: u64,
+    vram_slabs: std.ArrayList(vk_ctx.GpuBuf),
+    vram_pack_slab: ?usize,
+    vram_cur_offset: u64,
+    vram_slab_size: u64,
+    vram_budget_bytes: u64,
+    vram_alloc_bytes: u64,
+    vram_bytes: u64,
+    host_bytes: u64,
     total_bytes: u64,
     map: std.StringHashMap(TensorGpu),
     owned_keys: std.ArrayList([]u8),
 
+    fn defaultVramBudget(ctx: *const vk_ctx.VkCtx, reserve: u64) u64 {
+        if (!ctx.info.is_discrete) return 0;
+        if (std.c.getenv("NANOVK_VRAM_MB")) |val_z| {
+            const val = std.mem.sliceTo(val_z, 0);
+            if (std.fmt.parseInt(u64, val, 10)) |mb| {
+                return mb * 1024 * 1024;
+            } else |_| {}
+        }
+        const avail = ctx.info.device_local_avail_bytes;
+        if (avail > reserve) {
+            return avail - reserve;
+        }
+        return avail / 2;
+    }
+
     pub fn init(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx) WeightStore {
+        return initWithReserve(allocator, ctx, 1536 * 1024 * 1024);
+    }
+
+    pub fn initWithReserve(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, vram_reserve_bytes: u64) WeightStore {
         return .{
             .allocator = allocator,
             .ctx = ctx,
             .slabs = .empty,
             .cur_offset = 0,
-            .slab_size = 512 * 1024 * 1024, // 512 MiB slabs (< 2 GiB, clean UMA allocation)
+            .slab_size = 512 * 1024 * 1024, // 512 MiB slabs (< 2 GiB, clean UMA / pinned-RAM allocation)
+            .vram_slabs = .empty,
+            .vram_pack_slab = null,
+            .vram_cur_offset = 0,
+            .vram_slab_size = 128 * 1024 * 1024, // 128 MiB pack slabs for small/medium tensors
+            .vram_budget_bytes = defaultVramBudget(ctx, vram_reserve_bytes),
+            .vram_alloc_bytes = 0,
+            .vram_bytes = 0,
+            .host_bytes = 0,
             .total_bytes = 0,
             .map = std.StringHashMap(TensorGpu).init(allocator),
             .owned_keys = .empty,
@@ -43,6 +78,8 @@ pub const WeightStore = struct {
     pub fn deinit(self: *WeightStore) void {
         for (self.slabs.items) |s| self.ctx.freeBuf(s);
         self.slabs.deinit(self.allocator);
+        for (self.vram_slabs.items) |s| self.ctx.freeBuf(s);
+        self.vram_slabs.deinit(self.allocator);
         for (self.owned_keys.items) |k| self.allocator.free(k);
         self.owned_keys.deinit(self.allocator);
         self.map.deinit();
@@ -59,11 +96,55 @@ pub const WeightStore = struct {
         const slab = self.slabs.items[self.slabs.items.len - 1];
         const off = self.cur_offset;
         self.cur_offset += aligned;
+        self.host_bytes += aligned;
         self.total_bytes += aligned;
         return .{
             .addr = slab.addr + off,
             .dst = slab.mapped + @as(usize, @intCast(off)),
         };
+    }
+
+    fn allocVramAndUpload(self: *WeightStore, staging: vk_ctx.GpuBuf, src: []const u8) !?u64 {
+        const aligned = (src.len + 255) & ~@as(u64, 255);
+        // Large tensors (>= 64 MiB, e.g. lm_head 384 MiB & switch_mlp weights 128 MiB) get exact-sized
+        // VRAM allocations so zero tail bytes are wasted inside fixed-size packing slabs!
+        if (aligned >= 64 * 1024 * 1024) {
+            if (self.vram_alloc_bytes + aligned > self.vram_budget_bytes) return null;
+            const slab = self.ctx.allocDeviceBuf(aligned) catch {
+                self.vram_budget_bytes = self.vram_alloc_bytes;
+                return null;
+            };
+            try self.vram_slabs.append(self.allocator, slab);
+            try self.ctx.uploadBufWithStaging(staging, slab, 0, src);
+            self.vram_alloc_bytes += slab.size;
+            self.vram_bytes += aligned;
+            self.total_bytes += aligned;
+            return slab.addr;
+        }
+        const need_new = if (self.vram_pack_slab) |idx|
+            self.vram_cur_offset + aligned > self.vram_slabs.items[idx].size
+        else
+            true;
+        if (need_new) {
+            if (self.vram_alloc_bytes + aligned > self.vram_budget_bytes) return null;
+            const remaining = self.vram_budget_bytes - self.vram_alloc_bytes;
+            const sz = @max(@min(self.vram_slab_size, remaining), aligned);
+            const slab = self.ctx.allocDeviceBuf(sz) catch {
+                self.vram_budget_bytes = self.vram_alloc_bytes;
+                return null;
+            };
+            try self.vram_slabs.append(self.allocator, slab);
+            self.vram_pack_slab = self.vram_slabs.items.len - 1;
+            self.vram_cur_offset = 0;
+            self.vram_alloc_bytes += slab.size;
+        }
+        const slab = self.vram_slabs.items[self.vram_pack_slab.?];
+        const off = self.vram_cur_offset;
+        try self.ctx.uploadBufWithStaging(staging, slab, off, src);
+        self.vram_cur_offset += aligned;
+        self.vram_bytes += aligned;
+        self.total_bytes += aligned;
+        return slab.addr + off;
     }
 
     pub fn loadSafetensorsFile(
@@ -164,52 +245,87 @@ pub const WeightStore = struct {
         }.lt);
 
         var total: usize = 0;
-        for (shard_names.items) |sname| {
-            const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ model_dir, sname });
-            defer self.allocator.free(full);
+        const use_discrete = self.ctx.info.is_discrete and self.vram_budget_bytes > 0;
+        var staging_opt: ?vk_ctx.GpuBuf = null;
+        if (use_discrete) {
+            staging_opt = try self.ctx.allocBuf(64 * 1024 * 1024);
+        }
+        defer if (staging_opt) |stg| self.ctx.freeBuf(stg);
 
-            var sf = try safetensors.SafetensorsFile.open(self.allocator, full);
-            defer sf.deinit();
+        // On discrete GPUs, run 3 priority passes so VRAM holds the highest-bandwidth weights:
+        //   Pass 0: hot non-MoE trunk (LM head, attention, GDN, hyper-connections, shared experts)
+        //           (skips embed_tokens: 515 MiB that only reads 2 KiB/token -> pinned RAM!)
+        //   Pass 1: MTP routed MoE (mtp.layers.0.mlp.switch_mlp: 432 MiB, hot on every MTP draft!)
+        //   Pass 2: trunk routed MoE (switch_mlp) + embed_tokens -> packs remaining VRAM, spills rest to RAM.
+        // Tiny tensors (< 64 KiB, e.g. 1D folded norms & PLE lookup metadata read on CPU via
+        // hostPtr/hostPtrMut) stay in HOST_VISIBLE RAM (cached in GPU L2).
+        const num_passes: usize = if (use_discrete) 3 else 1;
+        for (0..num_passes) |pass| {
+            for (shard_names.items) |sname| {
+                const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ model_dir, sname });
+                defer self.allocator.free(full);
 
-            for (sf.tensors) |t| {
-                var skip = false;
-                for (skip_prefixes) |pref| {
-                    if (std.mem.startsWith(u8, t.name, pref)) {
-                        skip = true;
-                        break;
+                var sf = try safetensors.SafetensorsFile.open(self.allocator, full);
+                defer sf.deinit();
+
+                for (sf.tensors) |t| {
+                    var skip = false;
+                    for (skip_prefixes) |pref| {
+                        if (std.mem.startsWith(u8, t.name, pref)) {
+                            skip = true;
+                            break;
+                        }
                     }
-                }
-                if (skip) continue;
-                for (skip_substrs) |sub| {
-                    if (std.mem.indexOf(u8, t.name, sub) != null) {
-                        skip = true;
-                        break;
+                    if (skip) continue;
+                    for (skip_substrs) |sub| {
+                        if (std.mem.indexOf(u8, t.name, sub) != null) {
+                            skip = true;
+                            break;
+                        }
                     }
+                    if (skip) continue;
+
+                    const is_routed_moe = std.mem.indexOf(u8, t.name, ".switch_mlp.") != null;
+                    const is_embed = std.mem.indexOf(u8, t.name, "embed_tokens") != null;
+                    const is_mtp_moe = is_routed_moe and std.mem.startsWith(u8, t.name, "mtp.");
+                    if (use_discrete) {
+                        const target_pass: usize = if (!is_routed_moe and !is_embed) 0 else if (is_mtp_moe) 1 else 2;
+                        if (pass != target_pass) continue;
+                    }
+
+                    const src = sf.tensorBytes(t);
+                    var gpu_addr: u64 = 0;
+                    if (use_discrete and src.len >= 65536 and !is_embed) {
+                        if (try self.allocVramAndUpload(staging_opt.?, src)) |vaddr| {
+                            gpu_addr = vaddr;
+                        }
+                    }
+                    if (gpu_addr == 0) {
+                        const slot = try self.allocBytes(src.len);
+                        @memcpy(slot.dst[0..src.len], src);
+                        gpu_addr = slot.addr;
+                    }
+                    sf.releaseTensorPages(t);
+
+                    const key_copy = try self.allocator.dupe(u8, t.name);
+                    try self.owned_keys.append(self.allocator, key_copy);
+
+                    const dt_copy = try self.allocator.dupe(u8, t.dtype);
+                    try self.owned_keys.append(self.allocator, dt_copy);
+
+                    var shape: [4]u64 = .{ 0, 0, 0, 0 };
+                    const nd: usize = @min(t.shape.len, 4);
+                    for (0..nd) |i| shape[i] = t.shape[i];
+
+                    try self.map.put(key_copy, .{
+                        .addr = gpu_addr,
+                        .bytes = src.len,
+                        .dtype = dt_copy,
+                        .shape = shape,
+                        .ndim = @intCast(nd),
+                    });
+                    total += 1;
                 }
-                if (skip) continue;
-
-                const src = sf.tensorBytes(t);
-                const slot = try self.allocBytes(src.len);
-                @memcpy(slot.dst[0..src.len], src);
-
-                const key_copy = try self.allocator.dupe(u8, t.name);
-                try self.owned_keys.append(self.allocator, key_copy);
-
-                const dt_copy = try self.allocator.dupe(u8, t.dtype);
-                try self.owned_keys.append(self.allocator, dt_copy);
-
-                var shape: [4]u64 = .{ 0, 0, 0, 0 };
-                const nd: usize = @min(t.shape.len, 4);
-                for (0..nd) |i| shape[i] = t.shape[i];
-
-                try self.map.put(key_copy, .{
-                    .addr = slot.addr,
-                    .bytes = src.len,
-                    .dtype = dt_copy,
-                    .shape = shape,
-                    .ndim = @intCast(nd),
-                });
-                total += 1;
             }
         }
         return total;

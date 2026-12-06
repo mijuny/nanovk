@@ -1,0 +1,149 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 S=2 Expert-Deduplicated MoE Fused Affine4 (g=64) Gate + Up + SiLU*Up!
+// When token 0 and token 1 route to the same expert e, loads gw/uw ONCE and computes BOTH tokens!
+// Token 1 WGs whose expert already ran in token 0 exit immediately (zero weight reads!).
+// 100% bit-exact identical to qwen4_moe_gate_up.comp!
+// Dispatch: (ceil(H / 4), 16, 1) = (128, 16, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;       // bf16 [2, K] (K = 2048)
+    uint64_t gw_addr;      // u32 [256, H, K/8]
+    uint64_t gs_addr;      // bf16 [256, H, K/64]
+    uint64_t gb_addr;      // bf16 [256, H, K/64]
+    uint64_t uw_addr;      // u32 [256, H, K/8]
+    uint64_t us_addr;      // bf16 [256, H, K/64]
+    uint64_t ub_addr;      // bf16 [256, H, K/64]
+    uint64_t idx_addr;     // u32 [2, 8]
+    uint64_t out_addr;     // bf16 [2, 8, H] (H = 512)
+    uint H;                // 512
+    uint K;                // 2048
+    uint top_k;            // 8
+    uint group_size;       // 64
+} p;
+
+void main() {
+    uint j = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (j >= p.H) return;
+
+    uint slot = gl_WorkGroupID.y; // 0..15 (0..7 = s0, 8..15 = s1)
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    uint expert = idx_b.v[slot];
+
+    int partner = -1;
+    if (slot < 8u) {
+        for (uint k2 = 8u; k2 < 16u; ++k2) {
+            if (idx_b.v[k2] == expert) {
+                partner = int(k2);
+                break;
+            }
+        }
+    } else {
+        for (uint k0 = 0u; k0 < 8u; ++k0) {
+            if (idx_b.v[k0] == expert) return;
+        }
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;               // 256 uvec4/row
+    uint gpr = p.K >> 6u;               // 32 groups/row
+
+    uint row = expert * p.H + j;
+    uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row
+    uint g_base = row * gpr;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
+    U16BufRO gs = U16BufRO(p.gs_addr);
+    U16BufRO gb = U16BufRO(p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
+    U16BufRO us = U16BufRO(p.us_addr);
+    U16BufRO ub = U16BufRO(p.ub_addr);
+
+    uint g0 = lane >> 1u;
+    uint g1 = 16u + g0;
+    float sc_g0 = bf16_to_f32(gs.v[g_base + g0]);
+    float bi_g0 = bf16_to_f32(gb.v[g_base + g0]);
+    float sc_g1 = bf16_to_f32(gs.v[g_base + g1]);
+    float bi_g1 = bf16_to_f32(gb.v[g_base + g1]);
+    float sc_u0 = bf16_to_f32(us.v[g_base + g0]);
+    float bi_u0 = bf16_to_f32(ub.v[g_base + g0]);
+    float sc_u1 = bf16_to_f32(us.v[g_base + g1]);
+    float bi_u1 = bf16_to_f32(ub.v[g_base + g1]);
+
+    // Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128!)
+    uvec4 gwa = gw_v4.v[w_v4_base + lane];
+    uvec4 gwb = gw_v4.v[w_v4_base + 32u + lane];
+    uvec4 uwa = uw_v4.v[w_v4_base + lane];
+    uvec4 uwb = uw_v4.v[w_v4_base + 32u + lane];
+
+    uint s_primary = (slot < 8u) ? 0u : 1u;
+    uint xa0 = s_primary * wpr + lane * 4u;
+    uint xb0 = xa0 + 128u;
+
+#define ACC_W8(XGRP, OFF, PG, PU, DG, DU, XSUM) { \
+    uvec4 xv = x_v4.v[(XGRP) + (OFF)]; \
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+    (XSUM) += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+    (DG) += x0 * float(((PG) >>  0u) & 0xFu) + x1 * float(((PG) >>  4u) & 0xFu) \
+          + x2 * float(((PG) >>  8u) & 0xFu) + x3 * float(((PG) >> 12u) & 0xFu) \
+          + x4 * float(((PG) >> 16u) & 0xFu) + x5 * float(((PG) >> 20u) & 0xFu) \
+          + x6 * float(((PG) >> 24u) & 0xFu) + x7 * float(((PG) >> 28u) & 0xFu); \
+    (DU) += x0 * float(((PU) >>  0u) & 0xFu) + x1 * float(((PU) >>  4u) & 0xFu) \
+          + x2 * float(((PU) >>  8u) & 0xFu) + x3 * float(((PU) >> 12u) & 0xFu) \
+          + x4 * float(((PU) >> 16u) & 0xFu) + x5 * float(((PU) >> 20u) & 0xFu) \
+          + x6 * float(((PU) >> 24u) & 0xFu) + x7 * float(((PU) >> 28u) & 0xFu); \
+}
+
+    float dg0a = 0.0, du0a = 0.0, xs0a = 0.0;
+    float dg0b = 0.0, du0b = 0.0, xs0b = 0.0;
+    ACC_W8(xa0, 0u, gwa.x, uwa.x, dg0a, du0a, xs0a)
+    ACC_W8(xa0, 1u, gwa.y, uwa.y, dg0a, du0a, xs0a)
+    ACC_W8(xa0, 2u, gwa.z, uwa.z, dg0a, du0a, xs0a)
+    ACC_W8(xa0, 3u, gwa.w, uwa.w, dg0a, du0a, xs0a)
+    ACC_W8(xb0, 0u, gwb.x, uwb.x, dg0b, du0b, xs0b)
+    ACC_W8(xb0, 1u, gwb.y, uwb.y, dg0b, du0b, xs0b)
+    ACC_W8(xb0, 2u, gwb.z, uwb.z, dg0b, du0b, xs0b)
+    ACC_W8(xb0, 3u, gwb.w, uwb.w, dg0b, du0b, xs0b)
+
+    float g_val0 = subgroupAdd(fma(dg0a, sc_g0, xs0a * bi_g0) + fma(dg0b, sc_g1, xs0b * bi_g1));
+    float u_val0 = subgroupAdd(fma(du0a, sc_u0, xs0a * bi_u0) + fma(du0b, sc_u1, xs0b * bi_u1));
+    if (lane == 0u) {
+        float gf = bf16_to_f32(f32_to_bf16(g_val0));
+        float uf = bf16_to_f32(f32_to_bf16(u_val0));
+        U16BufWO(p.out_addr).v[slot * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+    }
+
+    if (partner >= 0) {
+        uint xa1 = wpr + lane * 4u;
+        uint xb1 = xa1 + 128u;
+        float dg1a = 0.0, du1a = 0.0, xs1a = 0.0;
+        float dg1b = 0.0, du1b = 0.0, xs1b = 0.0;
+        ACC_W8(xa1, 0u, gwa.x, uwa.x, dg1a, du1a, xs1a)
+        ACC_W8(xa1, 1u, gwa.y, uwa.y, dg1a, du1a, xs1a)
+        ACC_W8(xa1, 2u, gwa.z, uwa.z, dg1a, du1a, xs1a)
+        ACC_W8(xa1, 3u, gwa.w, uwa.w, dg1a, du1a, xs1a)
+        ACC_W8(xb1, 0u, gwb.x, uwb.x, dg1b, du1b, xs1b)
+        ACC_W8(xb1, 1u, gwb.y, uwb.y, dg1b, du1b, xs1b)
+        ACC_W8(xb1, 2u, gwb.z, uwb.z, dg1b, du1b, xs1b)
+        ACC_W8(xb1, 3u, gwb.w, uwb.w, dg1b, du1b, xs1b)
+
+        float g_val1 = subgroupAdd(fma(dg1a, sc_g0, xs1a * bi_g0) + fma(dg1b, sc_g1, xs1b * bi_g1));
+        float u_val1 = subgroupAdd(fma(du1a, sc_u0, xs1a * bi_u0) + fma(du1b, sc_u1, xs1b * bi_u1));
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(g_val1));
+            float uf = bf16_to_f32(f32_to_bf16(u_val1));
+            U16BufWO(p.out_addr).v[uint(partner) * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+    }
+#undef ACC_W8
+}

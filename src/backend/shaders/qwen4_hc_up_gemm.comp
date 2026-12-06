@@ -23,8 +23,8 @@ layout(push_constant) uniform Params {
     uint _pad;
 } p;
 
-const uint SW_STRIDE = 32u;
-const uint SX_STRIDE = 64u;
+const uint SW_STRIDE = 40u;
+const uint SX_STRIDE = 72u;
 
 shared float16_t sW[64 * SW_STRIDE];
 shared float16_t sX[32 * SX_STRIDE];
@@ -153,12 +153,14 @@ void main() {
         }
 
         uint c_off = c * p.dim;
-#define ACC_SLOT(IDX, D_OFF, S_OFF, MV) { \
-            uint _idx = (IDX); \
-            uint _di = d0 + sg_d + (D_OFF) + (_idx >> 4u); \
-            uint _si = s0 + sg_s + (S_OFF) + (_idx & 15u); \
+        uint r_d = lane & 15u;
+        uint r_s0 = lane >> 4u;
+#define ACC_SLOT(STEP, D_OFF, S_OFF, MV) { \
+            uint _rs = r_s0 + (STEP) * 2u; \
+            uint _di = d0 + sg_d + (D_OFF) + r_d; \
+            uint _si = s0 + sg_s + (S_OFF) + _rs; \
             if (_si < p.S && _di < p.dim) { \
-                float _ub = bf16_to_f32(f32_to_bf16(sOut[out_base + _idx])); \
+                float _ub = bf16_to_f32(f32_to_bf16(sOut[out_base + r_d * 16u + _rs])); \
                 float _sig = 1.0 / (1.0 + exp(-_ub)); \
                 float _nv = bf16_to_f32(norm_buf.v[_si * hc_dim + c_off + _di]); \
                 MV = fma(_sig, _nv, MV); \
@@ -167,10 +169,10 @@ void main() {
 #define ACC_TILE(ACC, DOFF, SOFF, VA, VB) { \
             coopMatStore((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
             barrier(); \
-            ACC_SLOT(lane +   0u, (DOFF), (SOFF), (VA).x) ACC_SLOT(lane +  32u, (DOFF), (SOFF), (VA).y) \
-            ACC_SLOT(lane +  64u, (DOFF), (SOFF), (VA).z) ACC_SLOT(lane +  96u, (DOFF), (SOFF), (VA).w) \
-            ACC_SLOT(lane + 128u, (DOFF), (SOFF), (VB).x) ACC_SLOT(lane + 160u, (DOFF), (SOFF), (VB).y) \
-            ACC_SLOT(lane + 192u, (DOFF), (SOFF), (VB).z) ACC_SLOT(lane + 224u, (DOFF), (SOFF), (VB).w) \
+            ACC_SLOT(0u, (DOFF), (SOFF), (VA).x) ACC_SLOT(1u, (DOFF), (SOFF), (VA).y) \
+            ACC_SLOT(2u, (DOFF), (SOFF), (VA).z) ACC_SLOT(3u, (DOFF), (SOFF), (VA).w) \
+            ACC_SLOT(4u, (DOFF), (SOFF), (VB).x) ACC_SLOT(5u, (DOFF), (SOFF), (VB).y) \
+            ACC_SLOT(6u, (DOFF), (SOFF), (VB).z) ACC_SLOT(7u, (DOFF), (SOFF), (VB).w) \
             barrier(); \
         }
         ACC_TILE(c00,  0u,  0u, m00a, m00b)
@@ -182,17 +184,19 @@ void main() {
     }
 
     U16BufWO out_buf = U16BufWO(p.mixed_addr);
-#define ST_SLOT(IDX, D_OFF, S_OFF, MV) { \
-        uint _idx = (IDX); \
-        uint _di = d0 + sg_d + (D_OFF) + (_idx >> 4u); \
-        uint _si = s0 + sg_s + (S_OFF) + (_idx & 15u); \
+    uint r_d_out = lane & 15u;
+    uint r_s0_out = lane >> 4u;
+#define ST_SLOT(STEP, D_OFF, S_OFF, MV) { \
+        uint _rs = r_s0_out + (STEP) * 2u; \
+        uint _di = d0 + sg_d + (D_OFF) + r_d_out; \
+        uint _si = s0 + sg_s + (S_OFF) + _rs; \
         if (_si < p.S && _di < p.dim) out_buf.v[_si * p.dim + _di] = f32_to_bf16((MV) * 0.25); \
     }
 #define ST_TILE(DOFF, SOFF, VA, VB) { \
-        ST_SLOT(lane +   0u, (DOFF), (SOFF), (VA).x) ST_SLOT(lane +  32u, (DOFF), (SOFF), (VA).y) \
-        ST_SLOT(lane +  64u, (DOFF), (SOFF), (VA).z) ST_SLOT(lane +  96u, (DOFF), (SOFF), (VA).w) \
-        ST_SLOT(lane + 128u, (DOFF), (SOFF), (VB).x) ST_SLOT(lane + 160u, (DOFF), (SOFF), (VB).y) \
-        ST_SLOT(lane + 192u, (DOFF), (SOFF), (VB).z) ST_SLOT(lane + 224u, (DOFF), (SOFF), (VB).w) \
+        ST_SLOT(0u, (DOFF), (SOFF), (VA).x) ST_SLOT(1u, (DOFF), (SOFF), (VA).y) \
+        ST_SLOT(2u, (DOFF), (SOFF), (VA).z) ST_SLOT(3u, (DOFF), (SOFF), (VA).w) \
+        ST_SLOT(4u, (DOFF), (SOFF), (VB).x) ST_SLOT(5u, (DOFF), (SOFF), (VB).y) \
+        ST_SLOT(6u, (DOFF), (SOFF), (VB).z) ST_SLOT(7u, (DOFF), (SOFF), (VB).w) \
     }
     ST_TILE( 0u,  0u, m00a, m00b)
     ST_TILE( 0u, 16u, m01a, m01b)
