@@ -718,7 +718,46 @@ fn cmdQwen4Mtp(
     var commit_ns_sum: u64 = 0;
 
     var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
-    while (gen_ids.items.len < max_tokens) {
+
+    // Fast 1-submit fused verify+draft path for gamma=1 (eliminates 2nd vkQueueSubmit on every accept!)
+    if (max_draft == 1 and gen_ids.items.len < max_tokens) {
+        const td0 = nowNs();
+        var draft_toks: [qwen4.MAX_BATCH]u32 = undefined;
+        model.copyTailToMtpIn(0);
+        try model.mtpDraftChain(&.{anchor}, 1, &draft_toks);
+        var cur_draft: u32 = draft_toks[0];
+        draft_ns_sum += nowNs() - td0;
+
+        while (gen_ids.items.len < max_tokens) {
+            const pos0 = model.pos;
+            const tv0 = nowNs();
+            const vr = try model.stepVerifyAndDraft(anchor, cur_draft);
+            verify_ns_sum += nowNs() - tv0;
+
+            rounds += 1;
+            total_drafted += 1;
+            if (vr.next_toks[0] == cur_draft) {
+                total_accepted += 1;
+                model.commitFastAccept(pos0, 2);
+                model.mtp_pos = pos0 + 2;
+                if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, cur_draft);
+                if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, vr.next_toks[1]);
+                anchor = vr.next_toks[1];
+                cur_draft = vr.spec_next_draft;
+            } else {
+                const bonus = vr.next_toks[0];
+                model.mtp_pos = pos0;
+                if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+                anchor = bonus;
+                if (gen_ids.items.len < max_tokens) {
+                    const td1 = nowNs();
+                    try model.mtpCommitAndDraft(pos0, 2, 1, &.{bonus}, 1, &draft_toks);
+                    cur_draft = draft_toks[0];
+                    draft_ns_sum += nowNs() - td1;
+                }
+            }
+        }
+    } else while (gen_ids.items.len < max_tokens) {
         const rem: u32 = @intCast(max_tokens - gen_ids.items.len);
         const num_draft: u32 = @min(max_draft, if (rem > 1) rem - 1 else 1);
 

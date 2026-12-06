@@ -20,6 +20,10 @@ layout(push_constant) uniform Params {
     uint flags;           // bit 0: write_y, bit 1: write_state
 } p;
 
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
 void main() {
     uint dv0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u; // 0, 4, 8, ..., 124
     uint hv = gl_WorkGroupID.y;                              // 0..31
@@ -33,17 +37,19 @@ void main() {
     vec4 c = st_v4.v[st0 + 64u];
     vec4 d = st_v4.v[st0 + 96u];
 
-    float neg_exp_A = 0.0;
-    float dt_b = 0.0;
+    float neg_exp_A_l0 = 0.0;
+    float dt_b_l0 = 0.0;
     if (lane == 0u) {
-        neg_exp_A = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
-        dt_b = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
+        neg_exp_A_l0 = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
+        dt_b_l0 = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
     }
+    float neg_exp_A = subgroupShuffle(neg_exp_A_l0, 0u);
+    float dt_b = subgroupShuffle(dt_b_l0, 0u);
 
     Uvec2BufRO qkv_v2 = Uvec2BufRO(p.qkv_addr);
     U16BufRO a_buf = U16BufRO(p.a_addr);
     U16BufRO b_buf = U16BufRO(p.b_addr);
-    U16BufWO y_buf = U16BufWO(p.y_addr);
+    Uvec2BufWO y_v2 = Uvec2BufWO(p.y_addr);
     bool do_y = (p.flags & 1u) != 0u;
     bool do_st = (p.flags & 2u) != 0u;
 
@@ -51,30 +57,38 @@ void main() {
     uint q_v2_off = hk * 32u + lane;
     uint k_v2_off = 512u + hk * 32u + lane;
     uint v_v2_off = 1024u + hv * 32u + (dv0 >> 2u);
+    uint y_v2_off = hv * 32u + (dv0 >> 2u);
+
+    float g_block = 0.0;
+    float beta_block = 0.0;
 
     for (uint t = 0u; t < p.S; ++t) {
-        float g_l0 = 0.0;
-        float beta_l0 = 0.0;
-        if (lane == 0u) {
-            float av = bf16_to_f32(a_buf.v[t * 32u + hv]) + dt_b;
-            float sp = (av > 20.0) ? av : log(1.0 + exp(av));
-            g_l0 = exp(neg_exp_A * sp);
-            float bv = bf16_to_f32(b_buf.v[t * 32u + hv]);
-            beta_l0 = 1.0 / (1.0 + exp(-bv));
+        // Compute 32 tokens of (g, beta) in parallel across all 32 lanes (32x fewer transcendental waves!)
+        uint sub_t = t & 31u;
+        if (sub_t == 0u) {
+            uint tj = t + lane;
+            if (tj < p.S) {
+                float av = bf16_to_f32(a_buf.v[tj * 32u + hv]) + dt_b;
+                float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+                g_block = exp(neg_exp_A * sp);
+                float bv = bf16_to_f32(b_buf.v[tj * 32u + hv]);
+                beta_block = 1.0 / (1.0 + exp(-bv));
+            }
         }
-        float g = subgroupShuffle(g_l0, 0u);
-        float beta = subgroupShuffle(beta_l0, 0u);
+        float g = subgroupShuffle(g_block, sub_t);
+        float beta = subgroupShuffle(beta_block, sub_t);
 
         uint t_v2 = t * 2048u;
         uvec2 kv = qkv_v2.v[t_v2 + k_v2_off];
+        uvec2 vv = qkv_v2.v[t_v2 + v_v2_off];
+        uvec2 qv = do_y ? qkv_v2.v[t_v2 + q_v2_off] : uvec2(0u);
+
         vec4 k = vec4(
             uintBitsToFloat((kv.x & 0xFFFFu) << 16u),
             uintBitsToFloat(kv.x & 0xFFFF0000u),
             uintBitsToFloat((kv.y & 0xFFFFu) << 16u),
             uintBitsToFloat(kv.y & 0xFFFF0000u)
         );
-
-        uvec2 vv = qkv_v2.v[t_v2 + v_v2_off];
         float v0 = uintBitsToFloat((vv.x & 0xFFFFu) << 16u);
         float v1 = uintBitsToFloat(vv.x & 0xFFFF0000u);
         float v2 = uintBitsToFloat((vv.y & 0xFFFFu) << 16u);
@@ -96,7 +110,6 @@ void main() {
         d = fma(k, vec4(dd), d);
 
         if (do_y) {
-            uvec2 qv = qkv_v2.v[t_v2 + q_v2_off];
             vec4 q = vec4(
                 uintBitsToFloat((qv.x & 0xFFFFu) << 16u),
                 uintBitsToFloat(qv.x & 0xFFFF0000u),
@@ -109,11 +122,9 @@ void main() {
             float yc = subgroupAdd(dot(c, q));
             float yd = subgroupAdd(dot(d, q));
             if (lane == 0u) {
-                uint yb_off = t * 4096u + hv * 128u + dv0;
-                y_buf.v[yb_off + 0u] = f32_to_bf16(ya);
-                y_buf.v[yb_off + 1u] = f32_to_bf16(yb);
-                y_buf.v[yb_off + 2u] = f32_to_bf16(yc);
-                y_buf.v[yb_off + 3u] = f32_to_bf16(yd);
+                uint y01 = uint(f32_to_bf16(ya)) | (uint(f32_to_bf16(yb)) << 16u);
+                uint y23 = uint(f32_to_bf16(yc)) | (uint(f32_to_bf16(yd)) << 16u);
+                y_v2.v[t * 1024u + y_v2_off] = uvec2(y01, y23);
             }
         }
     }

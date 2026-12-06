@@ -61,9 +61,17 @@ void main() {
             float hv = bf16_to_f32(hf.v[base + c * p.dim]);
             ob.v[base + c * p.dim] = f32_to_bf16(hv + ev);
         }
-    } else {
+    } else if (p.mode == 2u) {
         uint i = gl_GlobalInvocationID.x;
         if (i >= p.dim) return;
         U16BufWO(p.c_addr).v[i] = U16BufRO(p.a_addr).v[i];
+    } else {
+        // mode=3: GPU-side speculative MTP token seed builder (1 thread, zero CPU round-trip!)
+        // c_addr[0] = a_addr[1] (draft_tok), c_addr[1] = b_addr[1] (verify greedy v1)
+        if (tid == 0u) {
+            UintBufWO dst = UintBufWO(p.c_addr);
+            dst.v[0] = UintBufRO(p.a_addr).v[1];
+            dst.v[1] = UintBufRO(p.b_addr).v[1];
+        }
     }
 }

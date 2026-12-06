@@ -13,6 +13,7 @@ const c_posix = @cImport({
 
 const spv_qmm_affine8 align(4) = @embedFile("spv_qmm_affine8").*;
 const spv_qmm_affine8_s2 align(4) = @embedFile("spv_qmm_affine8_s2").*;
+const spv_qmm_affine8_s3 align(4) = @embedFile("spv_qmm_affine8_s3").*;
 const spv_qmm_affine8_s8 align(4) = @embedFile("spv_qmm_affine8_s8").*;
 const spv_qmm_affine8_gemm align(4) = @embedFile("spv_qmm_affine8_gemm").*;
 const spv_qmm_affine6 align(4) = @embedFile("spv_qmm_affine6").*;
@@ -24,6 +25,7 @@ const spv_silu_mul_bf16 align(4) = @embedFile("spv_silu_mul_bf16").*;
 const spv_argmax_softcap align(4) = @embedFile("spv_inkling_argmax_softcap").*;
 const spv_hc_fuse align(4) = @embedFile("spv_qwen4_hc_fuse").*;
 const spv_hc_up_s2 align(4) = @embedFile("spv_qwen4_hc_up_s2").*;
+const spv_hc_up_s3 align(4) = @embedFile("spv_qwen4_hc_up_s3").*;
 const spv_hc_norm_down align(4) = @embedFile("spv_qwen4_hc_norm_down").*;
 const spv_hc_up_gemm align(4) = @embedFile("spv_qwen4_hc_up_gemm").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
@@ -40,6 +42,7 @@ const spv_moe_down_combine align(4) = @embedFile("spv_qwen4_moe_down_combine").*
 const spv_moe_down_fused align(4) = @embedFile("spv_qwen4_moe_down_fused").*;
 const spv_sh_gate_up align(4) = @embedFile("spv_qwen4_sh_gate_up").*;
 const spv_sh_gate_up_s2 align(4) = @embedFile("spv_qwen4_sh_gate_up_s2").*;
+const spv_sh_gate_up_s3 align(4) = @embedFile("spv_qwen4_sh_gate_up_s3").*;
 const spv_moe_group align(4) = @embedFile("spv_qwen4_moe_group").*;
 const spv_moe_gate_up_batched align(4) = @embedFile("spv_qwen4_moe_gate_up_batched").*;
 const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*;
@@ -765,6 +768,7 @@ fn foldOneInPlace(store: *const weights.WeightStore, t: weights.TensorGpu) !void
 pub const Pipelines = struct {
     qmm_affine8: vk_ctx.ComputePipeline,
     qmm_affine8_s2: vk_ctx.ComputePipeline,
+    qmm_affine8_s3: vk_ctx.ComputePipeline,
     qmm_affine8_s8: vk_ctx.ComputePipeline,
     qmm_affine8_gemm: vk_ctx.ComputePipeline,
     qmm_affine6: vk_ctx.ComputePipeline,
@@ -776,6 +780,7 @@ pub const Pipelines = struct {
     cand_compact: vk_ctx.ComputePipeline,
     hc_fuse: vk_ctx.ComputePipeline,
     hc_up_s2: vk_ctx.ComputePipeline,
+    hc_up_s3: vk_ctx.ComputePipeline,
     hc_norm_down: vk_ctx.ComputePipeline,
     hc_up_gemm: vk_ctx.ComputePipeline,
     ple_post: vk_ctx.ComputePipeline,
@@ -792,6 +797,7 @@ pub const Pipelines = struct {
     moe_down_fused: vk_ctx.ComputePipeline,
     sh_gate_up: vk_ctx.ComputePipeline,
     sh_gate_up_s2: vk_ctx.ComputePipeline,
+    sh_gate_up_s3: vk_ctx.ComputePipeline,
     moe_group: vk_ctx.ComputePipeline,
     moe_gate_up_batched: vk_ctx.ComputePipeline,
     moe_down_batched: vk_ctx.ComputePipeline,
@@ -804,6 +810,7 @@ pub const Pipelines = struct {
         return .{
             .qmm_affine8 = try ctx.createPipeline(&spv_qmm_affine8, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s2 = try ctx.createPipeline(&spv_qmm_affine8_s2, @sizeOf(QmmAffine8Push)),
+            .qmm_affine8_s3 = try ctx.createPipeline(&spv_qmm_affine8_s3, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s8 = try ctx.createPipeline(&spv_qmm_affine8_s8, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_gemm = try ctx.createPipeline(&spv_qmm_affine8_gemm, @sizeOf(QmmAffine8Push)),
             .qmm_affine6 = try ctx.createPipeline(&spv_qmm_affine6, @sizeOf(QmmAffine6Push)),
@@ -815,6 +822,7 @@ pub const Pipelines = struct {
             .cand_compact = try ctx.createPipeline(&spv_cand_compact, @sizeOf(CandCompactPush)),
             .hc_fuse = try ctx.createPipeline(&spv_hc_fuse, @sizeOf(HcFusePush)),
             .hc_up_s2 = try ctx.createPipeline(&spv_hc_up_s2, @sizeOf(HcFusePush)),
+            .hc_up_s3 = try ctx.createPipeline(&spv_hc_up_s3, @sizeOf(HcFusePush)),
             .hc_norm_down = try ctx.createPipeline(&spv_hc_norm_down, @sizeOf(HcNormDownPush)),
             .hc_up_gemm = try ctx.createPipeline(&spv_hc_up_gemm, @sizeOf(HcUpGemmPush)),
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
@@ -831,6 +839,7 @@ pub const Pipelines = struct {
             .moe_down_fused = try ctx.createPipeline(&spv_moe_down_fused, @sizeOf(MoeDownFusedPush)),
             .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s2 = try ctx.createPipeline(&spv_sh_gate_up_s2, @sizeOf(ShGateUpPush)),
+            .sh_gate_up_s3 = try ctx.createPipeline(&spv_sh_gate_up_s3, @sizeOf(ShGateUpPush)),
             .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
@@ -844,6 +853,7 @@ pub const Pipelines = struct {
     fn deinit(self: *const Pipelines, ctx: *const vk_ctx.VkCtx) void {
         ctx.destroyPipeline(self.qmm_affine8);
         ctx.destroyPipeline(self.qmm_affine8_s2);
+        ctx.destroyPipeline(self.qmm_affine8_s3);
         ctx.destroyPipeline(self.qmm_affine8_s8);
         ctx.destroyPipeline(self.qmm_affine8_gemm);
         ctx.destroyPipeline(self.qmm_affine6);
@@ -855,6 +865,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.cand_compact);
         ctx.destroyPipeline(self.hc_fuse);
         ctx.destroyPipeline(self.hc_up_s2);
+        ctx.destroyPipeline(self.hc_up_s3);
         ctx.destroyPipeline(self.hc_norm_down);
         ctx.destroyPipeline(self.hc_up_gemm);
         ctx.destroyPipeline(self.ple_post);
@@ -871,6 +882,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_down_fused);
         ctx.destroyPipeline(self.sh_gate_up);
         ctx.destroyPipeline(self.sh_gate_up_s2);
+        ctx.destroyPipeline(self.sh_gate_up_s3);
         ctx.destroyPipeline(self.moe_group);
         ctx.destroyPipeline(self.moe_gate_up_batched);
         ctx.destroyPipeline(self.moe_down_batched);
@@ -947,6 +959,7 @@ const ScratchLayout = struct {
     mtp_own_hidden: u64, // bf16 [HC_DIM]
     mtp_prev_tail: u64, // bf16 [HC_DIM]
     mtp_draft_toks: u64, // u32 [MAX_BATCH]
+    mtp_spec_toks: u64, // u32 [MAX_BATCH] (GPU-built speculative MTP seed tokens!)
     total_size: u64,
 
     fn compute() ScratchLayout {
@@ -996,9 +1009,9 @@ const ScratchLayout = struct {
         l.router_logits = alloc(&off, B * NUM_EXPERTS * 4);
         l.top8_idx = alloc(&off, B * TOP_K * 4);
         l.top8_w = alloc(&off, B * TOP_K * 4);
-        l.moe_tile_expert = alloc(&off, 384 * 4);
-        l.moe_tile_count = alloc(&off, 384 * 4);
-        l.moe_tile_sk = alloc(&off, 384 * 32 * 4);
+        l.moe_tile_expert = alloc(&off, 512 * 4);
+        l.moe_tile_count = alloc(&off, 512 * 4);
+        l.moe_tile_sk = alloc(&off, 512 * 16 * 4);
         l.moe_num_tiles = alloc(&off, 64);
         l.moe_mid = alloc(&off, B * TOP_K * MOE_INTER * 2);
         l.moe_down_tmp = alloc(&off, B * TOP_K * DIM * 2);
@@ -1017,10 +1030,11 @@ const ScratchLayout = struct {
         l.cand_cnt = alloc(&off, logits_rows * 4);
         l.cand_ids = alloc(&off, logits_rows * MAX_GPU_CANDS * 4);
         l.cand_vals = alloc(&off, logits_rows * MAX_GPU_CANDS * 4);
-        l.mtp_hidden_in = alloc(&off, @min(B, MAX_BATCH) * HC_DIM * 2);
+        l.mtp_hidden_in = alloc(&off, B * HC_DIM * 2);
         l.mtp_own_hidden = alloc(&off, HC_DIM * 2);
         l.mtp_prev_tail = alloc(&off, HC_DIM * 2);
         l.mtp_draft_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
+        l.mtp_spec_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.total_size = off;
         return l;
     }
@@ -1424,6 +1438,8 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.qmm_affine8, &pc, (M + 3) / 4, 1, 1);
         } else if (S == 2) {
             b.dispatch(self.pipes.qmm_affine8_s2, &pc, (M + 3) / 4, 1, 1);
+        } else if (S == 3) {
+            b.dispatch(self.pipes.qmm_affine8_s3, &pc, (M + 3) / 4, 1, 1);
         } else if (S >= 32 and M >= 256) {
             b.dispatch(self.pipes.qmm_affine8_gemm, &pc, (M + 63) / 64, (S + 63) / 64, 1);
         } else {
@@ -1442,6 +1458,21 @@ pub const Qwen4Model = struct {
         S: u32,
         write_logits_f32: bool,
     ) void {
+        self.recordArgmaxFastAtSlot(b, logits_bf16, base, pl, out_tok_addr, out_val_addr, S, write_logits_f32, 0);
+    }
+
+    fn recordArgmaxFastAtSlot(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        logits_bf16: u64,
+        base: u64,
+        pl: ScratchLayout,
+        out_tok_addr: u64,
+        out_val_addr: u64,
+        S: u32,
+        write_logits_f32: bool,
+        cand_slot_off: u64,
+    ) void {
         if (write_logits_f32) {
             const am_pc = ArgmaxPush{
                 .logits_bf16 = logits_bf16,
@@ -1455,6 +1486,9 @@ pub const Qwen4Model = struct {
             return;
         }
         const want_cands = (self.cand_delta > 0.0);
+        const cand_cnt_a = base + pl.cand_cnt + cand_slot_off * 4;
+        const cand_ids_a = base + pl.cand_ids + cand_slot_off * MAX_GPU_CANDS * 4;
+        const cand_vals_a = base + pl.cand_vals + cand_slot_off * MAX_GPU_CANDS * 4;
         const p0 = ArgmaxFastPush{
             .logits_bf16 = logits_bf16,
             .part_val_addr = base + pl.argmax_part_val,
@@ -1473,7 +1507,7 @@ pub const Qwen4Model = struct {
             .part_idx_addr = base + pl.argmax_part_idx,
             .out_tok_addr = out_tok_addr,
             .out_val_addr = out_val_addr,
-            .cand_cnt_addr = if (want_cands) (base + pl.cand_cnt) else 0,
+            .cand_cnt_addr = if (want_cands) cand_cnt_a else 0,
             .vocab_size = VOCAB,
             .phase = 1,
         };
@@ -1483,9 +1517,9 @@ pub const Qwen4Model = struct {
             const cc = CandCompactPush{
                 .logits_bf16 = logits_bf16,
                 .out_val_addr = out_val_addr,
-                .cand_cnt_addr = base + pl.cand_cnt,
-                .cand_ids_addr = base + pl.cand_ids,
-                .cand_vals_addr = base + pl.cand_vals,
+                .cand_cnt_addr = cand_cnt_a,
+                .cand_ids_addr = cand_ids_a,
+                .cand_vals_addr = cand_vals_a,
                 .vocab_size = VOCAB,
                 .max_cands = @intCast(MAX_GPU_CANDS),
                 .delta = self.cand_delta,
@@ -1521,7 +1555,7 @@ pub const Qwen4Model = struct {
         const base = ps.addr;
         if (S >= 32) {
             const total_pairs = S * TOP_K;
-            const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
+            const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 15) / 16);
             const grp_pc = MoeGroupPush{
                 .idx_addr = base + pl.top8_idx,
                 .tile_expert_addr = base + pl.moe_tile_expert,
@@ -1649,7 +1683,9 @@ pub const Qwen4Model = struct {
             .eps = RMS_EPS,
             .mode = if (pair_up) 4 else 1,
         };
-        if (pair_up) {
+        if (S == 3) {
+            b.dispatch(self.pipes.hc_up_s3, &up_pc, (DIM + 3) / 4, 1, 1);
+        } else if (pair_up) {
             b.dispatch(self.pipes.hc_up_s2, &up_pc, (DIM + 3) / 4, S / 2, 1);
         } else {
             b.dispatch(self.pipes.hc_fuse, &up_pc, (DIM + 3) / 4, S, 1);
@@ -1667,6 +1703,21 @@ pub const Qwen4Model = struct {
         pos0: u32,
         out_tok_addr: u64,
         compute_logits: bool,
+    ) void {
+        self.recordMtpStepOnSlot(b, mtp, tok_ids_addr, hidden_in_addr, S, pos0, out_tok_addr, compute_logits, 0);
+    }
+
+    fn recordMtpStepOnSlot(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        mtp: MtpWeights,
+        tok_ids_addr: u64,
+        hidden_in_addr: u64,
+        S: u32,
+        pos0: u32,
+        out_tok_addr: u64,
+        compute_logits: bool,
+        out_slot: u64,
     ) void {
         // 1. Embed affine8 (tile_count=1) -> ple_emb[S, 2048]
         const emb_pc = EmbedAffine8Push{
@@ -1726,6 +1777,10 @@ pub const Qwen4Model = struct {
         b.dispatch(self.pipes.attn_qk_rope, &qkr_pc, 20, S, 1);
         b.barrier();
 
+        // Prefill-only observation (`compute_logits == false`): MTP is a pure 1-layer FullAttn+MoE block,
+        // so its ONLY persistent cross-token state is `mtp_kv_cache` (just written above!). Skip SDPA/o_proj/MoE!
+        if (!compute_logits) return;
+
         const sdpa_pc = AttnSdpaPush{
             .q_addr = self.sAddr(self.sl.attn_q),
             .qg_addr = self.sAddr(self.sl.attn_qg),
@@ -1745,11 +1800,13 @@ pub const Qwen4Model = struct {
 
         self.recordHcMix(b, lw.mlp_hc, S);
         const pair_r = (S >= 2 and (S & 1) == 0);
-        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
-        b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
+        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (S == 3) 3 else if (pair_r) 2 else 0 };
+        b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (S == 3) 1 else if (pair_r) (S / 2) else S, 1);
         const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
         if (S == 2) {
             b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+        } else if (S == 3) {
+            b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
         } else {
             b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
         }
@@ -1776,13 +1833,15 @@ pub const Qwen4Model = struct {
 
         if (compute_logits) {
             // Final HC mixer reads last_h_addr directly (in parallel with mtp_prep copy!) -> lm_head -> argmax
+            const logits_a = self.sAddr(self.sl.logits_bf16) + out_slot * VOCAB * 2;
+            const out_val_a = self.sAddr(self.sl.out_val) + out_slot * 4;
             self.recordHcMixFrom(b, mtp.final_mixer, last_h_addr, 1);
             const lm_pc = QmmAffine6Push{
                 .x_addr = self.sAddr(self.sl.mixed),
                 .w_addr = self.lm_head.w,
                 .s_addr = self.lm_head.s,
                 .b_addr = self.lm_head.b,
-                .y_addr = self.sAddr(self.sl.logits_bf16),
+                .y_addr = logits_a,
                 .M = VOCAB,
                 .K = DIM,
                 .group_size = 64,
@@ -1791,7 +1850,7 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
             b.barrier();
 
-            self.recordArgmaxFast(b, self.sAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, out_tok_addr, self.sAddr(self.sl.out_val), 1, false);
+            self.recordArgmaxFastAtSlot(b, logits_a, self.scratch.addr, self.sl, out_tok_addr, out_val_a, 1, false, out_slot);
         } else {
             b.barrier();
         }
@@ -1810,6 +1869,18 @@ pub const Qwen4Model = struct {
         const src_off: usize = @as(usize, @intCast(self.sl.hyper)) + trunk_slot * bytes;
         const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
         @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], self.scratch.mapped[src_off .. src_off + bytes]);
+    }
+
+    pub fn saveMtpInToTail(self: *Qwen4Model, mtp_slot: usize) void {
+        const bytes: usize = HC_DIM * 2;
+        const src_off: usize = @as(usize, @intCast(self.sl.mtp_hidden_in)) + mtp_slot * bytes;
+        const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
+        @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], self.scratch.mapped[src_off .. src_off + bytes]);
+    }
+
+    pub fn commitFastAccept(self: *Qwen4Model, pos0: u32, S: u32) void {
+        self.pos = pos0 + S;
+        self.gdn_state_buf_idx ^= 1;
     }
 
     pub fn copyTailToMtpIn(self: *Qwen4Model, mtp_slot: usize) void {
@@ -1945,6 +2016,118 @@ pub const Qwen4Model = struct {
         self.mtp_pos += S;
     }
 
+    /// Observe an entire `prefillChunk` (`1..512` tokens) into `mtp_kv_cache` in ONE single Vulkan submit (~3-4 ms!),
+    /// replacing 24-64 blocking `mtpObserveBatch(S=8)` submits! Reads trunk `ps.hyper[0..chunk.len]` directly.
+    pub fn mtpObservePrefillChunk(self: *Qwen4Model, chunk: []const u32, is_first_chunk: bool) !void {
+        const mtp = self.mtp orelse return error.MtpNotLoaded;
+        const ps = self.prefill_scratch orelse return error.PrefillScratchNotInitialized;
+        const pl = self.psl;
+        const base = ps.addr;
+        const bytes: usize = HC_DIM * 2;
+        const hyper_off: usize = @intCast(pl.hyper);
+        const mtp_in_off: usize = @intCast(pl.mtp_hidden_in);
+        const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+
+        if (chunk.len == 0) return;
+        var obs_tokens: []const u32 = undefined;
+        if (is_first_chunk) {
+            if (chunk.len > 1) {
+                @memcpy(
+                    ps.mapped[mtp_in_off .. mtp_in_off + (chunk.len - 1) * bytes],
+                    ps.mapped[hyper_off .. hyper_off + (chunk.len - 1) * bytes],
+                );
+            }
+            @memcpy(
+                self.scratch.mapped[tail_off .. tail_off + bytes],
+                ps.mapped[hyper_off + (chunk.len - 1) * bytes .. hyper_off + chunk.len * bytes],
+            );
+            if (chunk.len <= 1) return;
+            obs_tokens = chunk[1..];
+        } else {
+            @memcpy(
+                ps.mapped[mtp_in_off .. mtp_in_off + bytes],
+                self.scratch.mapped[tail_off .. tail_off + bytes],
+            );
+            if (chunk.len > 1) {
+                @memcpy(
+                    ps.mapped[mtp_in_off + bytes .. mtp_in_off + chunk.len * bytes],
+                    ps.mapped[hyper_off .. hyper_off + (chunk.len - 1) * bytes],
+                );
+            }
+            @memcpy(
+                self.scratch.mapped[tail_off .. tail_off + bytes],
+                ps.mapped[hyper_off + (chunk.len - 1) * bytes .. hyper_off + chunk.len * bytes],
+            );
+            obs_tokens = chunk;
+        }
+
+        const S: u32 = @intCast(obs_tokens.len);
+        const tok_dst: [*]u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.tok_ids))));
+        for (obs_tokens, 0..) |t, i| tok_dst[i] = t;
+
+        var b = self.ctx.batch();
+        try b.begin();
+
+        // 1. Embed affine8 (tile_count=1) -> pl.ple_emb[S, 2048]
+        const emb_pc = EmbedAffine8Push{
+            .w_addr = self.embed_tokens.w,
+            .s_addr = self.embed_tokens.s,
+            .b_addr = self.embed_tokens.b,
+            .out_bf16 = base + pl.ple_emb,
+            .tok_ids_addr = base + pl.tok_ids,
+            .tok_id = 0,
+            .dim = DIM,
+            .group_size = 64,
+            .tile_count = 1,
+        };
+        b.dispatch(self.pipes.embed_affine8, &emb_pc, S, 1, 1);
+        b.barrier();
+
+        // 2. Concurrent pre_fc_norm_embedding & pre_fc_norm_hidden
+        const ne_pc = MtpPrepPush{ .a_addr = base + pl.ple_emb, .b_addr = mtp.pre_fc_norm_embedding, .c_addr = base + pl.ple_val, .dim = DIM, .eps = RMS_EPS, .mode = 0 };
+        const nh_pc = MtpPrepPush{ .a_addr = base + pl.mtp_hidden_in, .b_addr = mtp.pre_fc_norm_hidden, .c_addr = base + pl.hc_normed, .dim = HC_DIM, .eps = RMS_EPS, .mode = 0 };
+        b.dispatch(self.pipes.mtp_prep, &ne_pc, S, 1, 1);
+        b.dispatch(self.pipes.mtp_prep, &nh_pc, S, 1, 1);
+        b.barrier();
+
+        // 3. Concurrent fc_embedding (S rows) & fc_hidden (S*4 rows, coopmat GEMM!)
+        self.dispatchQmm8(&b, mtp.fc_embedding, base + pl.ple_val, base + pl.block_out, DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(&b, mtp.fc_hidden, base + pl.hc_normed, base + pl.ple_key, DIM, DIM, 64, S * HC_COUNT, 0);
+        b.barrier();
+
+        // 4. Combine -> pl.hyper[S, 8192]
+        const cb_pc = MtpPrepPush{ .a_addr = base + pl.ple_key, .b_addr = base + pl.block_out, .c_addr = base + pl.hyper, .dim = DIM, .eps = RMS_EPS, .mode = 1 };
+        b.dispatch(self.pipes.mtp_prep, &cb_pc, DIM / 256, S, 1);
+        b.barrier();
+
+        // 5. Attn HC mix + q/k/v_proj + attn_qk_rope -> populates mtp_kv_cache[mtp_pos .. mtp_pos + S]!
+        const lw = mtp.layer;
+        const ac = self.mtp_kv_cache;
+        self.recordHcMixOn(&b, lw.attn_hc, base, pl, base + pl.hyper, S);
+        self.dispatchQmm8(&b, lw.q_proj, base + pl.mixed, base + pl.attn_qg, ATTN_QG_DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(&b, lw.k_proj, base + pl.mixed, base + pl.attn_k, ATTN_KV_DIM, DIM, 64, S, 0);
+        self.dispatchQmm8(&b, lw.v_proj, base + pl.mixed, base + pl.attn_v, ATTN_KV_DIM, DIM, 64, S, 0);
+        b.barrier();
+
+        const qkr_pc = AttnQkRopePush{
+            .qg_in_addr = base + pl.attn_qg,
+            .k_in_addr = base + pl.attn_k,
+            .v_in_addr = base + pl.attn_v,
+            .q_norm_addr = lw.q_norm,
+            .k_norm_addr = lw.k_norm,
+            .q_out_addr = base + pl.attn_q,
+            .k_cache_addr = ac.k_addr,
+            .v_cache_addr = ac.v_addr,
+            .pos0 = self.mtp_pos,
+            .kv_stride = ac.kv_stride,
+            .rope_theta = ROPE_THETA,
+            .eps = RMS_EPS,
+        };
+        b.dispatch(self.pipes.attn_qk_rope, &qkr_pc, 20, S, 1);
+        try b.submitAndWait();
+        self.mtp_pos += S;
+    }
+
     /// Chain ALL `num_draft` MTP draft steps in ONE SINGLE Vulkan submit (ZERO CPU-GPU round-trips between draft tokens!).
     /// `seed_tokens` (len 1 normally: `[anchor]`, or len 2 on all-accept: `[prev_last_draft, anchor]`)
     /// is paired with `mtp_hidden_in[0..seed_tokens.len]`.
@@ -2035,6 +2218,7 @@ pub const Qwen4Model = struct {
     pub const BatchResult = struct {
         next_toks: [MAX_BATCH]u32,
         max_logits: [MAX_BATCH]f32,
+        spec_next_draft: u32 = 0,
         count: u32,
         dispatches: u32,
         barriers: u32,
@@ -2049,6 +2233,25 @@ pub const Qwen4Model = struct {
         compute_logits: bool,
         write_logits_f32: bool,
         spec_verify: bool,
+    ) !BatchResult {
+        return self.stepBatchInner(tokens, compute_logits, write_logits_f32, spec_verify, false);
+    }
+
+    /// 1-Submit Fused Speculative Verify (S=2) + Speculative Next-Round MTP Draft!
+    /// Eliminates the second vkQueueSubmit + CPU fence round-trip on every accepted round (~88-96% of rounds)!
+    /// Writes verify outputs to slots 0..1 and speculative MTP draft logits/cands to slot 4 (zero overlap).
+    pub fn stepVerifyAndDraft(self: *Qwen4Model, anchor: u32, draft: u32) !BatchResult {
+        const toks = [_]u32{ anchor, draft };
+        return self.stepBatchInner(&toks, true, false, true, true);
+    }
+
+    fn stepBatchInner(
+        self: *Qwen4Model,
+        tokens: []const u32,
+        compute_logits: bool,
+        write_logits_f32: bool,
+        spec_verify: bool,
+        spec_fuse_mtp: bool,
     ) !BatchResult {
         std.debug.assert(tokens.len >= 1 and tokens.len <= MAX_BATCH);
         const S: u32 = @intCast(tokens.len);
@@ -2268,9 +2471,9 @@ pub const Qwen4Model = struct {
                 .dim = DIM,
                 .num_experts = NUM_EXPERTS,
                 .top_k = TOP_K,
-                .phase = if (pair_r) 2 else 0,
+                .phase = if (S == 3) 3 else if (pair_r) 2 else 0,
             };
-            b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
+            b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (S == 3) 1 else if (pair_r) (S / 2) else S, 1);
             const sh_gu = ShGateUpPush{
                 .x_addr = self.sAddr(self.sl.mixed),
                 .gw_addr = lw.sh_gate.w,
@@ -2285,6 +2488,8 @@ pub const Qwen4Model = struct {
             };
             if (S == 2) {
                 b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+            } else if (S == 3) {
+                b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
             } else {
                 b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
             }
@@ -2306,7 +2511,7 @@ pub const Qwen4Model = struct {
             self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
-            //    Phase 2: Routed MoE Gate+Up+SiLU
+            //    Phase 2: Routed MoE Gate+Up+SiLU (0-smem max-occupancy AGX kernel!)
             const gu_pc = MoeGateUpPush{
                 .x_addr = self.sAddr(self.sl.mixed),
                 .gw_addr = lw.sw_gate.w,
@@ -2325,7 +2530,7 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
             b.barrier();
 
-            //    Phase 3: Super-fused MoE down_proj (all 8 experts) + weighted combine + shared_out + HC Inject!
+            //    Phase 3: Super-fused MoE down_proj + combine + shared + HC Inject!
             const dnf = MoeDownFusedPush{
                 .mid_addr = self.sAddr(self.sl.moe_mid),
                 .w_addr = lw.sw_down.w,
@@ -2364,9 +2569,50 @@ pub const Qwen4Model = struct {
             } else {
                 b.dispatch(self.pipes.qmm_affine6, &lm_pc, (VOCAB + 3) / 4, (S + 7) / 8, 1);
             }
+            // Concurrently with LM Head (~1.2 ms), snapshot trunk hyper[0..2] -> mtp_hidden_in[0..2] (0.000 ms extra!)
+            if (spec_fuse_mtp and self.mtp != null and S == 2) {
+                const cp_h = MtpPrepPush{
+                    .a_addr = self.sAddr(self.sl.hyper),
+                    .b_addr = 0,
+                    .c_addr = self.sAddr(self.sl.mtp_hidden_in),
+                    .dim = HC_DIM * 2,
+                    .eps = 0.0,
+                    .mode = 2,
+                };
+                b.dispatch(self.pipes.mtp_prep, &cp_h, (HC_DIM * 2) / 256, 1, 1);
+            }
             b.barrier();
 
             self.recordArgmaxFast(&b, self.sAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, write_logits_f32 and S == 1);
+
+            if (spec_fuse_mtp and S == 2) {
+                if (self.mtp) |mtp| {
+                    b.barrier();
+                    // Build speculative seed tokens [draft, out_tok[1]] directly on GPU (0 CPU round-trip!)
+                    const mk_toks = MtpPrepPush{
+                        .a_addr = self.sAddr(self.sl.tok_ids),
+                        .b_addr = self.sAddr(self.sl.out_tok),
+                        .c_addr = self.sAddr(self.sl.mtp_spec_toks),
+                        .dim = 2,
+                        .eps = 0.0,
+                        .mode = 3,
+                    };
+                    b.dispatch(self.pipes.mtp_prep, &mk_toks, 1, 1, 1);
+                    b.barrier();
+                    // Speculatively run 1-layer MTP draft into slot 4 (zero overlap with verify slots 0..1!)
+                    self.recordMtpStepOnSlot(
+                        &b,
+                        mtp,
+                        self.sAddr(self.sl.mtp_spec_toks),
+                        self.sAddr(self.sl.mtp_hidden_in),
+                        2,
+                        self.mtp_pos,
+                        self.sAddr(self.sl.mtp_draft_toks),
+                        true,
+                        4,
+                    );
+                }
+            }
         }
 
         try b.submitAndWait();
@@ -2375,6 +2621,7 @@ pub const Qwen4Model = struct {
         var res: BatchResult = .{
             .next_toks = [_]u32{0} ** MAX_BATCH,
             .max_logits = [_]f32{0.0} ** MAX_BATCH,
+            .spec_next_draft = 0,
             .count = S,
             .dispatches = b.dispatches,
             .barriers = b.barriers,
@@ -2385,6 +2632,10 @@ pub const Qwen4Model = struct {
             for (0..S) |i| {
                 res.next_toks[i] = tok_ptr[i];
                 res.max_logits[i] = val_ptr[i];
+            }
+            if (spec_fuse_mtp and self.mtp != null) {
+                const draft_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.mtp_draft_toks))));
+                res.spec_next_draft = draft_ptr[0];
             }
         }
         return res;
@@ -3266,7 +3517,7 @@ pub const Qwen4Model = struct {
         }
         {
             const total_pairs = S * TOP_K;
-            const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
+            const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 15) / 16);
             const t0 = nowNs();
             try b.begin();
             for (0..NUM_LAYERS) |l| {
@@ -3322,7 +3573,7 @@ pub const Qwen4Model = struct {
 
         const seq = [_]u32{ 248045, 872, 198, 9707, 11, 1879, 0, 248046, 198, 248045, 77091, 198, 100, 200, 300, 400 };
         const iters: usize = 6;
-        for ([_]u32{ 1, 2, 4, 8, 16 }) |bs| {
+        for ([_]u32{ 1, 2, 3, 4, 8, 16 }) |bs| {
             self.resetCache();
             _ = try self.stepBatch(seq[0..bs], true, false, bs > 1);
             if (bs > 1) try self.commitSpec(0, bs, bs);
@@ -3341,8 +3592,8 @@ pub const Qwen4Model = struct {
             });
         }
 
-        // Fine-grained per-component breakdown at S=1 and S=8!
-        for ([_]u32{ 1, 2, 8 }) |S| {
+        // Fine-grained per-component breakdown at S=1, S=2, S=3, and S=8!
+        for ([_]u32{ 1, 2, 3, 8 }) |S| {
             std.debug.print("  [prof] Component breakdown (S={d}):\n", .{S});
             // 1. 81x HC mix + 40x HC inject
             {
@@ -3430,11 +3681,13 @@ pub const Qwen4Model = struct {
                     for (0..NUM_LAYERS) |l| {
                         const lw = self.layers[l];
                         const pair_r = (S >= 2 and (S & 1) == 0);
-                        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (pair_r) 2 else 0 };
-                        b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (pair_r) (S / 2) else S, 1);
+                        const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (S == 3) 3 else if (pair_r) 2 else 0 };
+                        b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (S == 3) 1 else if (pair_r) (S / 2) else S, 1);
                         const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
                         if (S == 2) {
                             b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+                        } else if (S == 3) {
+                            b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
                         } else {
                             b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
                         }

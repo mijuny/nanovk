@@ -119,6 +119,30 @@ void main() {
         return;
     }
 
+    if (s_cnt == 3u) {
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0;
+        uint x_row0 = (s0 + 0u) * v4_per_row;
+        uint x_row1 = (s0 + 1u) * v4_per_row;
+        uint x_row2 = (s0 + 2u) * v4_per_row;
+        for (uint blk = lane; blk < blks_per_row; blk += 32u) {
+            uint w_off = w_base + blk * 3u;
+            uint u0 = w_buf.v[w_off + 0u];
+            uint u1 = w_buf.v[w_off + 1u];
+            uint u2 = w_buf.v[w_off + 2u];
+            uint g = blk >> 2u;
+            float sc = bf16_to_f32(s_buf.v[g_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_base + g]);
+            uint b2 = blk << 1u;
+            a0 += dot16_6bit(x_v4, x_row0 + b2, u0, u1, u2, sc, bi);
+            a1 += dot16_6bit(x_v4, x_row1 + b2, u0, u1, u2, sc, bi);
+            a2 += dot16_6bit(x_v4, x_row2 + b2, u0, u1, u2, sc, bi);
+        }
+        float r0 = subgroupAdd(a0); if (lane == 0u) y_buf.v[(s0 + 0u) * p.M + row] = f32_to_bf16(r0);
+        float r1 = subgroupAdd(a1); if (lane == 0u) y_buf.v[(s0 + 1u) * p.M + row] = f32_to_bf16(r1);
+        float r2 = subgroupAdd(a2); if (lane == 0u) y_buf.v[(s0 + 2u) * p.M + row] = f32_to_bf16(r2);
+        return;
+    }
+
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
     for (uint blk = lane; blk < blks_per_row; blk += 32u) {

@@ -507,23 +507,9 @@ fn prefillWithCache(
             last_used_prefill_buf = true;
             if (is_last) last_greedy = pr.next_tok;
 
-            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache!
+            // Feed ALL chunk tokens into MTP 1-layer KV cache in ONE single Vulkan submit (~3-4 ms)!
             if (use_mtp and m.mtp != null) {
-                var sub: usize = 0;
-                while (sub < chunk.len) {
-                    const n: usize = @min(qwen4.MAX_BATCH, chunk.len - sub);
-                    if (off == 0 and sub == 0) {
-                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(j, j);
-                        m.savePrefillTail(n - 1);
-                        if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
-                    } else {
-                        m.copyTailToMtpIn(0);
-                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(sub + j, j + 1);
-                        m.savePrefillTail(sub + n - 1);
-                        try m.mtpObserveBatch(chunk[sub .. sub + n]);
-                    }
-                    sub += n;
-                }
+                try m.mtpObservePrefillChunk(chunk, off == 0);
             }
         } else {
             const r = try m.stepBatch(chunk, is_last, false, false);
@@ -865,42 +851,33 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         stopped = true;
     }
 
-    // 2. Decode loop: built-in MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!) or plain S=1
-    var pending_prev_draft: ?u32 = null;
+    // 2. Decode loop: 1-Submit Fused Speculative MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!) or plain S=1
     var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
-    while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
-        if (use_mtp) {
-            mtp_rounds += 1;
-            var seed_buf: [2]u32 = undefined;
-            const seed: []const u32 = if (pending_prev_draft) |pd| blk: {
-                st.model.copyTailToMtpIn(0);
-                st.model.copyTrunkHyperToMtpIn(1, 1);
-                seed_buf = .{ pd, cur_tok };
-                break :blk seed_buf[0..2];
-            } else blk: {
-                st.model.copyTailToMtpIn(0);
-                seed_buf[0] = cur_tok;
-                break :blk seed_buf[0..1];
-            };
+    var cur_draft: u32 = 0;
+    var cur_q_dist: sampler.FilteredDist = .{};
+    var has_cur_draft = false;
 
-            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
-            if (pending_commit) |pc| {
-                st.model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, 1, &draft_arr) catch break;
-                pending_commit = null;
+    if (use_mtp and !stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
+        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+        st.model.copyTailToMtpIn(0);
+        if (st.model.mtpDraftChain(&.{cur_tok}, 1, &draft_arr)) |_| {
+            if (s_cfg.isGreedy()) {
+                cur_draft = draft_arr[0];
             } else {
-                st.model.mtpDraftChain(seed, 1, &draft_arr) catch break;
+                cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                cur_draft = cur_q_dist.sample(&rng);
             }
+            has_cur_draft = true;
+        } else |_| {
+            stopped = true;
+        }
+    }
 
-            var draft_tok: u32 = draft_arr[0];
-            var q_dist: sampler.FilteredDist = .{};
-            if (!s_cfg.isGreedy()) {
-                q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                draft_tok = q_dist.sample(&rng);
-            }
-
+    while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
+        if (use_mtp and has_cur_draft) {
+            mtp_rounds += 1;
             const pos0 = st.model.pos;
-            const verify_in = [_]u32{ cur_tok, draft_tok };
-            const vr = st.model.stepBatch(&verify_in, true, false, true) catch break;
+            const vr = st.model.stepVerifyAndDraft(cur_tok, cur_draft) catch break;
 
             var accepted = false;
             var tok1: u32 = 0;
@@ -908,34 +885,30 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
             if (s_cfg.isGreedy()) {
                 tok1 = vr.next_toks[0];
-                if (tok1 == draft_tok) {
+                if (tok1 == cur_draft) {
                     accepted = true;
                     tok2 = vr.next_toks[1];
                 }
             } else {
                 const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                const p_d = p0.probOf(draft_tok);
-                const q_d = q_dist.probOf(draft_tok);
+                const p_d = p0.probOf(cur_draft);
+                const q_d = cur_q_dist.probOf(cur_draft);
                 if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
                     accepted = true;
-                    tok1 = draft_tok;
+                    tok1 = cur_draft;
                     const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
                     tok2 = p1.sample(&rng);
                 } else {
                     accepted = false;
-                    tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
+                    tok1 = sampler.sampleResidual(&p0, &cur_q_dist, &rng);
                 }
             }
 
-            const keep: u32 = if (accepted) 2 else 1;
-            pending_commit = .{ .pos0 = pos0, .S = 2, .keep = keep };
-
             if (accepted) {
                 mtp_accepted += 1;
+                st.model.commitFastAccept(pos0, 2);
                 all_tokens.append(allocator, cur_tok) catch {};
                 all_tokens.append(allocator, tok1) catch {};
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = tok1;
 
                 emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                     stopped = true;
@@ -949,11 +922,31 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     stopped = true;
                 };
                 cur_tok = tok2;
+
+                if (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
+                    if (s_cfg.isGreedy()) {
+                        st.model.mtp_pos = pos0 + 2;
+                        cur_draft = vr.spec_next_draft;
+                    } else if (tok2 == vr.next_toks[1]) {
+                        // Speculative MTP draft already matches sampled tok2 -> ZERO Submit #2!
+                        st.model.mtp_pos = pos0 + 2;
+                        cur_q_dist = buildDistFromModel(&st.model, 4, false, s_cfg, null);
+                        cur_draft = cur_q_dist.sample(&rng);
+                    } else {
+                        // Rare temp>0 non-argmax bonus: overwrite speculative MTP KV with true tok2
+                        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                        st.model.mtp_pos = pos0;
+                        st.model.mtpDraftChain(&.{ tok1, tok2 }, 1, &draft_arr) catch break;
+                        cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                        cur_draft = cur_q_dist.sample(&rng);
+                    }
+                } else {
+                    st.model.mtp_pos = pos0 + 1;
+                    st.model.saveMtpInToTail(1);
+                }
             } else {
-                all_tokens.append(allocator, cur_tok) catch {};
                 st.model.mtp_pos = pos0;
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = null;
+                all_tokens.append(allocator, cur_tok) catch {};
 
                 emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                     stopped = true;
@@ -962,6 +955,20 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     stopped = true;
                 };
                 cur_tok = tok1;
+
+                if (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
+                    var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                    st.model.mtpCommitAndDraft(pos0, 2, 1, &.{tok1}, 1, &draft_arr) catch break;
+                    if (s_cfg.isGreedy()) {
+                        cur_draft = draft_arr[0];
+                    } else {
+                        cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                        cur_draft = cur_q_dist.sample(&rng);
+                    }
+                } else {
+                    pending_commit = .{ .pos0 = pos0, .S = 2, .keep = 1 };
+                    st.model.saveMtpInToTail(0);
+                }
             }
         } else {
             // Plain S=1 decode
