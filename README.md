@@ -45,6 +45,18 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 | GEMM `[512,512]x[2048,512]` | 0.252 ms (4.26 TF) | 0.239 ms (4.49 TF) | **0.239 ms/pair (9.00 TF, 2.06x)** | **0.248 ms/pair (8.65 TF)** (GPU 775 GB/s) | **+4.0%** | BIT-EXACT |
 | GEMM `[512,2048]x[1024,2048]` | 0.629 ms (3.41 TF) | 0.631 ms (3.40 TF) | **0.640 ms/pair (6.71 TF, 1.97x)** | **0.669 ms/pair (6.42 TF)** (GPU 825 GB/s) | **+4.6%** | BIT-EXACT |
 
+### Milestone 3b — Qwen4-35B-A3B Dual-ANE Concurrent Prefill Offload (`S=512`)
+- **Compiler & Bank:** [compile_qwen4_ane_se.py](scripts/compile_qwen4_ane_se.py) compiles all 40 Qwen4 Shared Expert layers (`gate+up [256,2048]x[1024,2048]` + `down [256,512]x[2048,512]`, 80 `.anec` files = `240.5 MiB`) via `mil-hwxc --target H13` in **0.31 s**. [qwen4_ane.zig](src/models/qwen4_ane.zig) loads all 160 handles (`accel0` + `accel1`) in **0.18 s** and runs tokens `0..255` on `accel0` and `256..511` on `accel1` concurrently via async Vulkan submit (`submitAsync` / `wait`) while Borealis GPU executes Routed MoE.
+- **Verified on `hehku` (512-token prompt, Borealis ICD):**
+  - Direct Layer-39 GPU vs. Dual-ANE Shared Expert parity: **cos = 0.999991**, `max_abs = 0.1250`, `nan/inf = 0`.
+  - GPU-only `S=512` vs. `S=16x32`: **cos = 1.000000**, `max_abs = 0.0000` (bit-identical).
+
+| Prefill Mode (512 tokens, 40 layers) | Total Time | Throughput | Speedup vs `S=16` | Next Token | Dual-ANE Hardware Telemetry |
+|---|---:|---:|---:|---:|---|
+| GPU-only `S=16 x 32` | 2656.11 ms | 192.8 tok/s | 1.00x | `271` | — |
+| GPU-only `S=512` (1 submit) | 2151.64 ms | 238.0 tok/s | 1.23x | `271` | — |
+| **GPU + Dual-ANE SE `S=512` (async overlap)** | **1828.31 ms** | **280.0 tok/s** | **1.45x** (**+17.6%** vs GPU `S=512`) | **`271`** | `accel0`: +80 jobs (15.49 ms busy), `accel1`: +80 jobs (15.43 ms busy) |
+
 ## Build & Verify
 
 ```bash
@@ -58,6 +70,7 @@ export AGX_SMART_WAITS=1
 ./zig-out/bin/omarchy-nano membw 512 20
 ./zig-out/bin/omarchy-nano ane-info
 ./zig-out/bin/omarchy-nano ane-bench /home/mikko/src/qwen4-ane-work/env_prefill/envpack_guN256/out/program-0.anec 80 1.073741824
+./zig-out/bin/omarchy-nano qwen4-prefill-bench /home/mikko/models/qwen4-35b-a3b-oq4e-mtp /home/mikko/src/qwen4-ane-work/se_prefill_s256
 ~/.venvs/mlx-qwen4/bin/python tests/parity_mlx.py ./zig-out/bin/omarchy-nano
 ~/.venvs/mlx-qwen4/bin/python tests/verify_inkling2_mlx.py
 ./zig-out/bin/omarchy-nano qwen4-batch-test /home/mikko/models/qwen4-35b-a3b-oq4e-mtp

@@ -647,7 +647,7 @@ pub const VkCtx = struct {
             self.barriers += 1;
         }
 
-        pub fn submitAndWait(self: *CmdBatch) !void {
+        pub fn submitAsync(self: *CmdBatch) !void {
             try vkCheck(vk.vkEndCommandBuffer(self.ctx.cmd_buf));
             const sub = vk.VkSubmitInfo{
                 .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -661,7 +661,15 @@ pub const VkCtx = struct {
                 .pSignalSemaphores = null,
             };
             try vkCheck(vk.vkQueueSubmit(self.ctx.queue, 1, &sub, self.ctx.fence));
+        }
+
+        pub fn wait(self: *CmdBatch) !void {
             try vkCheck(vk.vkWaitForFences(self.ctx.device, 1, &self.ctx.fence, vk.VK_TRUE, std.math.maxInt(u64)));
+        }
+
+        pub fn submitAndWait(self: *CmdBatch) !void {
+            try self.submitAsync();
+            try self.wait();
         }
     };
 

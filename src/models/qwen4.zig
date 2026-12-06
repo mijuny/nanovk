@@ -1,5 +1,6 @@
 const std = @import("std");
 const vk_ctx = @import("../backend/vk_ctx.zig");
+const qwen4_ane = @import("qwen4_ane.zig");
 const weights = @import("../weights.zig");
 const safetensors = @import("../safetensors.zig");
 const c_posix = @cImport({
@@ -669,6 +670,10 @@ const ScratchLayout = struct {
     total_size: u64,
 
     fn compute() ScratchLayout {
+        return computeFor(MAX_BATCH, MAX_BATCH);
+    }
+
+    fn computeFor(B: u64, logits_rows: u64) ScratchLayout {
         var off: u64 = 0;
         const alloc = struct {
             fn next(cur: *u64, bytes: u64) u64 {
@@ -677,7 +682,6 @@ const ScratchLayout = struct {
                 return start;
             }
         }.next;
-        const B: u64 = MAX_BATCH;
         var l: ScratchLayout = undefined;
         l.tok_ids = alloc(&off, B * 4);
         l.hyper = alloc(&off, B * HC_DIM * 2);
@@ -720,14 +724,14 @@ const ScratchLayout = struct {
         l.sh_out = alloc(&off, B * DIM * 2);
         l.sh_egate = alloc(&off, B * 2);
 
-        l.logits_bf16 = alloc(&off, B * VOCAB * 2);
+        l.logits_bf16 = alloc(&off, logits_rows * VOCAB * 2);
         l.logits_f32 = alloc(&off, VOCAB * 4);
-        l.out_tok = alloc(&off, B * 4);
-        l.out_val = alloc(&off, B * 4);
-        l.mtp_hidden_in = alloc(&off, B * HC_DIM * 2);
+        l.out_tok = alloc(&off, logits_rows * 4);
+        l.out_val = alloc(&off, logits_rows * 4);
+        l.mtp_hidden_in = alloc(&off, @min(B, MAX_BATCH) * HC_DIM * 2);
         l.mtp_own_hidden = alloc(&off, HC_DIM * 2);
         l.mtp_prev_tail = alloc(&off, HC_DIM * 2);
-        l.mtp_draft_toks = alloc(&off, B * 4);
+        l.mtp_draft_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.total_size = off;
         return l;
     }
@@ -759,6 +763,8 @@ pub const Qwen4Model = struct {
     pipes: Pipelines,
     scratch: vk_ctx.GpuBuf,
     sl: ScratchLayout,
+    prefill_scratch: ?vk_ctx.GpuBuf,
+    psl: ScratchLayout,
 
     gdn_state_slab: vk_ctx.GpuBuf, // 60 MiB (30 x 2 MiB f32 states)
     gdn_conv_slab: vk_ctx.GpuBuf, // conv states + histories + tiny spec qkv/a/b
@@ -1027,6 +1033,8 @@ pub const Qwen4Model = struct {
             .pipes = pipes,
             .scratch = scratch,
             .sl = sl,
+            .prefill_scratch = null,
+            .psl = ScratchLayout.computeFor(512, 1),
             .gdn_state_slab = gdn_state_slab,
             .gdn_conv_slab = gdn_conv_slab,
             .attn_kv_slab = attn_kv_slab,
@@ -1049,6 +1057,7 @@ pub const Qwen4Model = struct {
     }
 
     pub fn deinit(self: *Qwen4Model) void {
+        if (self.prefill_scratch) |ps| self.ctx.freeBuf(ps);
         if (self.mtp_kv_slab) |mkv| self.ctx.freeBuf(mkv);
         self.ctx.freeBuf(self.attn_kv_slab);
         self.ctx.freeBuf(self.gdn_conv_slab);
@@ -1925,6 +1934,351 @@ pub const Qwen4Model = struct {
         try b.submitAndWait();
         const ptr: [*]const u16 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.hyper))));
         return ptr[0 .. S * HC_DIM];
+    }
+
+    pub const PrefillResult = struct {
+        next_tok: u32,
+        ple_ms: f64,
+        gpu_attn_ms: f64,
+        overlap_ms: f64,
+        ane_wall_ms: f64,
+        total_ms: f64,
+    };
+
+    fn recordHcMixOn(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        hc: HcWeights,
+        base: u64,
+        pl: ScratchLayout,
+        hyper_addr: u64,
+        S: u32,
+    ) void {
+        const norm_pc = HcFusePush{
+            .a_addr = hyper_addr,
+            .b_addr = hc.hc_norm,
+            .c_addr = base + pl.hc_normed,
+            .d_addr = 0,
+            .e_addr = 0,
+            .f_addr = 0,
+            .dim = DIM,
+            .lowrank = HC_LOWRANK,
+            .eps = RMS_EPS,
+            .mode = 0,
+        };
+        b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
+        b.barrier();
+
+        self.dispatchQmm8(b, hc.down, base + pl.hc_normed, base + pl.hc_down_act, HC_LOWRANK, HC_DIM, 64, S, 2);
+        if (hc.inject.w != 0) {
+            self.dispatchQmm8(b, hc.inject, base + pl.hc_normed, base + pl.hc_inject, HC_COUNT, HC_DIM, 64, S, 3);
+        }
+        b.barrier();
+
+        const up_pc = HcFusePush{
+            .a_addr = base + pl.hc_down_act,
+            .b_addr = hc.up.w,
+            .c_addr = hc.up.s,
+            .d_addr = hc.up.b,
+            .e_addr = base + pl.hc_normed,
+            .f_addr = base + pl.mixed,
+            .dim = DIM,
+            .lowrank = HC_LOWRANK,
+            .eps = RMS_EPS,
+            .mode = 1,
+        };
+        b.dispatch(self.pipes.hc_fuse, &up_pc, (DIM + 3) / 4, S, 1);
+        b.barrier();
+    }
+
+    /// High-throughput prefill for chunks up to S = 512!
+    /// When `ane_se != null` and `tokens.len == 512`, offloads all 40 layers of Shared Expert
+    /// (gate+up+SiLU+down = 128.8 GFLOPs) to Dual-ANE (accel0: 0..255, accel1: 256..511)
+    /// CONCURRENTLY via async Vulkan submit while Borealis GPU executes Routed MoE!
+    pub fn prefillChunk(
+        self: *Qwen4Model,
+        tokens: []const u32,
+        compute_last_logits: bool,
+        write_logits_f32: bool,
+        ane_se: ?*const qwen4_ane.AneSharedExpertBank,
+    ) !PrefillResult {
+        const nowNs = struct {
+            fn f() u64 {
+                var ts: c_posix.struct_timespec = undefined;
+                _ = c_posix.clock_gettime(c_posix.CLOCK_MONOTONIC, &ts);
+                return @as(u64, @intCast(ts.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(ts.tv_nsec));
+            }
+        }.f;
+
+        std.debug.assert(tokens.len >= 1 and tokens.len <= 512);
+        const S: u32 = @intCast(tokens.len);
+        const use_ane = (ane_se != null and S == 512);
+
+        if (self.prefill_scratch == null) {
+            const buf = try self.ctx.allocBuf(self.psl.total_size);
+            @memset(buf.slice(), 0);
+            self.prefill_scratch = buf;
+        }
+        const ps = self.prefill_scratch.?;
+        const pl = self.psl;
+        const base = ps.addr;
+
+        const t_all0 = nowNs();
+
+        // 0. Zero-copy mmap PLE lookup in MAX_BATCH slices (batch-parallel MADV_WILLNEED)
+        const tok_dst: [*]u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.tok_ids))));
+        for (tokens, 0..) |t, i| tok_dst[i] = t;
+        const ple_emb_dst: [*]u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.ple_emb))));
+        var poff: usize = 0;
+        while (poff < tokens.len) {
+            const n: usize = @min(MAX_BATCH, tokens.len - poff);
+            self.ple_table.lookupBatch(tokens[poff .. poff + n], &self.ple_prev_toks, &self.ple_tok_hist, ple_emb_dst + poff * DIM);
+            poff += n;
+        }
+        const ple_ms = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1e6;
+
+        const recordTokenMixerAndMlpHc = struct {
+            fn run(m: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, l: usize, base_a: u64, pl_a: ScratchLayout, S_a: u32) void {
+                const lw = m.layers[l];
+                if (l == 0) {
+                    const emb_pc = EmbedAffine8Push{
+                        .w_addr = m.embed_tokens.w,
+                        .s_addr = m.embed_tokens.s,
+                        .b_addr = m.embed_tokens.b,
+                        .out_bf16 = base_a + pl_a.hyper,
+                        .tok_ids_addr = base_a + pl_a.tok_ids,
+                        .tok_id = 0,
+                        .dim = DIM,
+                        .group_size = 64,
+                        .tile_count = HC_COUNT,
+                    };
+                    b.dispatch(m.pipes.embed_affine8, &emb_pc, S_a, 1, 1);
+                    b.barrier();
+                }
+                if (lw.has_ple) {
+                    m.dispatchQmm8(b, m.ple.key_proj, base_a + pl_a.ple_emb, base_a + pl_a.ple_key, HC_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, m.ple.value_proj, base_a + pl_a.ple_emb, base_a + pl_a.ple_val, DIM, DIM, 64, S_a, 0);
+                    b.barrier();
+                    const pg_pc = PlePostPush{
+                        .a_addr = base_a + pl_a.ple_key,
+                        .b_addr = base_a + pl_a.hyper,
+                        .c_addr = base_a + pl_a.ple_val,
+                        .d_addr = m.ple.norm_key,
+                        .e_addr = m.ple.norm_query,
+                        .f_addr = m.ple.norm_conv,
+                        .g_addr = base_a + pl_a.ple_gated,
+                        .h_addr = base_a + pl_a.ple_conv_in,
+                        .dim = DIM,
+                        .S = S_a,
+                        .eps = RMS_EPS,
+                        .mode = 0,
+                    };
+                    b.dispatch(m.pipes.ple_post, &pg_pc, HC_COUNT, S_a, 1);
+                    b.barrier();
+                    const pc_pc = PlePostPush{
+                        .a_addr = base_a + pl_a.ple_conv_in,
+                        .b_addr = base_a + pl_a.ple_gated,
+                        .c_addr = base_a + pl_a.hyper,
+                        .d_addr = m.ple.conv1d_w,
+                        .e_addr = m.sAddr(m.sl.ple_conv_state),
+                        .f_addr = 0,
+                        .g_addr = 0,
+                        .h_addr = 0,
+                        .dim = HC_DIM,
+                        .S = S_a,
+                        .eps = RMS_EPS,
+                        .mode = 1,
+                    };
+                    b.dispatch(m.pipes.ple_post, &pc_pc, (HC_DIM + 255) / 256, 1, 1);
+                    b.barrier();
+                }
+
+                m.recordHcMixOn(b, lw.attn_hc, base_a, pl_a, base_a + pl_a.hyper, S_a);
+
+                if (!lw.is_full_attn) {
+                    const gc = m.gdn_caches[lw.gdn_idx];
+                    m.dispatchQmm8(b, lw.in_proj_qkv, base_a + pl_a.mixed, base_a + pl_a.gdn_qkv, GDN_CONV_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, lw.in_proj_z, base_a + pl_a.mixed, base_a + pl_a.gdn_z, GDN_VAL_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, lw.in_proj_a, base_a + pl_a.mixed, base_a + pl_a.gdn_a, GDN_NV, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, lw.in_proj_b, base_a + pl_a.mixed, base_a + pl_a.gdn_b, GDN_NV, DIM, 64, S_a, 0);
+                    b.barrier();
+
+                    const cv_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base_a + pl_a.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 0 };
+                    b.dispatch(m.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
+                    b.barrier();
+
+                    const nqk_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv_silu, .state_addr = 0, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 1 };
+                    b.dispatch(m.pipes.gdn_conv, &nqk_pc, 32, S_a, 1);
+                    b.barrier();
+
+                    const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
+                    b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                    b.barrier();
+
+                    const ng_pc = RmsNormGatedPush{ .x_addr = base_a + pl_a.gdn_y, .z_addr = base_a + pl_a.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base_a + pl_a.gdn_norm_out, .eps = RMS_EPS };
+                    b.dispatch(m.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S_a, 1);
+                    b.barrier();
+
+                    m.dispatchQmm8(b, lw.out_proj_gdn, base_a + pl_a.gdn_norm_out, base_a + pl_a.block_out, DIM, GDN_VAL_DIM, 64, S_a, 0);
+                    b.barrier();
+                } else {
+                    const ac = m.attn_caches[lw.attn_idx];
+                    m.dispatchQmm8(b, lw.q_proj, base_a + pl_a.mixed, base_a + pl_a.attn_qg, ATTN_QG_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, lw.k_proj, base_a + pl_a.mixed, base_a + pl_a.attn_k, ATTN_KV_DIM, DIM, 64, S_a, 0);
+                    m.dispatchQmm8(b, lw.v_proj, base_a + pl_a.mixed, base_a + pl_a.attn_v, ATTN_KV_DIM, DIM, 64, S_a, 0);
+                    b.barrier();
+
+                    const qkr_pc = AttnQkRopePush{ .qg_in_addr = base_a + pl_a.attn_qg, .k_in_addr = base_a + pl_a.attn_k, .v_in_addr = base_a + pl_a.attn_v, .q_norm_addr = lw.q_norm, .k_norm_addr = lw.k_norm, .q_out_addr = base_a + pl_a.attn_q, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .pos0 = m.pos, .kv_stride = ac.kv_stride, .rope_theta = ROPE_THETA, .eps = RMS_EPS };
+                    b.dispatch(m.pipes.attn_qk_rope, &qkr_pc, 20, S_a, 1);
+                    b.barrier();
+
+                    const sdpa_pc = AttnSdpaPush{ .q_addr = base_a + pl_a.attn_q, .qg_addr = base_a + pl_a.attn_qg, .k_cache_addr = ac.k_addr, .v_cache_addr = ac.v_addr, .out_addr = base_a + pl_a.attn_out, .pos0 = m.pos, .kv_stride = ac.kv_stride, .scale = 1.0 / @sqrt(@as(f32, ATTN_HD)) };
+                    b.dispatch(m.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S_a, 1);
+                    b.barrier();
+
+                    m.dispatchQmm8(b, lw.o_proj, base_a + pl_a.attn_out, base_a + pl_a.block_out, DIM, ATTN_Q_DIM, 64, S_a, 0);
+                    b.barrier();
+                }
+
+                const inj_pc = HcFusePush{ .a_addr = base_a + pl_a.hyper, .b_addr = base_a + pl_a.block_out, .c_addr = base_a + pl_a.hc_inject, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = DIM, .lowrank = HC_LOWRANK, .eps = RMS_EPS, .mode = 2 };
+                b.dispatch(m.pipes.hc_fuse, &inj_pc, (DIM + 127) / 128, S_a, 1);
+                b.barrier();
+
+                m.recordHcMixOn(b, lw.mlp_hc, base_a, pl_a, base_a + pl_a.hyper, S_a);
+            }
+        }.run;
+
+        var gpu_attn_ns: u64 = 0;
+        var overlap_ns: u64 = 0;
+        var ane_ns: u64 = 0;
+
+        var b = self.ctx.batch();
+        if (!use_ane) {
+            // GPU-only S=1..512 prefill in ONE SINGLE Vulkan submit!
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+                recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
+
+                const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
+                b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
+                self.dispatchQmm8(&b, lw.sh_gate, base + pl.mixed, base + pl.sh_gate_out, SHARED_INTER, DIM, 128, S, 0);
+                self.dispatchQmm8(&b, lw.sh_up, base + pl.mixed, base + pl.sh_up_out, SHARED_INTER, DIM, 128, S, 0);
+                self.dispatchQmm8(&b, lw.sh_expert_gate, base + pl.mixed, base + pl.sh_egate, 1, DIM, 64, S, 0);
+                b.barrier();
+
+                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+                const sm_pc = SiluMulPush{ .gate_addr = base + pl.sh_gate_out, .up_addr = base + pl.sh_up_out, .out_addr = base + pl.sh_mid, .N = S * SHARED_INTER };
+                b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
+                b.dispatch(self.pipes.silu_mul, &sm_pc, (S * SHARED_INTER + 255) / 256, 1, 1);
+                b.barrier();
+
+                const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                self.dispatchQmm8(&b, lw.sh_down, base + pl.sh_mid, base + pl.sh_out, DIM, SHARED_INTER, 128, S, 0);
+                b.barrier();
+
+                const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
+                b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
+                b.barrier();
+
+                const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+                b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                b.barrier();
+            }
+
+            if (compute_last_logits) {
+                const last_h = base + pl.hyper + @as(u64, S - 1) * HC_DIM * 2;
+                self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                b.dispatch(self.pipes.qmm_affine6, &lm_pc, (VOCAB + 3) / 4, 1, 1);
+                b.barrier();
+                const am_pc = ArgmaxPush{ .logits_bf16 = base + pl.logits_bf16, .logits_f32 = if (write_logits_f32) self.sAddr(self.sl.logits_f32) else 0, .out_tok_addr = base + pl.out_tok, .out_val_addr = base + pl.out_val, .vocab_size = VOCAB, .softcap = 0.0 };
+                b.dispatch(self.pipes.argmax, &am_pc, 1, 1, 1);
+            }
+            const t_g0 = nowNs();
+            try b.submitAndWait();
+            gpu_attn_ns = nowNs() - t_g0;
+        } else {
+            // GPU + Dual-ANE Concurrent Offload for S = 512!
+            const bank = ane_se.?;
+            const mixed_host: [*]const u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.mixed))));
+            const sh_out_host: [*]u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.sh_out))));
+
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+
+                // Submit A: [prev layer's MoE+Shared combine] + layer l Token Mixer + mlp_hc -> mixed[512, 2048]
+                const ta0 = nowNs();
+                try b.begin();
+                if (l > 0) {
+                    const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+                    b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                    b.barrier();
+                }
+                recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
+                try b.submitAndWait();
+                gpu_attn_ns += nowNs() - ta0;
+
+                // Submit B (ASYNC): Borealis GPU runs Routed MoE + sh_expert_gate (NO GPU shared expert!)
+                const tb0 = nowNs();
+                try b.begin();
+                const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
+                b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
+                self.dispatchQmm8(&b, lw.sh_expert_gate, base + pl.mixed, base + pl.sh_egate, 1, DIM, 64, S, 0);
+                b.barrier();
+
+                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+                b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
+                b.barrier();
+
+                const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                b.barrier();
+
+                const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
+                b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
+                try b.submitAsync();
+
+                // CONCURRENTLY: Dual-ANE (accel0: 0..255, accel1: 256..511) computes Shared Expert -> sh_out!
+                const tane0 = nowNs();
+                try bank.runLayer512(l, mixed_host, sh_out_host);
+                ane_ns += nowNs() - tane0;
+
+                // Wait for GPU Routed MoE to finish
+                try b.wait();
+                overlap_ns += nowNs() - tb0;
+            }
+
+            // Final layer combine + optional final_mixer + lm_head(last token)
+            const tf0 = nowNs();
+            try b.begin();
+            const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+            b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+            b.barrier();
+            if (compute_last_logits) {
+                const last_h = base + pl.hyper + @as(u64, S - 1) * HC_DIM * 2;
+                self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                b.dispatch(self.pipes.qmm_affine6, &lm_pc, (VOCAB + 3) / 4, 1, 1);
+                b.barrier();
+                const am_pc = ArgmaxPush{ .logits_bf16 = base + pl.logits_bf16, .logits_f32 = if (write_logits_f32) self.sAddr(self.sl.logits_f32) else 0, .out_tok_addr = base + pl.out_tok, .out_val_addr = base + pl.out_val, .vocab_size = VOCAB, .softcap = 0.0 };
+                b.dispatch(self.pipes.argmax, &am_pc, 1, 1, 1);
+            }
+            try b.submitAndWait();
+            gpu_attn_ns += nowNs() - tf0;
+        }
+
+        self.pos += S;
+        const tok_out: [*]const u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.out_tok))));
+        return PrefillResult{
+            .next_tok = if (compute_last_logits) tok_out[0] else 0,
+            .ple_ms = ple_ms,
+            .gpu_attn_ms = @as(f64, @floatFromInt(gpu_attn_ns)) / 1e6,
+            .overlap_ms = @as(f64, @floatFromInt(overlap_ns)) / 1e6,
+            .ane_wall_ms = @as(f64, @floatFromInt(ane_ns)) / 1e6,
+            .total_ms = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1e6,
+        };
     }
 
     pub fn profileVerify(self: *Qwen4Model) !void {

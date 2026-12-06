@@ -5,6 +5,7 @@ const safetensors = @import("safetensors.zig");
 const inkling2 = @import("models/inkling2.zig");
 const inkling2_mtp = @import("models/inkling2_mtp.zig");
 const qwen4 = @import("models/qwen4.zig");
+const qwen4_ane = @import("models/qwen4_ane.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -1040,6 +1041,171 @@ fn cmdAneBench(allocator: std.mem.Allocator, anec_path: []const u8, iters: u32, 
     });
 }
 
+fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, anec_dir: []const u8) !void {
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    const t_load0 = nowNs();
+    var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
+    defer model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+    const t_ane0 = nowNs();
+    var ane_lib = try ane_ctx.AneLib.open();
+    defer ane_lib.close();
+    var ane_bank = try qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib, anec_dir);
+    defer ane_bank.deinit();
+    const ane_load_s = @as(f64, @floatFromInt(nowNs() - t_ane0)) / 1e9;
+    std.debug.print("Loaded Qwen4 ({d:.2} s) + 40-layer Dual-ANE Shared Expert bank ({d:.2} s, 160 handles)\n", .{ load_s, ane_load_s });
+
+    // Deterministic 512-token prompt (repeating realistic ChatML + code tokens)
+    const base_seq = [_]u32{
+        248045, 846, 198, 7734, 264, 4101, 12654, 7873, 314, 3841, 6646, 440, 913, 31144, 321, 264,
+        9522, 4479, 889, 13, 760, 1156, 369, 9859, 264, 4145, 33633, 3296, 25, 328, 3710, 369,
+    };
+    var prompt: [512]u32 = undefined;
+    for (0..512) |i| prompt[i] = base_seq[i % base_seq.len];
+    // End cleanly with ChatML assistant turn
+    prompt[508] = 248046;
+    prompt[509] = 198;
+    prompt[510] = 248045;
+    prompt[511] = 74455;
+
+    // Warmup PLE pages & GPU pipelines
+    model.resetCache();
+    _ = try model.prefillChunk(&prompt, true, false, null);
+
+    // 1. Baseline: S=16 chunked GPU-only (31x16 + 15 + 1 so S=1 writes exact logits_f32!)
+    model.resetCache();
+    const t16_0 = nowNs();
+    var tok_s16: u32 = 0;
+    var off: usize = 0;
+    while (off < 511) {
+        const n: usize = @min(16, 511 - off);
+        _ = try model.stepBatch(prompt[off .. off + n], false, false, false);
+        off += n;
+    }
+    const r_last = try model.stepBatch(prompt[511..512], true, true, false);
+    tok_s16 = r_last.next_toks[0];
+    const ms_s16 = @as(f64, @floatFromInt(nowNs() - t16_0)) / 1e6;
+    const logits_s16 = try allocator.dupe(f32, model.logitsF32Slice());
+    defer allocator.free(logits_s16);
+
+    // 2. GPU-only S=512 single-submit prefill (mean of 3 runs)
+    var gpu512_ms_sum: f64 = 0.0;
+    var gpu512_ple_sum: f64 = 0.0;
+    var tok_gpu512: u32 = 0;
+    for (0..3) |_| {
+        model.resetCache();
+        const r = try model.prefillChunk(&prompt, true, true, null);
+        gpu512_ms_sum += r.total_ms;
+        gpu512_ple_sum += r.ple_ms;
+        tok_gpu512 = r.next_tok;
+    }
+    const ms_gpu512 = gpu512_ms_sum / 3.0;
+    const logits_gpu512 = try allocator.dupe(f32, model.logitsF32Slice());
+    defer allocator.free(logits_gpu512);
+
+    // Quick sanity check: compare Dual-ANE vs GPU Shared Expert on layer 0 directly using the live mixed buffer!
+    {
+        const ps = model.prefill_scratch.?;
+        const pl = model.psl;
+        const mixed_host: [*]const u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.mixed))));
+        const sh_gpu_host: [*]const u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.sh_out))));
+        const ane_tmp = try allocator.alloc(u16, 512 * 2048);
+        defer allocator.free(ane_tmp);
+        // Note: ps.mapped currently holds layer 39's mixed & sh_out! Test layer 39 directly!
+        try ane_bank.runLayer512(39, mixed_host, ane_tmp.ptr);
+        var dot: f64 = 0.0;
+        var na: f64 = 0.0;
+        var nb: f64 = 0.0;
+        var mx: f32 = 0.0;
+        var n_nan: usize = 0;
+        for (2048..512 * 2048) |i| {
+            const a: f32 = @bitCast(@as(u32, sh_gpu_host[i]) << 16);
+            const b: f32 = @bitCast(@as(u32, ane_tmp[i]) << 16);
+            if (std.math.isNan(b) or std.math.isInf(b)) {
+                n_nan += 1;
+                continue;
+            }
+            dot += @as(f64, a) * @as(f64, b);
+            na += @as(f64, a) * @as(f64, a);
+            nb += @as(f64, b) * @as(f64, b);
+            const d = @abs(a - b);
+            if (d > mx) mx = d;
+        }
+        std.debug.print("Layer 39 Shared Expert direct check (GPU vs Dual-ANE): cos={d:.6}, max_abs={d:.4}, nan/inf={d}\n", .{
+            dot / (@sqrt(na) * @sqrt(nb) + 1e-12), mx, n_nan,
+        });
+    }
+
+    // 3. GPU + Dual-ANE Shared Expert Concurrent Offload S=512 (mean of 3 runs)
+    // Warmup ANE once
+    model.resetCache();
+    _ = try model.prefillChunk(&prompt, true, false, &ane_bank);
+
+    const st0_a = ane_ctx.readStats(0);
+    const st1_a = ane_ctx.readStats(1);
+    var ane512_tot: f64 = 0.0;
+    var ane512_attn: f64 = 0.0;
+    var ane512_ovl: f64 = 0.0;
+    var ane512_ane: f64 = 0.0;
+    var tok_ane512: u32 = 0;
+    for (0..3) |_| {
+        model.resetCache();
+        const r = try model.prefillChunk(&prompt, true, true, &ane_bank);
+        ane512_tot += r.total_ms;
+        ane512_attn += r.gpu_attn_ms;
+        ane512_ovl += r.overlap_ms;
+        ane512_ane += r.ane_wall_ms;
+        tok_ane512 = r.next_tok;
+    }
+    const st0_b = ane_ctx.readStats(0);
+    const st1_b = ane_ctx.readStats(1);
+    const logits_ane512 = model.logitsF32Slice();
+
+    const cosSim = struct {
+        fn f(a: []const f32, b: []const f32) struct { cos: f64, max_abs: f32 } {
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var mx: f32 = 0.0;
+            for (a, b) |x, y| {
+                dot += @as(f64, x) * @as(f64, y);
+                na += @as(f64, x) * @as(f64, x);
+                nb += @as(f64, y) * @as(f64, y);
+                const d = @abs(x - y);
+                if (d > mx) mx = d;
+            }
+            return .{ .cos = dot / (@sqrt(na) * @sqrt(nb) + 1e-12), .max_abs = mx };
+        }
+    }.f;
+
+    const cmp_g = cosSim(logits_s16, logits_gpu512);
+    const cmp_a = cosSim(logits_gpu512, logits_ane512);
+
+    const ms_ane512 = ane512_tot / 3.0;
+    const hw0_ms = @as(f64, @floatFromInt(st0_b.busy_ns - st0_a.busy_ns)) / 1e6 / 3.0;
+    const hw1_ms = @as(f64, @floatFromInt(st1_b.busy_ns - st1_a.busy_ns)) / 1e6 / 3.0;
+
+    std.debug.print("\n=== Qwen4-35B-A3B 512-Token Prefill Benchmark ===\n", .{});
+    std.debug.print("1. GPU-only S=16x32:          {d:7.2} ms ({d:6.1} tok/s) | next_tok={d}\n", .{
+        ms_s16, 512000.0 / ms_s16, tok_s16,
+    });
+    std.debug.print("2. GPU-only S=512 (1 submit): {d:7.2} ms ({d:6.1} tok/s) | ple={d:.2} ms | next_tok={d} | vs S=16 cos={d:.6}, max_abs={d:.4}\n", .{
+        ms_gpu512, 512000.0 / ms_gpu512, gpu512_ple_sum / 3.0, tok_gpu512, cmp_g.cos, cmp_g.max_abs,
+    });
+    std.debug.print("3. GPU + Dual-ANE SE S=512:   {d:7.2} ms ({d:6.1} tok/s) | next_tok={d} | vs GPU512 cos={d:.6}, max_abs={d:.4}\n", .{
+        ms_ane512, 512000.0 / ms_ane512, tok_ane512, cmp_a.cos, cmp_a.max_abs,
+    });
+    std.debug.print("   Overlap breakdown: attn+hc={d:.2} ms, moe+ane_overlap={d:.2} ms (ane_wall={d:.2} ms inside overlap!)\n", .{
+        ane512_attn / 3.0, ane512_ovl / 3.0, ane512_ane / 3.0,
+    });
+    std.debug.print("   Dual-ANE hw telemetry/run: accel0=+{d} jobs ({d:.2} ms busy), accel1=+{d} jobs ({d:.2} ms busy)\n", .{
+        (st0_b.jobs - st0_a.jobs) / 3, hw0_ms, (st1_b.jobs - st1_a.jobs) / 3, hw1_ms,
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -1060,6 +1226,7 @@ pub fn main(init: std.process.Init) !void {
             \\  qwen4-batch-test <dir>                             Verify Qwen4 S=8/commitSpec parity + profile
             \\  ane-info                                           Probe Dual-ANE devices and kernel stats
             \\  ane-bench <program.anec> [iters=50] [gflops=0]     Dual-ANE + Borealis GPU contention benchmark
+            \\  qwen4-prefill-bench <model_dir> <anec_dir>         Compare Qwen4 512-tok prefill: GPU-only vs GPU+Dual-ANE
             \\
         , .{});
         return;
@@ -1194,6 +1361,9 @@ pub fn main(init: std.process.Init) !void {
         const iters: u32 = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 50;
         const gflops: f64 = if (args.len >= 5) try std.fmt.parseFloat(f64, args[4]) else 0.0;
         try cmdAneBench(allocator, args[2], iters, gflops);
+    } else if (std.mem.eql(u8, cmd, "qwen4-prefill-bench")) {
+        if (args.len < 4) return error.MissingArgs;
+        try cmdQwen4PrefillBench(allocator, args[2], args[3]);
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;
