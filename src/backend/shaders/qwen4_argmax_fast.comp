@@ -13,6 +13,7 @@ layout(push_constant) uniform Params {
     uint64_t part_idx_addr;  // u32  [S, 64]
     uint64_t out_tok_addr;   // u32  [S]
     uint64_t out_val_addr;   // f32  [S]
+    uint64_t cand_cnt_addr;  // u32  [S] (optional: zeroed in phase=1 when non-zero)
     uint vocab_size;         // 248320 (multiple of 8)
     uint phase;              // 0 or 1
 } p;
@@ -103,6 +104,9 @@ void main() {
             UintBufWO(p.out_tok_addr).v[s] = fi;
             if (p.out_val_addr != 0ul) {
                 F32BufWO(p.out_val_addr).v[s] = fv;
+            }
+            if (p.cand_cnt_addr != 0ul) {
+                UintBufWO(p.cand_cnt_addr).v[s] = 0u;
             }
         }
     }

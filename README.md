@@ -2,7 +2,7 @@
 
 **Zero-dependency Zig 0.16 + Vulkan BDA (`VK_KHR_buffer_device_address`) + Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/SSE server built from scratch for Apple Silicon on Linux.**
 
-`omarchy-nano` compiles into a single self-contained native binary with **63 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), concurrent Dual-ANE (`accel0` + `accel1`) prefill offload, and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, and exact speculative rejection sampling) with zero Python runtime dependencies.
+`omarchy-nano` compiles into a single self-contained native binary with **64 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), concurrent Dual-ANE (`accel0` + `accel1`) prefill offload, and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, GPU top-K candidate compaction, and exact speculative rejection sampling) with zero Python runtime dependencies.
 
 ---
 
@@ -10,10 +10,11 @@
 
 All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP decode (`GEN == MTP`).
 
-| Model & Workload | `omarchy-nano` v0.1.0 | Baseline Comparison | Speedup | Parity / Accuracy |
+| Model & Workload | `omarchy-nano` v0.1.1 | Baseline Comparison | Speedup | Parity / Accuracy |
 |---|---:|---|---:|---|
 | **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Thinking, 512 tok) | **104.17 tok/s** (`9.60 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.73x** | 512/512 exact (`88.2%` accept) |
 | **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Direct Code, 512 tok) | **103.90 tok/s** (`9.62 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.72x** | 512/512 exact (`88.2%` accept) |
+| **Qwen4-35B-A3B** Live SSE Server (`temp=0.6`, 512 tok, `--max-ctx 32768`) | **102.95 tok/s** (`0.325 s` TTFT) | `v0.1.0` server (`67.9 tok/s`, `0.65 s` TTFT) | **1.52x** | Exact MTP rejection (`96.2%` accept) |
 | **Qwen4-35B-A3B** Plain `S=1` Decode (512 tok) | **79.60 tok/s** (`12.56 ms/tok`) | M2 initial Vulkan (`60.94 tok/s`) | **1.31x** | 16/16 `S=8`, 13/13 `commitSpec` |
 | **Qwen4-35B-A3B** Dual-ANE + GPU `S=512` Prefill | **857.7–862.0 tok/s** (`594–597 ms`) | GPU `S=16` (`192.8 tok/s`) | **4.47x** | `next_tok=271`, `cos=0.968` |
 | **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`coopmat`) | **777.7 tok/s** (`658.3 ms`) | GPU `S=16` (`192.8 tok/s`) | **4.03x** | `next_tok=271`, `cos=0.971` |
@@ -28,23 +29,23 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 ### Qwen4-35B-A3B Decode Throughput (512 tokens, tok/s)
 
-```mermaid
-xychart-beta
-    title "Qwen4-35B-A3B Decode Throughput on M1 Ultra (tok/s)"
-    x-axis ["mlx-lm MTP", "M2 Plain S=1", "M2 MTP g=1", "M5 MTP g=1", "M6 MTP g=1", "M7 Plain S=1", "M7 MTP Code", "M7 MTP Think"]
-    y-axis "Tokens / sec" 0 --> 115
-    bar [18.17, 60.94, 69.23, 77.70, 83.66, 79.60, 103.90, 104.17]
-```
+![Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (Linux)](docs/images/qwen4_decode_throughput.svg)
 
 ### Qwen4-35B-A3B 512-Token Prefill Throughput (tok/s)
 
-```mermaid
-xychart-beta
-    title "Qwen4-35B-A3B S=512 Prefill Progression on M1 Ultra (tok/s)"
-    x-axis ["GPU S=16", "M3b GPU", "M3b +ANE", "M3c GPU", "M3c +ANE", "M5 GPU", "M5 +ANE", "M6 +ANE", "M7 GPU", "M7 +ANE"]
-    y-axis "Tokens / sec" 0 --> 950
-    bar [192.8, 238.0, 280.0, 474.9, 510.1, 693.0, 740.8, 834.7, 777.7, 862.0]
-```
+![Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux)](docs/images/qwen4_prefill_throughput.svg)
+
+### Live OpenAI/SSE Server Benchmarks (`v0.1.0` vs `v0.1.1`, `--max-ctx 32768`)
+
+In `v0.1.1`, adding GPU threshold candidate compaction (`qwen4_cand_compact.comp`, scanning 248K BF16 logits in ~0.025 ms on GPU instead of 3x248K on CPU per MTP round), lazy `resetCache()` (skipping 704 MiB of unused KV zeroing), short-prompt batched prefill up to 64 tokens, batched SSE pair flushing, and post-`[DONE]` prefix snapshots closed the gap between sampled live HTTP/SSE serving and peak CLI throughput:
+
+| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` Server | `v0.1.1` Server | Notes |
+|---|---:|---:|---|
+| Direct code (`temp=0.6`, 512 tok, SSE) | 67.9 tok/s (`0.65 s` TTFT) | **102.95 tok/s** (`0.325 s` TTFT) | `96.2%` MTP accept, `5.30 s` total |
+| Direct code (`temp=0.0`, 512 tok, SSE) | ~88–92 tok/s (`0.65 s` TTFT) | **98.10 tok/s** (`0.303 s` TTFT) | `95.4%` MTP accept, `5.52 s` total |
+| Thinking ON (`temp=0.6`, math/logic, SSE) | 66.3 tok/s (`2.60 s`) | **111.61 tok/s** (`0.357 s` TTFT) | `97.2%` MTP accept, `1.00 s` total |
+| Tool call (`temp=0.6`, XML `read_file`) | 71.9 tok/s (`1.64 s`) | **109.45 tok/s** (`1.16 s` total) | `95.2%` MTP accept, structured `tool_calls` |
+| Multi-turn Prefix KV+GDN cache hit | — | **100.94 tok/s** (`0.265 s` TTFT) | `337/368` prompt tokens cached (2.7x faster TTFT) |
 
 ---
 
@@ -58,7 +59,7 @@ flowchart LR
     Tok --> Engine["models/qwen4.zig & inkling2.zig\nPure-BDA Graph + O(1) Ping-Pong GDN MTP"]
     Samp --> Engine
 
-    Engine -->|"VK_KHR_buffer_device_address\nZero Descriptor Sets"| GPU["Apple G13D 64-Core GPU\n63 Embedded GLSL 460 + coopmat Shaders"]
+    Engine -->|"VK_KHR_buffer_device_address\nZero Descriptor Sets"| GPU["Apple G13D 64-Core GPU\n64 Embedded GLSL 460 + coopmat Shaders"]
     Engine -->|"submitAsync() + Persistent Session\n220 Live H13J .anec Handles"| ANE["Dual Apple Neural Engines\n/dev/accel/accel0 + accel1 (libane.so)"]
     Engine -->|"Zero-Copy mmap + MADV_HUGEPAGE\nBackground MADV_POPULATE_READ"| PLE["51B-Param Per-Layer Embeddings\n128 Shards (No GPU Heap Copy)"]
 
@@ -181,7 +182,7 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 │   ├── backend/
 │   │   ├── vk_ctx.zig           # Vulkan 1.3 BDA + coopmat + indirect dispatch context
 │   │   ├── ane_ctx.zig          # Dynamic libane.so Dual-ANE wrapper + hardware telemetry
-│   │   └── shaders/             # 63 GLSL 460 compute shaders + common_bda.glsl
+│   │   └── shaders/             # 64 GLSL 460 compute shaders + common_bda.glsl
 │   └── models/
 │       ├── qwen4.zig            # Qwen4-35B-A3B trunk + built-in MTP + Dual-ANE S=512 prefill
 │       ├── qwen4_ane.zig        # Dual-ANE Shared Expert + GDN-Z bank & persistent Session
@@ -211,7 +212,7 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 zig build -Doptimize=ReleaseFast
 ```
 
-All 63 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/omarchy-nano`.
+All 64 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/omarchy-nano`.
 
 ---
 
@@ -301,6 +302,7 @@ OMARCHY_WAIT_PLE=1 ./zig-out/bin/omarchy-nano qwen4-mtp /path/to/qwen4-35b-a3b-o
 | **M5** | `6a67f64` | Decode super-fusion (77.70 tok/s MTP) + hardware `VK_KHR_cooperative_matrix` + Dual-ANE SE+GDN-Z (740.8 tok/s) |
 | **M6** | `3ff0ac7` | All-Zig OpenAI/SSE server (`omarchy-nano serve`), `frag_rc` Q4 `BK=64` MoE, 83.66 tok/s MTP & 834.7 tok/s prefill |
 | **M7 (`v0.1.0`)** | `b7badac` | **104.17 tok/s** MTP (**79.60 tok/s** plain `S=1`), O(1) ping-pong GDN commit, 128-bit kernels, FlashAttn-2 & indirect MoE (**862.0 tok/s** prefill) |
+| **`v0.1.1`** | latest | GPU candidate compaction (`qwen4_cand_compact.comp`), lazy `resetCache()`, batched SSE + post-`[DONE]` snapshots -> **102.95 tok/s** live `temp=0.6` SSE (`0.325 s` TTFT) |
 
 ---
 

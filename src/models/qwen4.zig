@@ -18,6 +18,7 @@ const spv_qmm_affine8_gemm align(4) = @embedFile("spv_qmm_affine8_gemm").*;
 const spv_qmm_affine6 align(4) = @embedFile("spv_qmm_affine6").*;
 const spv_qmm_affine6_s12 align(4) = @embedFile("spv_qmm_affine6_s12").*;
 const spv_argmax_fast align(4) = @embedFile("spv_qwen4_argmax_fast").*;
+const spv_cand_compact align(4) = @embedFile("spv_qwen4_cand_compact").*;
 const spv_embed_affine8 align(4) = @embedFile("spv_embed_affine8").*;
 const spv_silu_mul_bf16 align(4) = @embedFile("spv_silu_mul_bf16").*;
 const spv_argmax_softcap align(4) = @embedFile("spv_inkling_argmax_softcap").*;
@@ -323,9 +324,23 @@ const ArgmaxFastPush = extern struct {
     part_idx_addr: u64,
     out_tok_addr: u64,
     out_val_addr: u64,
+    cand_cnt_addr: u64,
     vocab_size: u32,
     phase: u32,
 };
+
+const CandCompactPush = extern struct {
+    logits_bf16: u64,
+    out_val_addr: u64,
+    cand_cnt_addr: u64,
+    cand_ids_addr: u64,
+    cand_vals_addr: u64,
+    vocab_size: u32,
+    max_cands: u32,
+    delta: f32,
+};
+
+pub const MAX_GPU_CANDS: usize = 512;
 
 const MoeRouterGemmPush = extern struct {
     x_addr: u64,
@@ -758,6 +773,7 @@ pub const Pipelines = struct {
     silu_mul: vk_ctx.ComputePipeline,
     argmax: vk_ctx.ComputePipeline,
     argmax_fast: vk_ctx.ComputePipeline,
+    cand_compact: vk_ctx.ComputePipeline,
     hc_fuse: vk_ctx.ComputePipeline,
     hc_up_s2: vk_ctx.ComputePipeline,
     hc_norm_down: vk_ctx.ComputePipeline,
@@ -796,6 +812,7 @@ pub const Pipelines = struct {
             .silu_mul = try ctx.createPipeline(&spv_silu_mul_bf16, @sizeOf(SiluMulPush)),
             .argmax = try ctx.createPipeline(&spv_argmax_softcap, @sizeOf(ArgmaxPush)),
             .argmax_fast = try ctx.createPipeline(&spv_argmax_fast, @sizeOf(ArgmaxFastPush)),
+            .cand_compact = try ctx.createPipeline(&spv_cand_compact, @sizeOf(CandCompactPush)),
             .hc_fuse = try ctx.createPipeline(&spv_hc_fuse, @sizeOf(HcFusePush)),
             .hc_up_s2 = try ctx.createPipeline(&spv_hc_up_s2, @sizeOf(HcFusePush)),
             .hc_norm_down = try ctx.createPipeline(&spv_hc_norm_down, @sizeOf(HcNormDownPush)),
@@ -835,6 +852,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.silu_mul);
         ctx.destroyPipeline(self.argmax);
         ctx.destroyPipeline(self.argmax_fast);
+        ctx.destroyPipeline(self.cand_compact);
         ctx.destroyPipeline(self.hc_fuse);
         ctx.destroyPipeline(self.hc_up_s2);
         ctx.destroyPipeline(self.hc_norm_down);
@@ -920,6 +938,9 @@ const ScratchLayout = struct {
     out_val: u64, // f32 [MAX_BATCH]
     argmax_part_val: u64, // f32 [MAX_BATCH, 64]
     argmax_part_idx: u64, // u32 [MAX_BATCH, 64]
+    cand_cnt: u64, // u32 [MAX_BATCH]
+    cand_ids: u64, // u32 [MAX_BATCH, MAX_GPU_CANDS]
+    cand_vals: u64, // f32 [MAX_BATCH, MAX_GPU_CANDS]
 
     // Built-in MTP scratch
     mtp_hidden_in: u64, // bf16 [MAX_BATCH, HC_DIM]
@@ -993,6 +1014,9 @@ const ScratchLayout = struct {
         l.out_val = alloc(&off, logits_rows * 4);
         l.argmax_part_val = alloc(&off, logits_rows * 64 * 4);
         l.argmax_part_idx = alloc(&off, logits_rows * 64 * 4);
+        l.cand_cnt = alloc(&off, logits_rows * 4);
+        l.cand_ids = alloc(&off, logits_rows * MAX_GPU_CANDS * 4);
+        l.cand_vals = alloc(&off, logits_rows * MAX_GPU_CANDS * 4);
         l.mtp_hidden_in = alloc(&off, @min(B, MAX_BATCH) * HC_DIM * 2);
         l.mtp_own_hidden = alloc(&off, HC_DIM * 2);
         l.mtp_prev_tail = alloc(&off, HC_DIM * 2);
@@ -1053,6 +1077,7 @@ pub const Qwen4Model = struct {
     ple_tok_hist: [2 + MAX_BATCH]u32,
     max_ctx: u32,
     pos: u32,
+    cand_delta: f32 = 0.0,
     dflash_tap_addr: u64 = 0,
 
     fn loadQuant(store: *const weights.WeightStore, comptime fmt: []const u8, args: anytype) !QuantLinear {
@@ -1340,16 +1365,21 @@ pub const Qwen4Model = struct {
     }
 
     pub fn resetCache(self: *Qwen4Model) void {
-        @memset(self.gdn_state_slab.slice(), 0);
+        // Only zero active 60 MiB GDN state half + conv states! FullAttn & MTP KV caches are
+        // strictly causal append-only (0..pos), so zeroing 704 MiB of KV slabs is unnecessary.
+        const stride_usize: usize = @intCast(self.gdn_state_stride);
+        @memset(self.gdn_state_slab.slice()[0..stride_usize], 0);
         self.gdn_state_buf_idx = 0;
         @memset(self.gdn_conv_slab.slice(), 0);
-        @memset(self.attn_kv_slab.slice(), 0);
-        if (self.mtp_kv_slab) |mkv| @memset(mkv.slice(), 0);
         const ple_st_off: usize = @intCast(self.sl.ple_conv_state);
         @memset(self.scratch.mapped[ple_st_off .. ple_st_off + 9 * HC_DIM * 2], 0);
         self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         self.pos = 0;
         self.mtp_pos = 0;
+    }
+
+    pub fn setCandDelta(self: *Qwen4Model, delta: f32) void {
+        self.cand_delta = delta;
     }
 
     fn sAddr(self: *const Qwen4Model, off: u64) u64 {
@@ -1424,12 +1454,14 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.argmax, &am_pc, S, 1, 1);
             return;
         }
+        const want_cands = (self.cand_delta > 0.0);
         const p0 = ArgmaxFastPush{
             .logits_bf16 = logits_bf16,
             .part_val_addr = base + pl.argmax_part_val,
             .part_idx_addr = base + pl.argmax_part_idx,
             .out_tok_addr = out_tok_addr,
             .out_val_addr = out_val_addr,
+            .cand_cnt_addr = 0,
             .vocab_size = VOCAB,
             .phase = 0,
         };
@@ -1441,10 +1473,25 @@ pub const Qwen4Model = struct {
             .part_idx_addr = base + pl.argmax_part_idx,
             .out_tok_addr = out_tok_addr,
             .out_val_addr = out_val_addr,
+            .cand_cnt_addr = if (want_cands) (base + pl.cand_cnt) else 0,
             .vocab_size = VOCAB,
             .phase = 1,
         };
         b.dispatch(self.pipes.argmax_fast, &p1, 1, S, 1);
+        if (want_cands) {
+            b.barrier();
+            const cc = CandCompactPush{
+                .logits_bf16 = logits_bf16,
+                .out_val_addr = out_val_addr,
+                .cand_cnt_addr = base + pl.cand_cnt,
+                .cand_ids_addr = base + pl.cand_ids,
+                .cand_vals_addr = base + pl.cand_vals,
+                .vocab_size = VOCAB,
+                .max_cands = @intCast(MAX_GPU_CANDS),
+                .delta = self.cand_delta,
+            };
+            b.dispatch(self.pipes.cand_compact, &cc, 64, S, 1);
+        }
     }
 
     fn dispatchQmm8(
@@ -1799,6 +1846,35 @@ pub const Qwen4Model = struct {
         const off: usize = @intCast(self.psl.logits_bf16);
         const ptr: [*]const u16 = @ptrCast(@alignCast(ps.mapped + off));
         return ptr[0..VOCAB];
+    }
+
+    pub const GpuCands = struct {
+        ids: []const u32,
+        vals: []const f32,
+        overflow: bool,
+    };
+
+    pub fn getGpuCands(self: *const Qwen4Model, slot: usize) GpuCands {
+        const cnt_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_cnt))));
+        const raw_cnt = cnt_ptr[slot];
+        if (raw_cnt == 0 or raw_cnt > MAX_GPU_CANDS) {
+            return .{ .ids = &.{}, .vals = &.{}, .overflow = true };
+        }
+        const ids_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_ids)) + slot * MAX_GPU_CANDS * 4));
+        const vals_ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_vals)) + slot * MAX_GPU_CANDS * 4));
+        return .{ .ids = ids_ptr[0..raw_cnt], .vals = vals_ptr[0..raw_cnt], .overflow = false };
+    }
+
+    pub fn getPrefillGpuCands(self: *const Qwen4Model) GpuCands {
+        const ps = self.prefill_scratch orelse return .{ .ids = &.{}, .vals = &.{}, .overflow = true };
+        const cnt_ptr: [*]const u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(self.psl.cand_cnt))));
+        const raw_cnt = cnt_ptr[0];
+        if (raw_cnt == 0 or raw_cnt > MAX_GPU_CANDS) {
+            return .{ .ids = &.{}, .vals = &.{}, .overflow = true };
+        }
+        const ids_ptr: [*]const u32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(self.psl.cand_ids))));
+        const vals_ptr: [*]const f32 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(self.psl.cand_vals))));
+        return .{ .ids = ids_ptr[0..raw_cnt], .vals = vals_ptr[0..raw_cnt], .overflow = false };
     }
 
     pub const PrefixSnapshot = struct {

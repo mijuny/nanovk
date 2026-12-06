@@ -326,66 +326,109 @@ fn getOptU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     };
 }
 
-fn writeSseDeltaChunk(
-    fd: c_int,
+const SseWriter = struct {
     allocator: std.mem.Allocator,
-    cmpl_id: []const u8,
-    created: i64,
-    model_name: []const u8,
-    reasoning: ?[]const u8,
-    content: ?[]const u8,
-    tool_call: ?struct { idx: usize, id: []const u8, name: []const u8, args: []const u8 },
-    finish_reason: ?[]const u8,
-) !void {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
+    fd: c_int,
+    prefix: []u8,
+    buf: std.ArrayList(u8) = .empty,
 
-    try out.appendSlice(allocator, "data: {\"id\":");
-    try chat_mod.appendJsonString(&out, allocator, cmpl_id);
-    var hdr_buf: [128]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-    try out.appendSlice(allocator, hdr);
-    try chat_mod.appendJsonString(&out, allocator, model_name);
-    try out.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,\"delta\":{");
-
-    var wrote_field = false;
-    if (reasoning != null or content != null or tool_call != null) {
-        try out.appendSlice(allocator, "\"role\":\"assistant\"");
-        wrote_field = true;
-    }
-    if (reasoning) |r| {
-        if (wrote_field) try out.append(allocator, ',');
-        try out.appendSlice(allocator, "\"reasoning_content\":");
-        try chat_mod.appendJsonString(&out, allocator, r);
-        wrote_field = true;
-    }
-    if (content) |ct| {
-        if (wrote_field) try out.append(allocator, ',');
-        try out.appendSlice(allocator, "\"content\":");
-        try chat_mod.appendJsonString(&out, allocator, ct);
-        wrote_field = true;
-    }
-    if (tool_call) |tc| {
-        if (wrote_field) try out.append(allocator, ',');
-        var idx_buf: [64]u8 = undefined;
-        const t_pre = try std.fmt.bufPrint(&idx_buf, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc.idx});
-        try out.appendSlice(allocator, t_pre);
-        try chat_mod.appendJsonString(&out, allocator, tc.id);
-        try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
-        try chat_mod.appendJsonString(&out, allocator, tc.name);
-        try out.appendSlice(allocator, ",\"arguments\":");
-        try chat_mod.appendJsonString(&out, allocator, tc.args);
-        try out.appendSlice(allocator, "}}]");
+    fn init(allocator: std.mem.Allocator, fd: c_int, cmpl_id: []const u8, created: i64, model_name: []const u8) !SseWriter {
+        var pre: std.ArrayList(u8) = .empty;
+        errdefer pre.deinit(allocator);
+        try pre.appendSlice(allocator, "data: {\"id\":");
+        try chat_mod.appendJsonString(&pre, allocator, cmpl_id);
+        var hdr_buf: [128]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+        try pre.appendSlice(allocator, hdr);
+        try chat_mod.appendJsonString(&pre, allocator, model_name);
+        try pre.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,\"delta\":{");
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.ensureTotalCapacity(allocator, 2048);
+        return .{
+            .allocator = allocator,
+            .fd = fd,
+            .prefix = try pre.toOwnedSlice(allocator),
+            .buf = buf,
+        };
     }
 
-    try out.appendSlice(allocator, "},\"finish_reason\":");
-    if (finish_reason) |fr| {
-        try chat_mod.appendJsonString(&out, allocator, fr);
-    } else {
-        try out.appendSlice(allocator, "null");
+    fn deinit(self: *SseWriter) void {
+        self.allocator.free(self.prefix);
+        self.buf.deinit(self.allocator);
     }
-    try out.appendSlice(allocator, "}]}\n\n");
-    try writeAll(fd, out.items);
+
+    fn appendDelta(
+        self: *SseWriter,
+        reasoning: ?[]const u8,
+        content: ?[]const u8,
+        tool_call: ?struct { idx: usize, id: []const u8, name: []const u8, args: []const u8 },
+        finish_reason: ?[]const u8,
+    ) !void {
+        const out = &self.buf;
+        const alloc = self.allocator;
+        try out.appendSlice(alloc, self.prefix);
+
+        var wrote_field = false;
+        if (reasoning != null or content != null or tool_call != null) {
+            try out.appendSlice(alloc, "\"role\":\"assistant\"");
+            wrote_field = true;
+        }
+        if (reasoning) |r| {
+            if (wrote_field) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "\"reasoning_content\":");
+            try chat_mod.appendJsonString(out, alloc, r);
+            wrote_field = true;
+        }
+        if (content) |ct| {
+            if (wrote_field) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "\"content\":");
+            try chat_mod.appendJsonString(out, alloc, ct);
+            wrote_field = true;
+        }
+        if (tool_call) |tc| {
+            if (wrote_field) try out.append(alloc, ',');
+            var idx_buf: [64]u8 = undefined;
+            const t_pre = try std.fmt.bufPrint(&idx_buf, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc.idx});
+            try out.appendSlice(alloc, t_pre);
+            try chat_mod.appendJsonString(out, alloc, tc.id);
+            try out.appendSlice(alloc, ",\"type\":\"function\",\"function\":{\"name\":");
+            try chat_mod.appendJsonString(out, alloc, tc.name);
+            try out.appendSlice(alloc, ",\"arguments\":");
+            try chat_mod.appendJsonString(out, alloc, tc.args);
+            try out.appendSlice(alloc, "}}]");
+        }
+
+        try out.appendSlice(alloc, "},\"finish_reason\":");
+        if (finish_reason) |fr| {
+            try chat_mod.appendJsonString(out, alloc, fr);
+        } else {
+            try out.appendSlice(alloc, "null");
+        }
+        try out.appendSlice(alloc, "}]}\n\n");
+    }
+
+    fn flush(self: *SseWriter) !void {
+        if (self.buf.items.len == 0) return;
+        try writeAll(self.fd, self.buf.items);
+        self.buf.clearRetainingCapacity();
+    }
+};
+
+fn buildDistFromModel(
+    model: *const qwen4.Qwen4Model,
+    slot: usize,
+    from_prefill: bool,
+    cfg: sampler.SampleConfig,
+    seen_counts: ?*const std.AutoHashMapUnmanaged(u32, u32),
+) sampler.FilteredDist {
+    if (!cfg.hasPenalties() and model.cand_delta > 0.0) {
+        const gc = if (from_prefill) model.getPrefillGpuCands() else model.getGpuCands(slot);
+        if (!gc.overflow) {
+            return sampler.buildFilteredDistFromCands(gc.ids, gc.vals, cfg);
+        }
+    }
+    const logits = if (from_prefill) model.getPrefillLogitsBf16() else model.getLogitsBf16(slot);
+    return sampler.buildFilteredDist(logits, cfg, seen_counts);
 }
 
 fn writeSseUsageChunk(
@@ -425,7 +468,7 @@ fn prefillWithCache(
     prompt: []const u32,
     cached_len: usize,
     use_mtp: bool,
-) !struct { logits_from_prefill_buf: bool, greedy_tok: u32 } {
+) !struct { logits_from_prefill_buf: bool, greedy_tok: u32, last_chunk_len: usize } {
     const m = &st.model;
     const total = prompt.len;
     const ane_ptr: ?*const qwen4_ane.AneSharedExpertBank = if (st.ane_bank) |*b| b else null;
@@ -443,6 +486,7 @@ fn prefillWithCache(
     var off = cached_len;
     var last_used_prefill_buf = false;
     var last_greedy: u32 = 0;
+    var last_chunk_len: usize = 1;
 
     while (off < total) {
         var target_end = @min(off + 512, total);
@@ -450,8 +494,13 @@ fn prefillWithCache(
         if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
             target_end = sys_end;
         }
+        // Short prompts / remainders <= 64 tokens are ~2.5-3x faster via S=16 stepBatch than S=512-tuned prefillChunk!
+        if (target_end - off <= 64 and target_end - off > qwen4.MAX_BATCH) {
+            target_end = off + qwen4.MAX_BATCH;
+        }
         const chunk = prompt[off..target_end];
         const is_last = (target_end == total);
+        last_chunk_len = chunk.len;
 
         if (chunk.len > qwen4.MAX_BATCH) {
             const pr = try m.prefillChunk(chunk, is_last, false, ane_ptr);
@@ -509,9 +558,11 @@ fn prefillWithCache(
         }
     }
 
-    // Save end-of-prompt checkpoint in slot 1!
-    st.prefix_cache.saveSlot(1, m, prompt);
-    return .{ .logits_from_prefill_buf = last_used_prefill_buf, .greedy_tok = last_greedy };
+    // Save end-of-prompt checkpoint in slot 1 only for longer prompts (>= 128 tok) so short-prompt TTFT stays minimal!
+    if (prompt.len >= 128) {
+        st.prefix_cache.saveSlot(1, m, prompt);
+    }
+    return .{ .logits_from_prefill_buf = last_used_prefill_buf, .greedy_tok = last_greedy, .last_chunk_len = last_chunk_len };
 }
 
 fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_completions: bool) void {
@@ -645,6 +696,11 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     }
 
     // 1. Prefix KV/GDN cache lookup + chunked prefill
+    // Enable GPU candidate compaction when sampling with temperature > 0 and no penalties!
+    const use_gpu_cands = !s_cfg.isGreedy() and !s_cfg.hasPenalties();
+    st.model.setCandDelta(if (use_gpu_cands) @max(10.0, 14.0 * s_cfg.temperature) else 0.0);
+    defer st.model.setCandDelta(0.0);
+
     const t_pre0 = nowNs();
     const cached_tokens = st.prefix_cache.restoreLongestPrefix(&st.model, prompt_ids);
     const use_mtp = st.cfg.use_mtp and st.model.mtp != null and !s_cfg.hasPenalties();
@@ -664,16 +720,14 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         }
     }
 
-    // Sample first generated token from prefill logits
-    const first_logits = if (pre_res.logits_from_prefill_buf)
-        st.model.getPrefillLogitsBf16()
-    else
-        st.model.getLogitsBf16((prompt_ids.len - cached_tokens - 1) % qwen4.MAX_BATCH);
-
+    // Sample first generated token from prefill logits (uses GPU compacted candidates when active!)
     var cur_tok: u32 = if (s_cfg.isGreedy())
         pre_res.greedy_tok
-    else
-        sampler.sampleBf16(first_logits, s_cfg, &rng, &seen_counts);
+    else blk: {
+        const slot = if (pre_res.logits_from_prefill_buf) 0 else (pre_res.last_chunk_len - 1);
+        const d0 = buildDistFromModel(&st.model, slot, pre_res.logits_from_prefill_buf, s_cfg, &seen_counts);
+        break :blk d0.sample(&rng);
+    };
 
     // Output tracking (for non-streaming assembly AND turn-end prefix checkpointing)
     var all_tokens: std.ArrayList(u32) = .empty;
@@ -699,7 +753,13 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     var parser = chat_mod.Qwen4StreamParser.init(allocator, &st.tok, if (is_raw_completions) null else tools_val, starts_in_reasoning);
     defer parser.deinit();
 
-    // Helper to process one emitted token ID through parser + SSE/buffer + stop string check
+    var sse_writer: ?SseWriter = if (stream)
+        (SseWriter.init(allocator, fd, cmpl_id, created, model_name) catch return)
+    else
+        null;
+    defer if (sse_writer) |*sw| sw.deinit();
+
+    // Helper to process one emitted token ID through parser + buffered SSE + stop string check
     var completion_tokens: u32 = 0;
     var stopped = false;
     var finish_reason: []const u8 = "length";
@@ -709,12 +769,8 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         fn run(
             tok_id: u32,
             st_in: *ServerState,
-            fd_in: c_int,
-            is_stream: bool,
+            sw_in: ?*SseWriter,
             is_raw: bool,
-            cmpl_id_in: []const u8,
-            created_in: i64,
-            model_name_in: []const u8,
             p_in: *chat_mod.Qwen4StreamParser,
             f_reas: *std.ArrayList(u8),
             f_cont: *std.ArrayList(u8),
@@ -740,9 +796,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 }
                 const piece = st_in.tok.tokenBytes(tok_id);
                 try f_cont.appendSlice(st_in.allocator, piece);
-                if (is_stream) {
-                    try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, piece, null, null);
-                }
+                if (sw_in) |sw| try sw.appendDelta(null, piece, null, null);
                 return;
             }
 
@@ -755,13 +809,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 },
                 .reasoning_delta => |txt| {
                     try f_reas.appendSlice(st_in.allocator, txt);
-                    if (is_stream) {
-                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, txt, null, null, null);
-                    }
+                    if (sw_in) |sw| try sw.appendDelta(txt, null, null, null);
                 },
                 .content_delta => |txt| {
                     try f_cont.appendSlice(st_in.allocator, txt);
-                    // Check custom stop strings on accumulated content
                     for (stops) |ss| {
                         if (std.mem.endsWith(u8, f_cont.items, ss)) {
                             stopped_in.* = true;
@@ -769,9 +820,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                             return;
                         }
                     }
-                    if (is_stream) {
-                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, txt, null, null);
-                    }
+                    if (sw_in) |sw| try sw.appendDelta(null, txt, null, null);
                 },
                 .tool_call => |tc_const| {
                     var tc = tc_const;
@@ -780,8 +829,8 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     tc_seq_in.* += 1;
                     var cid_buf: [48]u8 = undefined;
                     const cid = try std.fmt.bufPrint(&cid_buf, "call_{x}_{d}", .{ @as(u32, @truncate(nowNs())), idx });
-                    if (is_stream) {
-                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, null, .{
+                    if (sw_in) |sw| {
+                        try sw.appendDelta(null, null, .{
                             .idx = idx,
                             .id = cid,
                             .name = tc.name,
@@ -799,21 +848,24 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         }
     }.run;
 
+    const sw_ptr: ?*SseWriter = if (sse_writer) |*sw| sw else null;
     const t_gen0 = nowNs();
     var mtp_rounds: u32 = 0;
     var mtp_accepted: u32 = 0;
 
     // Emit the first token sampled from prefill
     if (max_tokens > 0) {
-        emitToken(cur_tok, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+        emitToken(cur_tok, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+            stopped = true;
+        };
+        if (sw_ptr) |sw| sw.flush() catch {
             stopped = true;
         };
     } else {
         stopped = true;
     }
 
-    // 2. Decode loop: built-in MTP gamma=1 (both greedy AND exact rejection sampling!) or plain S=1
-    //    Fuses previous round's GDN commitSpec CONCURRENTLY into next round's mtpDraft (1 submit, 0.0 ms commit tax!).
+    // 2. Decode loop: built-in MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!) or plain S=1
     var pending_prev_draft: ?u32 = null;
     var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
     while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
@@ -842,7 +894,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
             var draft_tok: u32 = draft_arr[0];
             var q_dist: sampler.FilteredDist = .{};
             if (!s_cfg.isGreedy()) {
-                q_dist = sampler.buildFilteredDist(st.model.getLogitsBf16(0), s_cfg, null);
+                q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
                 draft_tok = q_dist.sample(&rng);
             }
 
@@ -861,13 +913,14 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     tok2 = vr.next_toks[1];
                 }
             } else {
-                const p0 = sampler.buildFilteredDist(st.model.getLogitsBf16(0), s_cfg, null);
+                const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
                 const p_d = p0.probOf(draft_tok);
                 const q_d = q_dist.probOf(draft_tok);
                 if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
                     accepted = true;
                     tok1 = draft_tok;
-                    tok2 = sampler.sampleBf16(st.model.getLogitsBf16(1), s_cfg, &rng, null);
+                    const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                    tok2 = p1.sample(&rng);
                 } else {
                     accepted = false;
                     tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
@@ -884,14 +937,17 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 st.model.saveTrunkTail(0);
                 pending_prev_draft = tok1;
 
-                emitToken(tok1, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                     stopped = true;
                 };
                 if (!stopped and completion_tokens < max_tokens) {
-                    emitToken(tok2, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                 }
+                if (sw_ptr) |sw| sw.flush() catch {
+                    stopped = true;
+                };
                 cur_tok = tok2;
             } else {
                 all_tokens.append(allocator, cur_tok) catch {};
@@ -899,7 +955,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 st.model.saveTrunkTail(0);
                 pending_prev_draft = null;
 
-                emitToken(tok1, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    stopped = true;
+                };
+                if (sw_ptr) |sw| sw.flush() catch {
                     stopped = true;
                 };
                 cur_tok = tok1;
@@ -912,29 +971,44 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
             const next_tok: u32 = if (s_cfg.isGreedy())
                 r.next_toks[0]
-            else
-                sampler.sampleBf16(st.model.getLogitsBf16(0), s_cfg, &rng, &seen_counts);
+            else blk: {
+                const d = buildDistFromModel(&st.model, 0, false, s_cfg, &seen_counts);
+                break :blk d.sample(&rng);
+            };
 
-            emitToken(next_tok, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+            emitToken(next_tok, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                stopped = true;
+            };
+            if (sw_ptr) |sw| sw.flush() catch {
                 stopped = true;
             };
             cur_tok = next_tok;
         }
     }
 
-    // Flush final deferred MTP commit so GDN/PLE/KV state is 100% committed for PrefixCache!
+    const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
+    const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
+    const acc_pct = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
+
+    if (stream) {
+        if (sw_ptr) |sw| {
+            sw.appendDelta(null, null, null, finish_reason) catch {};
+            sw.flush() catch {};
+        }
+        if (include_usage) {
+            writeSseUsageChunk(fd, allocator, cmpl_id, created, model_name, prompt_ids.len, completion_tokens, cached_tokens) catch {};
+        }
+        writeAll(fd, "data: [DONE]\n\n") catch {};
+    }
+
+    // Flush final deferred MTP commit & save end-of-turn prefix checkpoint AFTER streaming [DONE] to client!
     if (pending_commit) |pc| {
         st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
     }
-
-    // Save end-of-turn prefix checkpoint in slot 2 if generation completed cleanly
     if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
         st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
     }
 
-    const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
-    const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
-    const acc_pct = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
     std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%) | finish={s}\n", .{
         st.req_counter,
         prompt_ids.len,
@@ -946,13 +1020,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         finish_reason,
     });
 
-    if (stream) {
-        writeSseDeltaChunk(fd, allocator, cmpl_id, created, model_name, null, null, null, finish_reason) catch return;
-        if (include_usage) {
-            writeSseUsageChunk(fd, allocator, cmpl_id, created, model_name, prompt_ids.len, completion_tokens, cached_tokens) catch return;
-        }
-        writeAll(fd, "data: [DONE]\n\n") catch return;
-    } else {
+    if (!stream) {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         out.appendSlice(allocator, "{\"id\":") catch return;

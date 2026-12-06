@@ -37,6 +37,7 @@ const shaders = [_]struct {
     .{ .name = "spv_qmm_affine6", .src = "src/backend/shaders/qmm_affine6.comp" },
     .{ .name = "spv_qmm_affine6_s12", .src = "src/backend/shaders/qmm_affine6_s12.comp" },
     .{ .name = "spv_qwen4_argmax_fast", .src = "src/backend/shaders/qwen4_argmax_fast.comp" },
+    .{ .name = "spv_qwen4_cand_compact", .src = "src/backend/shaders/qwen4_cand_compact.comp" },
     .{ .name = "spv_embed_affine8", .src = "src/backend/shaders/embed_affine8.comp" },
     .{ .name = "spv_qwen4_hc_fuse", .src = "src/backend/shaders/qwen4_hc_fuse.comp" },
     .{ .name = "spv_qwen4_hc_up_s2", .src = "src/backend/shaders/qwen4_hc_up_s2.comp" },

@@ -207,6 +207,114 @@ pub fn buildFilteredDist(
     return dist;
 }
 
+/// Ultra-fast filtered distribution builder from GPU-compacted `{id, val}` candidates
+/// (typically 5-60 elements instead of scanning 248,320 bf16 logits on CPU -> ~1000x faster!).
+pub fn buildFilteredDistFromCands(
+    ids: []const u32,
+    vals: []const f32,
+    cfg: SampleConfig,
+) FilteredDist {
+    var dist = FilteredDist{};
+    const n = ids.len;
+    if (n == 0) return dist;
+
+    if (cfg.temperature <= 0.0) {
+        var best_id: u32 = ids[0];
+        var best_val: f32 = vals[0];
+        for (1..n) |i| {
+            if (vals[i] > best_val or (vals[i] == best_val and ids[i] < best_id)) {
+                best_val = vals[i];
+                best_id = ids[i];
+            }
+        }
+        dist.cands[0] = .{ .id = best_id, .val = 1.0 };
+        dist.len = 1;
+        return dist;
+    }
+
+    const k_cap: usize = if (cfg.top_k > 0 and cfg.top_k < FilteredDist.MAX_CANDS)
+        @intCast(cfg.top_k)
+    else
+        FilteredDist.MAX_CANDS;
+
+    var count: usize = 0;
+    var min_val: f32 = std.math.inf(f32);
+    var min_idx: usize = 0;
+    for (0..n) |i| {
+        const v = vals[i];
+        if (std.math.isNan(v)) continue;
+        if (count == k_cap and v <= min_val) continue;
+        if (count < k_cap) {
+            dist.cands[count] = .{ .id = ids[i], .val = v };
+            if (v < min_val) {
+                min_val = v;
+                min_idx = count;
+            }
+            count += 1;
+        } else {
+            dist.cands[min_idx] = .{ .id = ids[i], .val = v };
+            min_val = dist.cands[0].val;
+            min_idx = 0;
+            for (1..count) |j| {
+                if (dist.cands[j].val < min_val) {
+                    min_val = dist.cands[j].val;
+                    min_idx = j;
+                }
+            }
+        }
+    }
+    if (count == 0) {
+        dist.cands[0] = .{ .id = ids[0], .val = 1.0 };
+        dist.len = 1;
+        return dist;
+    }
+
+    std.mem.sort(Cand, dist.cands[0..count], {}, struct {
+        fn cmp(_: void, a: Cand, b: Cand) bool {
+            return a.val > b.val;
+        }
+    }.cmp);
+
+    const inv_t = 1.0 / cfg.temperature;
+    const max_l = dist.cands[0].val;
+    var sum_p: f32 = 0.0;
+    for (0..count) |i| {
+        const p = @exp((dist.cands[i].val - max_l) * inv_t);
+        dist.cands[i].val = p;
+        sum_p += p;
+    }
+    const inv_sum = 1.0 / sum_p;
+    for (0..count) |i| dist.cands[i].val *= inv_sum;
+
+    var kept = count;
+    if (cfg.min_p > 0.0 and kept > 1) {
+        const thresh = dist.cands[0].val * cfg.min_p;
+        var k: usize = 1;
+        while (k < kept and dist.cands[k].val >= thresh) : (k += 1) {}
+        kept = k;
+    }
+
+    if (cfg.top_p > 0.0 and cfg.top_p < 1.0 and kept > 1) {
+        var cum: f32 = 0.0;
+        var k: usize = 0;
+        while (k < kept) : (k += 1) {
+            cum += dist.cands[k].val;
+            if (cum >= cfg.top_p) {
+                k += 1;
+                break;
+            }
+        }
+        kept = @max(1, @min(k, kept));
+    }
+
+    var final_sum: f32 = 0.0;
+    for (0..kept) |i| final_sum += dist.cands[i].val;
+    const inv_final = 1.0 / final_sum;
+    for (0..kept) |i| dist.cands[i].val *= inv_final;
+    dist.len = kept;
+    return dist;
+}
+
 pub fn sampleBf16(
     logits_bf16: []const u16,
     cfg: SampleConfig,

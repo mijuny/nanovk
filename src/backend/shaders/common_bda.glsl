@@ -34,6 +34,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uin
     uint v[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UintBufRW {
+    uint v[];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer UintBufWO {
     uint v[];
 };
