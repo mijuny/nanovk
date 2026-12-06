@@ -9,6 +9,8 @@
 //     applies 0.25 * sum_c(sigmoid(up_c) * normed[s, c, d]) -> mixed[s, d]! ZERO up[8192] buffer!
 //   mode=2 (hc_inject): dispatch (ceil(dim / 256), S, 1), local_size_x=256
 //     hyper[s, c, d] += x[s, d] * inject[s, c] for c=0..3!
+//   mode=4 (S=2 weight-sharing mode=1): dispatch (ceil(dim / 4), S / 2, 1), local_size_x=128
+//     Shares up_proj weights across s0 = wg.y*2 and s1 = s0+1!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
@@ -21,7 +23,7 @@ layout(push_constant) uniform Params {
     uint dim;             // 2048
     uint lowrank;         // 256
     float eps;            // 1e-6
-    uint mode;            // 0, 1, 2
+    uint mode;            // 0, 1, 2, 3, 4
 } p;
 
 shared float sg_sq[4];

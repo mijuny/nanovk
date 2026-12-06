@@ -573,6 +573,8 @@ fn cmdQwen4Gen(
     const t_load0 = nowNs();
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
+    model.startPleBackgroundWarmup();
+    if (std.c.getenv("OMARCHY_WAIT_PLE") != null) model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
     std.debug.print("Load time: {d:.2} s\n", .{load_s});
 
@@ -660,6 +662,8 @@ fn cmdQwen4Mtp(
     const t_load0 = nowNs();
     var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, model_dir, 4096, true);
     defer model.deinit();
+    model.startPleBackgroundWarmup();
+    if (std.c.getenv("OMARCHY_WAIT_PLE") != null) model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
     std.debug.print("Load time (trunk + MTP): {d:.2} s\n", .{load_s});
 
@@ -1065,6 +1069,7 @@ fn cmdQwen4Dflash2(allocator: std.mem.Allocator, model_dir: []const u8, dflash2_
 
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
+    model.startPleBackgroundWarmup();
 
     var drafter = try qwen4_dflash2.DFlash2Drafter.load(allocator, &ctx, dflash2_dir, 4096);
     defer drafter.deinit();
@@ -1190,6 +1195,8 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     const t_load0 = nowNs();
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
+    model.startPleBackgroundWarmup();
+    model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
 
     const t_ane0 = nowNs();
@@ -1198,11 +1205,20 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     var ane_bank = try qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib, anec_dir);
     defer ane_bank.deinit();
     const ane_load_s = @as(f64, @floatFromInt(nowNs() - t_ane0)) / 1e9;
-    if (ane_bank.has_gdn_z) {
-        std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: 40x SE + 30x GDN in_proj_z, 220 handles)\n", .{ load_s, ane_load_s });
-    } else {
-        std.debug.print("Loaded Qwen4 ({d:.2} s) + 40-layer Dual-ANE Shared Expert bank ({d:.2} s, 160 handles)\n", .{ load_s, ane_load_s });
-    }
+    const handles: u32 = 160 +
+        @as(u32, if (ane_bank.has_gdn_z) 60 else 0) +
+        @as(u32, if (ane_bank.has_gdn_out) 60 else 0) +
+        @as(u32, if (ane_bank.has_gdn_qkv) 60 else 0) +
+        @as(u32, if (ane_bank.has_attn_q) 20 else 0);
+    std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: SE=1 gdn_z={d} gdn_out={d} gdn_qkv={d} attn_q={d}, {d} handles)\n", .{
+        load_s,
+        ane_load_s,
+        @intFromBool(ane_bank.has_gdn_z),
+        @intFromBool(ane_bank.has_gdn_out),
+        @intFromBool(ane_bank.has_gdn_qkv),
+        @intFromBool(ane_bank.has_attn_q),
+        handles,
+    });
 
     // Deterministic 512-token prompt (repeating realistic ChatML + code tokens)
     const base_seq = [_]u32{

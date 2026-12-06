@@ -387,6 +387,7 @@ pub const VkCtx = struct {
             .size = alloc_size,
             .usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                 vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                 vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
@@ -642,6 +643,53 @@ pub const VkCtx = struct {
             }
             vk.vkCmdDispatch(self.ctx.cmd_buf, gx, gy, gz);
             self.dispatches += 1;
+        }
+
+        pub fn dispatchIndirect(
+            self: *CmdBatch,
+            pipe: ComputePipeline,
+            push_data: *const anyopaque,
+            indirect_buf: GpuBuf,
+            indirect_offset: u64,
+        ) void {
+            if (self.bound_pipe != pipe.pipeline) {
+                vk.vkCmdBindPipeline(self.ctx.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                self.bound_pipe = pipe.pipeline;
+            }
+            if (pipe.push_size > 0) {
+                vk.vkCmdPushConstants(
+                    self.ctx.cmd_buf,
+                    pipe.layout,
+                    vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    pipe.push_size,
+                    push_data,
+                );
+            }
+            vk.vkCmdDispatchIndirect(self.ctx.cmd_buf, indirect_buf.buffer, indirect_offset);
+            self.dispatches += 1;
+        }
+
+        pub fn barrierIndirect(self: *CmdBatch) void {
+            const mem_barrier = vk.VkMemoryBarrier{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = null,
+                .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            };
+            vk.vkCmdPipelineBarrier(
+                self.ctx.cmd_buf,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                0,
+                1,
+                &mem_barrier,
+                0,
+                null,
+                0,
+                null,
+            );
+            self.barriers += 1;
         }
 
         pub fn copyBuf(

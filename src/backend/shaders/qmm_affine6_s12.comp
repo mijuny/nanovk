@@ -1,0 +1,103 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Dedicated S=1 Lean 6-bit Affine LM Head (ZERO S=2 branch, 6 KB subgroup-coalesced s_w!)
+// Each subgroup (32 lanes) loads 1 full row (96 uvec4 = 384 u32) in 3 coalesced 128-bit bursts,
+// then lane g=0..31 owns group g (64 elems = 4 blocks = 12 u32), loading sc/bi ONCE!
+// Dispatch: (ceil(M / 4), 1, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [1, K]
+    uint64_t w_addr;      // uint32 [M, K * 6 / 32]
+    uint64_t s_addr;      // bf16 [M, K / 64]
+    uint64_t b_addr;      // bf16 [M, K / 64]
+    uint64_t y_addr;      // bf16 [1, M]
+    uint M;
+    uint K;               // 2048
+    uint group_size;      // 64
+    uint S;               // 1
+} p;
+
+shared uint s_w[4][384]; // 6 KB total -> 5 WGs/core!
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= p.M) return;
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint w_v4_base = row * 96u;
+    uint g_base = row * 32u;
+
+    uvec4 c0 = w_v4.v[w_v4_base + lane];
+    uvec4 c1 = w_v4.v[w_v4_base + 32u + lane];
+    uvec4 c2 = w_v4.v[w_v4_base + 64u + lane];
+    uint o0 = lane * 4u;
+    s_w[sg][o0 + 0u] = c0.x; s_w[sg][o0 + 1u] = c0.y; s_w[sg][o0 + 2u] = c0.z; s_w[sg][o0 + 3u] = c0.w;
+    uint o1 = (32u + lane) * 4u;
+    s_w[sg][o1 + 0u] = c1.x; s_w[sg][o1 + 1u] = c1.y; s_w[sg][o1 + 2u] = c1.z; s_w[sg][o1 + 3u] = c1.w;
+    uint o2 = (64u + lane) * 4u;
+    s_w[sg][o2 + 0u] = c2.x; s_w[sg][o2 + 1u] = c2.y; s_w[sg][o2 + 2u] = c2.z; s_w[sg][o2 + 3u] = c2.w;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    float sc = bf16_to_f32(s_buf.v[g_base + lane]);
+    float bi = bf16_to_f32(b_buf.v[g_base + lane]);
+    uint w_off = lane * 12u;
+    uint x_off = lane * 8u;
+
+    float dot = 0.0;
+    float xsum = 0.0;
+    for (uint b = 0u; b < 4u; ++b) {
+        uint u0 = s_w[sg][w_off + b * 3u + 0u];
+        uint u1 = s_w[sg][w_off + b * 3u + 1u];
+        uint u2 = s_w[sg][w_off + b * 3u + 2u];
+        uvec4 xa = x_v4.v[x_off + b * 2u];
+        float f0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+        float f1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+        float f2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+        float f3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+        float f4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+        float f5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+        float f6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+        float f7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+        xsum += (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
+        dot += f0 * float((u0 >>  0u) & 0x3Fu)
+             + f1 * float((u0 >>  6u) & 0x3Fu)
+             + f2 * float((u0 >> 12u) & 0x3Fu)
+             + f3 * float((u0 >> 18u) & 0x3Fu)
+             + f4 * float((u0 >> 24u) & 0x3Fu)
+             + f5 * float(((u0 >> 30u) | ((u1 & 0xFu) << 2u)) & 0x3Fu)
+             + f6 * float((u1 >>  4u) & 0x3Fu)
+             + f7 * float((u1 >> 10u) & 0x3Fu);
+
+        uvec4 xb = x_v4.v[x_off + b * 2u + 1u];
+        f0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+        f1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
+        f2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+        f3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
+        f4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+        f5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
+        f6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+        f7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
+        xsum += (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
+        dot += f0 * float((u1 >> 16u) & 0x3Fu)
+             + f1 * float((u1 >> 22u) & 0x3Fu)
+             + f2 * float(((u1 >> 28u) | ((u2 & 0x3u) << 4u)) & 0x3Fu)
+             + f3 * float((u2 >>  2u) & 0x3Fu)
+             + f4 * float((u2 >>  8u) & 0x3Fu)
+             + f5 * float((u2 >> 14u) & 0x3Fu)
+             + f6 * float((u2 >> 20u) & 0x3Fu)
+             + f7 * float((u2 >> 26u) & 0x3Fu);
+    }
+
+    float r0 = subgroupAdd(fma(dot, sc, xsum * bi));
+    if (lane == 0u) U16BufWO(p.y_addr).v[row] = f32_to_bf16(r0);
+}

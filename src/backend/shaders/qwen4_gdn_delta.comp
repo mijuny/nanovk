@@ -1,9 +1,9 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Fused Multi-Token S=1..512 Qwen4 GatedDeltaNet Recurrence (4 dv rows/subgroup -> 1 wave on 64 cores!)
-// Each subgroup (32 lanes) owns 4 consecutive (hv, dv0..dv0+3) rows of state[32, 128, 128] in 16 scalar registers!
-// Reuses every q, k, g, beta 4x across 4 dv rows -> 4x fewer waves, 4x fewer q/k loads, 4x fewer exp/log ops!
+// Pure-BDA Fused Multi-Token S=1..512 Qwen4 GatedDeltaNet Recurrence (4 dv rows/subgroup, 128-bit Vec4BufRW state!)
+// Each subgroup (32 lanes) owns 4 consecutive (hv, dv0..dv0+3) rows of state[32, 128, 128] in 4 vec4 registers!
+// 128-bit Vec4BufRW cuts 60 MB state loads & stores 4x vs scalar F32BufRW!
 // Dispatch: (8, 32, 1) = (dv/16, Hv=32, 1), local_size_x = 128 (4 subgroups = 16 dv rows per WG -> 256 WGs total!)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,7 +13,8 @@ layout(push_constant) uniform Params {
     uint64_t b_addr;      // bf16 [S, 32]
     uint64_t A_log_addr;  // bf16 [32]
     uint64_t dt_bias_addr;// bf16 [32]
-    uint64_t state_addr;  // f32  [32, 128, 128] (Hv, Dv, Dk)
+    uint64_t state_addr;  // f32  [32, 128, 128] (Hv, Dv, Dk) - input state
+    uint64_t state_out_addr; // f32 [32, 128, 128] - output state (== state_addr or ping-pong alt!)
     uint64_t y_addr;      // bf16 [S, 4096] (Hv * Dv)
     uint S;               // 1..512
     uint flags;           // bit 0: write_y, bit 1: write_state
@@ -23,18 +24,14 @@ void main() {
     uint dv0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u; // 0, 4, 8, ..., 124
     uint hv = gl_WorkGroupID.y;                              // 0..31
     uint hk = hv >> 1u;                                      // 0..15 (Hv/Hk = 2)
-    uint lane = gl_SubgroupInvocationID;                     // 0..31 (4 dk elements per lane)
+    uint lane = gl_SubgroupInvocationID;                     // 0..31 (4 dk elements per lane = 1 vec4!)
 
-    F32BufRW st_buf = F32BufRW(p.state_addr);
-    uint st0 = (hv * 128u + dv0 + 0u) * 128u + lane * 4u;
-    uint st1 = st0 + 128u;
-    uint st2 = st0 + 256u;
-    uint st3 = st0 + 384u;
-
-    float a0 = st_buf.v[st0 + 0u], a1 = st_buf.v[st0 + 1u], a2 = st_buf.v[st0 + 2u], a3 = st_buf.v[st0 + 3u];
-    float b0 = st_buf.v[st1 + 0u], b1 = st_buf.v[st1 + 1u], b2 = st_buf.v[st1 + 2u], b3 = st_buf.v[st1 + 3u];
-    float c0 = st_buf.v[st2 + 0u], c1 = st_buf.v[st2 + 1u], c2 = st_buf.v[st2 + 2u], c3 = st_buf.v[st2 + 3u];
-    float d0 = st_buf.v[st3 + 0u], d1 = st_buf.v[st3 + 1u], d2 = st_buf.v[st3 + 2u], d3 = st_buf.v[st3 + 3u];
+    Vec4BufRW st_v4 = Vec4BufRW(p.state_addr);
+    uint st0 = (hv * 128u + dv0) * 32u + lane;
+    vec4 a = st_v4.v[st0 +  0u];
+    vec4 b = st_v4.v[st0 + 32u];
+    vec4 c = st_v4.v[st0 + 64u];
+    vec4 d = st_v4.v[st0 + 96u];
 
     float neg_exp_A = 0.0;
     float dt_b = 0.0;
@@ -70,10 +67,12 @@ void main() {
 
         uint t_v2 = t * 2048u;
         uvec2 kv = qkv_v2.v[t_v2 + k_v2_off];
-        float k0 = uintBitsToFloat((kv.x & 0xFFFFu) << 16u);
-        float k1 = uintBitsToFloat(kv.x & 0xFFFF0000u);
-        float k2 = uintBitsToFloat((kv.y & 0xFFFFu) << 16u);
-        float k3 = uintBitsToFloat(kv.y & 0xFFFF0000u);
+        vec4 k = vec4(
+            uintBitsToFloat((kv.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.x & 0xFFFF0000u),
+            uintBitsToFloat((kv.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.y & 0xFFFF0000u)
+        );
 
         uvec2 vv = qkv_v2.v[t_v2 + v_v2_off];
         float v0 = uintBitsToFloat((vv.x & 0xFFFFu) << 16u);
@@ -81,32 +80,34 @@ void main() {
         float v2 = uintBitsToFloat((vv.y & 0xFFFFu) << 16u);
         float v3 = uintBitsToFloat(vv.y & 0xFFFF0000u);
 
-        a0 *= g; a1 *= g; a2 *= g; a3 *= g;
-        b0 *= g; b1 *= g; b2 *= g; b3 *= g;
-        c0 *= g; c1 *= g; c2 *= g; c3 *= g;
-        d0 *= g; d1 *= g; d2 *= g; d3 *= g;
+        a *= g;
+        b *= g;
+        c *= g;
+        d *= g;
 
-        float da = (v0 - subgroupAdd(a0 * k0 + a1 * k1 + a2 * k2 + a3 * k3)) * beta;
-        float db = (v1 - subgroupAdd(b0 * k0 + b1 * k1 + b2 * k2 + b3 * k3)) * beta;
-        float dc = (v2 - subgroupAdd(c0 * k0 + c1 * k1 + c2 * k2 + c3 * k3)) * beta;
-        float dd = (v3 - subgroupAdd(d0 * k0 + d1 * k1 + d2 * k2 + d3 * k3)) * beta;
+        float da = (v0 - subgroupAdd(dot(a, k))) * beta;
+        float db = (v1 - subgroupAdd(dot(b, k))) * beta;
+        float dc = (v2 - subgroupAdd(dot(c, k))) * beta;
+        float dd = (v3 - subgroupAdd(dot(d, k))) * beta;
 
-        a0 = fma(k0, da, a0); a1 = fma(k1, da, a1); a2 = fma(k2, da, a2); a3 = fma(k3, da, a3);
-        b0 = fma(k0, db, b0); b1 = fma(k1, db, b1); b2 = fma(k2, db, b2); b3 = fma(k3, db, b3);
-        c0 = fma(k0, dc, c0); c1 = fma(k1, dc, c1); c2 = fma(k2, dc, c2); c3 = fma(k3, dc, c3);
-        d0 = fma(k0, dd, d0); d1 = fma(k1, dd, d1); d2 = fma(k2, dd, d2); d3 = fma(k3, dd, d3);
+        a = fma(k, vec4(da), a);
+        b = fma(k, vec4(db), b);
+        c = fma(k, vec4(dc), c);
+        d = fma(k, vec4(dd), d);
 
         if (do_y) {
             uvec2 qv = qkv_v2.v[t_v2 + q_v2_off];
-            float q0 = uintBitsToFloat((qv.x & 0xFFFFu) << 16u);
-            float q1 = uintBitsToFloat(qv.x & 0xFFFF0000u);
-            float q2 = uintBitsToFloat((qv.y & 0xFFFFu) << 16u);
-            float q3 = uintBitsToFloat(qv.y & 0xFFFF0000u);
+            vec4 q = vec4(
+                uintBitsToFloat((qv.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.x & 0xFFFF0000u),
+                uintBitsToFloat((qv.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.y & 0xFFFF0000u)
+            );
 
-            float ya = subgroupAdd(a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3);
-            float yb = subgroupAdd(b0 * q0 + b1 * q1 + b2 * q2 + b3 * q3);
-            float yc = subgroupAdd(c0 * q0 + c1 * q1 + c2 * q2 + c3 * q3);
-            float yd = subgroupAdd(d0 * q0 + d1 * q1 + d2 * q2 + d3 * q3);
+            float ya = subgroupAdd(dot(a, q));
+            float yb = subgroupAdd(dot(b, q));
+            float yc = subgroupAdd(dot(c, q));
+            float yd = subgroupAdd(dot(d, q));
             if (lane == 0u) {
                 uint yb_off = t * 4096u + hv * 128u + dv0;
                 y_buf.v[yb_off + 0u] = f32_to_bf16(ya);
@@ -118,9 +119,10 @@ void main() {
     }
 
     if (do_st) {
-        st_buf.v[st0 + 0u] = a0; st_buf.v[st0 + 1u] = a1; st_buf.v[st0 + 2u] = a2; st_buf.v[st0 + 3u] = a3;
-        st_buf.v[st1 + 0u] = b0; st_buf.v[st1 + 1u] = b1; st_buf.v[st1 + 2u] = b2; st_buf.v[st1 + 3u] = b3;
-        st_buf.v[st2 + 0u] = c0; st_buf.v[st2 + 1u] = c1; st_buf.v[st2 + 2u] = c2; st_buf.v[st2 + 3u] = c3;
-        st_buf.v[st3 + 0u] = d0; st_buf.v[st3 + 1u] = d1; st_buf.v[st3 + 2u] = d2; st_buf.v[st3 + 3u] = d3;
+        Vec4BufRW st_out = Vec4BufRW(p.state_out_addr);
+        st_out.v[st0 +  0u] = a;
+        st_out.v[st0 + 32u] = b;
+        st_out.v[st0 + 64u] = c;
+        st_out.v[st0 + 96u] = d;
     }
 }

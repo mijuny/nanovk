@@ -2,8 +2,7 @@
 #include "common_bda.glsl"
 
 // Pure-BDA Qwen4 Super-Fused Hyper-Connection RMSNorm + Down-Proj + Inject-Proj!
-// Eliminates ALL 81 hc_norm dispatches + ALL 81 pipeline barriers, and serves hc_normed[8192]
-// straight out of 16 KB on-chip shared memory for down_proj[256, 8192] & inject_proj[4, 8192]!
+// 128-bit Uvec4BufRO weight loads (16 iters/lane vs 32) + XOR-swizzled s_norm (zero bank conflicts!).
 // Dispatch: (has_inject ? 65 : 64, S, 1), local_size_x = 128 (4 subgroups of 32 lanes).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,6 +23,8 @@ layout(push_constant) uniform Params {
 } p;
 
 shared uvec4 s_norm[1024]; // 8192 packed bf16 = 16 KB
+
+#define SN(i) ((i) ^ (((i) >> 3u) & 1u))
 
 uint pack2_bf16(float a, float b) {
     return uint(f32_to_bf16(a)) | (uint(f32_to_bf16(b)) << 16u);
@@ -73,36 +74,37 @@ void main() {
             pack2_bf16((uintBitsToFloat((xv.w & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.w & 0xFFFFu) << 16u),
                        (uintBitsToFloat(xv.w & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.w & 0xFFFF0000u))
         );
-        s_norm[sm_base + vi] = nv;
+        s_norm[SN(sm_base + vi)] = nv;
         if (write_global) norm_out_v4.v[s_hyp_base + vi] = nv;
     }
     barrier();
 
-    // Phase 2: Affine8 (g=64, K=8192 -> 1024 uvec4 -> 32 iters/lane) reading x straight from s_norm!
+    // Phase 2: Affine8 (g=64, K=8192 -> 512 uvec4 weights -> 16 iters/lane) reading x from swizzled s_norm!
     bool is_inj = (wg == 64u);
     uint row = is_inj ? sg : (wg * 4u + sg);
-    Uvec2BufRO w_v2 = Uvec2BufRO(is_inj ? p.inj_w_addr : p.down_w_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(is_inj ? p.inj_w_addr : p.down_w_addr);
     U16BufRO s_buf  = U16BufRO(is_inj ? p.inj_s_addr : p.down_s_addr);
     U16BufRO b_buf  = U16BufRO(is_inj ? p.inj_b_addr : p.down_b_addr);
 
-    uint w_base = row * 1024u;
+    uint w_base = row * 512u;
     uint g_base = row * 128u;
     float acc = 0.0;
-    for (uint vi = lane; vi < 1024u; vi += 32u) {
-        uvec2 ww = w_v2.v[w_base + vi];
-        uint g = vi >> 3u;
+    for (uint vi = lane; vi < 512u; vi += 32u) {
+        uvec4 ww = w_v4.v[w_base + vi];
+        uint g = vi >> 2u;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);
         float bi = bf16_to_f32(b_buf.v[g_base + g]);
-        uvec4 xv = s_norm[vi];
 
-        float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
-        float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
-        float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
-        float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
-        float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
-        float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
-        float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
-        float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+        uint xi = vi << 1u;
+        uvec4 xv0 = s_norm[SN(xi)];
+        float x0 = uintBitsToFloat((xv0.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xv0.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat((xv0.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xv0.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xv0.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xv0.w & 0xFFFF0000u);
 
         float dot = x0 * float((ww.x >>  0u) & 0xFFu)
                   + x1 * float((ww.x >>  8u) & 0xFFu)
@@ -113,6 +115,27 @@ void main() {
                   + x6 * float((ww.y >> 16u) & 0xFFu)
                   + x7 * float((ww.y >> 24u) & 0xFFu);
         float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
+        uvec4 xv1 = s_norm[SN(xi + 1u)];
+        x0 = uintBitsToFloat((xv1.x & 0xFFFFu) << 16u);
+        x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u);
+        x2 = uintBitsToFloat((xv1.y & 0xFFFFu) << 16u);
+        x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u);
+        x4 = uintBitsToFloat((xv1.z & 0xFFFFu) << 16u);
+        x5 = uintBitsToFloat(xv1.z & 0xFFFF0000u);
+        x6 = uintBitsToFloat((xv1.w & 0xFFFFu) << 16u);
+        x7 = uintBitsToFloat(xv1.w & 0xFFFF0000u);
+
+        dot += x0 * float((ww.z >>  0u) & 0xFFu)
+             + x1 * float((ww.z >>  8u) & 0xFFu)
+             + x2 * float((ww.z >> 16u) & 0xFFu)
+             + x3 * float((ww.z >> 24u) & 0xFFu)
+             + x4 * float((ww.w >>  0u) & 0xFFu)
+             + x5 * float((ww.w >>  8u) & 0xFFu)
+             + x6 * float((ww.w >> 16u) & 0xFFu)
+             + x7 * float((ww.w >> 24u) & 0xFFu);
+        xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
         acc = fma(dot, sc, fma(xsum, bi, acc));
     }
 
