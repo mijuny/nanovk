@@ -1,0 +1,101 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 SparseMoeBlock Router (256 experts, BF16 gate, top-8 + softmax, S = 1..16!)
+//   phase=0: dispatch (64, S, 1), local_size_x=128 (4 experts/WG = 256 experts!) -> logits f32[S, 256]
+//   phase=1: dispatch (1, S, 1),  local_size_x=256 -> top-8 select + softmax -> top8_idx[S, 8], top8_w[S, 8]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;       // p0: bf16 [S, 2048]; p1: logits f32 [S, 256]
+    uint64_t w_addr;       // p0: bf16 [256, 2048]
+    uint64_t idx_out_addr; // p0: logits f32 [S, 256]; p1: top8_idx u32 [S, 8]
+    uint64_t w_out_addr;   // p1: top8_w f32 [S, 8]
+    uint dim;              // 2048
+    uint num_experts;      // 256
+    uint top_k;            // 8
+    uint phase;            // 0 or 1
+} p;
+
+shared float s_logits[256];
+shared float sg_max_v[4];
+shared uint sg_max_i[4];
+shared uint s_top_idx[8];
+shared float s_top_val[8];
+
+void main() {
+    uint s = gl_WorkGroupID.y;
+    if (p.phase == 0u) {
+        uint e = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        if (e >= p.num_experts) return;
+        uint lane = gl_SubgroupInvocationID;
+        uint v4_row = p.dim >> 3u; // 256 uvec4/row
+
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+        uint xb = s * v4_row;
+        uint wb = e * v4_row;
+
+        float acc = 0.0;
+        for (uint vi = lane; vi < v4_row; vi += 32u) {
+            uvec4 xv = x_v4.v[xb + vi];
+            uvec4 wv = w_v4.v[wb + vi];
+            acc = fma(uintBitsToFloat((xv.x & 0xFFFFu) << 16u), uintBitsToFloat((wv.x & 0xFFFFu) << 16u), acc);
+            acc = fma(uintBitsToFloat(xv.x & 0xFFFF0000u),      uintBitsToFloat(wv.x & 0xFFFF0000u),      acc);
+            acc = fma(uintBitsToFloat((xv.y & 0xFFFFu) << 16u), uintBitsToFloat((wv.y & 0xFFFFu) << 16u), acc);
+            acc = fma(uintBitsToFloat(xv.y & 0xFFFF0000u),      uintBitsToFloat(wv.y & 0xFFFF0000u),      acc);
+            acc = fma(uintBitsToFloat((xv.z & 0xFFFFu) << 16u), uintBitsToFloat((wv.z & 0xFFFFu) << 16u), acc);
+            acc = fma(uintBitsToFloat(xv.z & 0xFFFF0000u),      uintBitsToFloat(wv.z & 0xFFFF0000u),      acc);
+            acc = fma(uintBitsToFloat((xv.w & 0xFFFFu) << 16u), uintBitsToFloat((wv.w & 0xFFFFu) << 16u), acc);
+            acc = fma(uintBitsToFloat(xv.w & 0xFFFF0000u),      uintBitsToFloat(wv.w & 0xFFFF0000u),      acc);
+        }
+        float logit = subgroupAdd(acc);
+        if (lane == 0u) {
+            F32BufWO(p.idx_out_addr).v[s * p.num_experts + e] = logit;
+        }
+    } else {
+        // Parallel 128-thread top-8 selection over 256 experts (2 experts/thread, 8 subgroupMax passes!)
+        uint tid = gl_LocalInvocationID.x;
+        uint sg = gl_SubgroupID;
+        uint in_base = s * p.num_experts;
+        float v0 = F32BufRO(p.x_addr).v[in_base + tid];
+        float v1 = F32BufRO(p.x_addr).v[in_base + tid + 128u];
+
+        for (uint k = 0u; k < p.top_k; ++k) {
+            float mv = (v1 > v0) ? v1 : v0;
+            uint mi = (v1 > v0) ? (tid + 128u) : tid;
+            float smax = subgroupMax(mv);
+            uint win_i = subgroupMin((mv == smax) ? mi : 0xFFFFFFFFu);
+            if (subgroupElect()) {
+                sg_max_v[sg] = smax;
+                sg_max_i[sg] = win_i;
+            }
+            barrier();
+            if (tid == 0u) {
+                float bv = sg_max_v[0];
+                uint bi = sg_max_i[0];
+                for (uint j = 1u; j < 4u; ++j) {
+                    if (sg_max_v[j] > bv || (sg_max_v[j] == bv && sg_max_i[j] < bi)) {
+                        bv = sg_max_v[j];
+                        bi = sg_max_i[j];
+                    }
+                }
+                s_top_idx[k] = bi;
+                s_top_val[k] = bv;
+            }
+            barrier();
+            uint chosen = s_top_idx[k];
+            if (tid == chosen) v0 = -1e30;
+            if (tid + 128u == chosen) v1 = -1e30;
+        }
+
+        if (tid < p.top_k) {
+            float mx = s_top_val[0];
+            float sum_e = 0.0;
+            for (uint k = 0u; k < p.top_k; ++k) sum_e += exp(s_top_val[k] - mx);
+            uint out_base = s * p.top_k;
+            UintBufWO(p.idx_out_addr).v[out_base + tid] = s_top_idx[tid];
+            F32BufWO(p.w_out_addr).v[out_base + tid] = exp(s_top_val[tid] - mx) / sum_e;
+        }
+    }
+}

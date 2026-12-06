@@ -1,0 +1,36 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 GDN RMSNormGated (sigmoid gate, per-head dim=128, S = 1..16!)
+// Dispatch: (32, S, 1) with local_size_x = 128
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;     // bf16 [S, 32, 128]
+    uint64_t z_addr;     // bf16 [S, 32, 128]
+    uint64_t w_addr;     // bf16 [128] (unfolded linear_attn.norm.weight!)
+    uint64_t out_addr;   // bf16 [S, 32, 128]
+    float eps;           // 1e-6
+} p;
+
+shared float sg_sq[4];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint idx = s * 4096u + h * 128u + tid;
+
+    float x = bf16_to_f32(U16BufRO(p.x_addr).v[idx]);
+    float sg = subgroupAdd(x * x);
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+    barrier();
+    float sum_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float inv_r = inversesqrt(sum_sq / 128.0 + p.eps);
+
+    float w = bf16_to_f32(U16BufRO(p.w_addr).v[tid]);
+    float z = bf16_to_f32(U16BufRO(p.z_addr).v[idx]);
+    float normed = bf16_to_f32(f32_to_bf16((x * inv_r) * w));
+    float gate = 1.0 / (1.0 + exp(-z));
+    U16BufWO(p.out_addr).v[idx] = f32_to_bf16(normed * gate);
+}

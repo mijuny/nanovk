@@ -30,6 +30,21 @@ const shaders = [_]struct {
     .{ .name = "spv_mtp_sdpa", .src = "src/backend/shaders/mtp_sdpa.comp" },
     .{ .name = "spv_mtp_fold_lm_head", .src = "src/backend/shaders/mtp_fold_lm_head.comp" },
     .{ .name = "spv_mtp_markov", .src = "src/backend/shaders/mtp_markov.comp" },
+    .{ .name = "spv_qmm_affine8", .src = "src/backend/shaders/qmm_affine8.comp" },
+    .{ .name = "spv_qmm_affine8_s8", .src = "src/backend/shaders/qmm_affine8_s8.comp" },
+    .{ .name = "spv_qmm_affine6", .src = "src/backend/shaders/qmm_affine6.comp" },
+    .{ .name = "spv_embed_affine8", .src = "src/backend/shaders/embed_affine8.comp" },
+    .{ .name = "spv_qwen4_hc_fuse", .src = "src/backend/shaders/qwen4_hc_fuse.comp" },
+    .{ .name = "spv_qwen4_ple_post", .src = "src/backend/shaders/qwen4_ple_post.comp" },
+    .{ .name = "spv_qwen4_gdn_conv", .src = "src/backend/shaders/qwen4_gdn_conv.comp" },
+    .{ .name = "spv_qwen4_gdn_delta", .src = "src/backend/shaders/qwen4_gdn_delta.comp" },
+    .{ .name = "spv_qwen4_rmsnorm_gated", .src = "src/backend/shaders/qwen4_rmsnorm_gated.comp" },
+    .{ .name = "spv_qwen4_attn_qk_rope", .src = "src/backend/shaders/qwen4_attn_qk_rope.comp" },
+    .{ .name = "spv_qwen4_attn_sdpa", .src = "src/backend/shaders/qwen4_attn_sdpa.comp" },
+    .{ .name = "spv_qwen4_moe_router", .src = "src/backend/shaders/qwen4_moe_router.comp" },
+    .{ .name = "spv_qwen4_moe_gate_up", .src = "src/backend/shaders/qwen4_moe_gate_up.comp" },
+    .{ .name = "spv_qwen4_moe_down_combine", .src = "src/backend/shaders/qwen4_moe_down_combine.comp" },
+    .{ .name = "spv_qwen4_mtp_prep", .src = "src/backend/shaders/qwen4_mtp_prep.comp" },
 };
 
 pub fn build(b: *std.Build) void {

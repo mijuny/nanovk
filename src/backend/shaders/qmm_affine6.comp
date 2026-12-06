@@ -1,0 +1,118 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA 6-bit Affine Quantized MatVec/MatMul (MLX 6-bit layout: 16 elements = 3 x uint32 = 96 bits!)
+// Supports S=1 lean path AND S=2..8 weight-reusing scalar-register path via gl_WorkGroupID.y = tile!
+// Grid-stride friendly: dispatch (min(ceil(M/4), 65535), ceil(S/8), 1) with M_stride or direct (ceil(M/4))!
+// Note: for Qwen4 vocab = 248320, ceil(248320 / 4) = 62080 (< 65535!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K * 6 / 32] (3 u32 per 16 elements)
+    uint64_t s_addr;      // bf16 [M, K / group_size]
+    uint64_t b_addr;      // bf16 [M, K / group_size]
+    uint64_t y_addr;      // bf16 [S, M]
+    uint M;
+    uint K;               // multiple of 64 (2048)
+    uint group_size;      // 64
+    uint S;
+} p;
+
+#define DOT16_6BIT(ROW_IDX, ACC_VAR) { \
+    uint _xb = (ROW_IDX) * v4_per_row + (blk << 1u); \
+    uvec4 xa = x_v4.v[_xb]; \
+    uvec4 xb = x_v4.v[_xb + 1u]; \
+    float x0  = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
+    float x1  = uintBitsToFloat(xa.x & 0xFFFF0000u); \
+    float x2  = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
+    float x3  = uintBitsToFloat(xa.y & 0xFFFF0000u); \
+    float x4  = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
+    float x5  = uintBitsToFloat(xa.z & 0xFFFF0000u); \
+    float x6  = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
+    float x7  = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+    float x8  = uintBitsToFloat((xb.x & 0xFFFFu) << 16u); \
+    float x9  = uintBitsToFloat(xb.x & 0xFFFF0000u); \
+    float x10 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u); \
+    float x11 = uintBitsToFloat(xb.y & 0xFFFF0000u); \
+    float x12 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u); \
+    float x13 = uintBitsToFloat(xb.z & 0xFFFF0000u); \
+    float x14 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u); \
+    float x15 = uintBitsToFloat(xb.w & 0xFFFF0000u); \
+    float dot = x0*q0 + x1*q1 + x2*q2 + x3*q3 + x4*q4 + x5*q5 + x6*q6 + x7*q7 \
+              + x8*q8 + x9*q9 + x10*q10 + x11*q11 + x12*q12 + x13*q13 + x14*q14 + x15*q15; \
+    float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7)) \
+               + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15)); \
+    ACC_VAR = fma(dot, sc, fma(xsum, bi, ACC_VAR)); \
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s0 = gl_WorkGroupID.y * 8u;
+    if (row >= p.M || s0 >= p.S) return;
+    uint s_cnt = min(8u, p.S - s0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint blks_per_row = p.K >> 4u;            // K / 16 (128 for K=2048 -> 4 iters/lane!)
+    uint words_per_row = blks_per_row * 3u;   // 384 u32/row
+    uint v4_per_row = p.K >> 3u;              // 256 uvec4/row
+    uint groups_per_row = p.K >> 6u;          // g=64 -> 4 blks/group
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    UintBufRO w_buf = UintBufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    U16BufWO y_buf = U16BufWO(p.y_addr);
+
+    uint w_base = row * words_per_row;
+    uint g_base = row * groups_per_row;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint blk = lane; blk < blks_per_row; blk += 32u) {
+        uint w_off = w_base + blk * 3u;
+        uint u0 = w_buf.v[w_off + 0u];
+        uint u1 = w_buf.v[w_off + 1u];
+        uint u2 = w_buf.v[w_off + 2u];
+
+        uint g = blk >> 2u;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+
+        float q0  = float((u0 >>  0u) & 0x3Fu);
+        float q1  = float((u0 >>  6u) & 0x3Fu);
+        float q2  = float((u0 >> 12u) & 0x3Fu);
+        float q3  = float((u0 >> 18u) & 0x3Fu);
+        float q4  = float((u0 >> 24u) & 0x3Fu);
+        float q5  = float(((u0 >> 30u) | ((u1 & 0xFu) << 2u)) & 0x3Fu);
+        float q6  = float((u1 >>  4u) & 0x3Fu);
+        float q7  = float((u1 >> 10u) & 0x3Fu);
+        float q8  = float((u1 >> 16u) & 0x3Fu);
+        float q9  = float((u1 >> 22u) & 0x3Fu);
+        float q10 = float(((u1 >> 28u) | ((u2 & 0x3u) << 4u)) & 0x3Fu);
+        float q11 = float((u2 >>  2u) & 0x3Fu);
+        float q12 = float((u2 >>  8u) & 0x3Fu);
+        float q13 = float((u2 >> 14u) & 0x3Fu);
+        float q14 = float((u2 >> 20u) & 0x3Fu);
+        float q15 = float((u2 >> 26u) & 0x3Fu);
+
+        DOT16_6BIT(s0 + 0u, a0)
+        if (s_cnt > 1u) { DOT16_6BIT(s0 + 1u, a1) }
+        if (s_cnt > 2u) { DOT16_6BIT(s0 + 2u, a2) }
+        if (s_cnt > 3u) { DOT16_6BIT(s0 + 3u, a3) }
+        if (s_cnt > 4u) { DOT16_6BIT(s0 + 4u, a4) }
+        if (s_cnt > 5u) { DOT16_6BIT(s0 + 5u, a5) }
+        if (s_cnt > 6u) { DOT16_6BIT(s0 + 6u, a6) }
+        if (s_cnt > 7u) { DOT16_6BIT(s0 + 7u, a7) }
+    }
+
+    float r0 = subgroupAdd(a0); if (lane == 0u) y_buf.v[(s0 + 0u) * p.M + row] = f32_to_bf16(r0);
+    if (s_cnt > 1u) { float r1 = subgroupAdd(a1); if (lane == 0u) y_buf.v[(s0 + 1u) * p.M + row] = f32_to_bf16(r1); }
+    if (s_cnt > 2u) { float r2 = subgroupAdd(a2); if (lane == 0u) y_buf.v[(s0 + 2u) * p.M + row] = f32_to_bf16(r2); }
+    if (s_cnt > 3u) { float r3 = subgroupAdd(a3); if (lane == 0u) y_buf.v[(s0 + 3u) * p.M + row] = f32_to_bf16(r3); }
+    if (s_cnt > 4u) { float r4 = subgroupAdd(a4); if (lane == 0u) y_buf.v[(s0 + 4u) * p.M + row] = f32_to_bf16(r4); }
+    if (s_cnt > 5u) { float r5 = subgroupAdd(a5); if (lane == 0u) y_buf.v[(s0 + 5u) * p.M + row] = f32_to_bf16(r5); }
+    if (s_cnt > 6u) { float r6 = subgroupAdd(a6); if (lane == 0u) y_buf.v[(s0 + 6u) * p.M + row] = f32_to_bf16(r6); }
+    if (s_cnt > 7u) { float r7 = subgroupAdd(a7); if (lane == 0u) y_buf.v[(s0 + 7u) * p.M + row] = f32_to_bf16(r7); }
+}

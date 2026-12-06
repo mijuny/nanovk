@@ -24,13 +24,14 @@ void main() {
     U16BufRO in_buf = U16BufRO(p.logits_bf16);
     bool write_f32 = (p.logits_f32 != 0ul);
     F32BufWO out_f = F32BufWO(p.logits_f32);
-    float inv_cap = 1.0 / p.softcap;
+    bool do_cap = (p.softcap > 0.0);
+    float inv_cap = do_cap ? (1.0 / p.softcap) : 1.0;
 
     float best_v = -1e30;
     uint best_i = 0u;
     for (uint i = tid; i < p.vocab_size; i += 256u) {
         float raw = bf16_to_f32(in_buf.v[base + i]);
-        float capped = tanh(raw * inv_cap) * p.softcap;
+        float capped = do_cap ? (tanh(raw * inv_cap) * p.softcap) : raw;
         if (write_f32) {
             out_f.v[base + i] = capped;
         }

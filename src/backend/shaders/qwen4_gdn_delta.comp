@@ -1,0 +1,94 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Fused Multi-Token S=1..16 Qwen4 GatedDeltaNet Recurrence (ZERO local arrays, ZERO 1 GB rollback snapshots!)
+// Each subgroup (32 lanes) owns ONE (hv, dv) row of state[32, 128, 128] in 4 scalar registers (s0, s1, s2, s3),
+// loads state ONCE, loops t = 0..S-1 completely in registers, and optionally commits state back!
+//   - Plain S=1 decode:      write_y=1, write_state=1 (1 dispatch per GDN layer!)
+//   - Speculative verify:    write_y=1, write_state=0 (leaves pre-verify state untouched -> 0 MB snapshots!)
+//   - Speculative commit:    write_y=0, write_state=1, S=keep (advances state by exact accepted prefix!)
+// Dispatch: (32, 32, 1) = (dv/4, Hv=32, 1), local_size_x = 128 (4 subgroups = 4 dv rows per WG!)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qkv_addr;    // bf16 [S, 8192]: [q(2048), k(2048), v(4096)]
+    uint64_t a_addr;      // bf16 [S, 32]
+    uint64_t b_addr;      // bf16 [S, 32]
+    uint64_t A_log_addr;  // bf16 [32]
+    uint64_t dt_bias_addr;// bf16 [32]
+    uint64_t state_addr;  // f32  [32, 128, 128] (Hv, Dv, Dk)
+    uint64_t y_addr;      // bf16 [S, 4096] (Hv * Dv)
+    uint S;               // 1..16
+    uint flags;           // bit 0: write_y, bit 1: write_state
+} p;
+
+void main() {
+    uint dv = gl_WorkGroupID.x * 4u + gl_SubgroupID; // 0..127
+    uint hv = gl_WorkGroupID.y;                      // 0..31
+    uint hk = hv >> 1u;                              // 0..15 (Hv/Hk = 2)
+    uint lane = gl_SubgroupInvocationID;             // 0..31 (4 dk elements per lane!)
+
+    F32BufRW st_buf = F32BufRW(p.state_addr);
+    uint st_base = (hv * 128u + dv) * 128u + lane * 4u;
+    float s0 = st_buf.v[st_base + 0u];
+    float s1 = st_buf.v[st_base + 1u];
+    float s2 = st_buf.v[st_base + 2u];
+    float s3 = st_buf.v[st_base + 3u];
+
+    float neg_exp_A = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
+    float dt_b = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
+
+    U16BufRO qkv_buf = U16BufRO(p.qkv_addr);
+    U16BufRO a_buf = U16BufRO(p.a_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    U16BufWO y_buf = U16BufWO(p.y_addr);
+    bool do_y = (p.flags & 1u) != 0u;
+    bool do_st = (p.flags & 2u) != 0u;
+
+    uint q_head_off = hk * 128u + lane * 4u;
+    uint k_head_off = 2048u + hk * 128u + lane * 4u;
+    uint v_off_base = 4096u + hv * 128u + dv;
+
+    for (uint t = 0u; t < p.S; ++t) {
+        uint t_qkv = t * 8192u;
+        float av = bf16_to_f32(a_buf.v[t * 32u + hv]) + dt_b;
+        float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+        float g = exp(neg_exp_A * sp);
+        float bv = bf16_to_f32(b_buf.v[t * 32u + hv]);
+        float beta = 1.0 / (1.0 + exp(-bv));
+
+        float k0 = bf16_to_f32(qkv_buf.v[t_qkv + k_head_off + 0u]);
+        float k1 = bf16_to_f32(qkv_buf.v[t_qkv + k_head_off + 1u]);
+        float k2 = bf16_to_f32(qkv_buf.v[t_qkv + k_head_off + 2u]);
+        float k3 = bf16_to_f32(qkv_buf.v[t_qkv + k_head_off + 3u]);
+
+        s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+        float kv_mem = subgroupAdd(s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3);
+
+        float v_val = bf16_to_f32(qkv_buf.v[t_qkv + v_off_base]);
+        float delta = (v_val - kv_mem) * beta;
+
+        s0 = fma(k0, delta, s0);
+        s1 = fma(k1, delta, s1);
+        s2 = fma(k2, delta, s2);
+        s3 = fma(k3, delta, s3);
+
+        if (do_y) {
+            float q0 = bf16_to_f32(qkv_buf.v[t_qkv + q_head_off + 0u]);
+            float q1 = bf16_to_f32(qkv_buf.v[t_qkv + q_head_off + 1u]);
+            float q2 = bf16_to_f32(qkv_buf.v[t_qkv + q_head_off + 2u]);
+            float q3 = bf16_to_f32(qkv_buf.v[t_qkv + q_head_off + 3u]);
+            float y_val = subgroupAdd(s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3);
+            if (lane == 0u) {
+                y_buf.v[t * 4096u + hv * 128u + dv] = f32_to_bf16(y_val);
+            }
+        }
+    }
+
+    if (do_st) {
+        st_buf.v[st_base + 0u] = s0;
+        st_buf.v[st_base + 1u] = s1;
+        st_buf.v[st_base + 2u] = s2;
+        st_buf.v[st_base + 3u] = s3;
+    }
+}

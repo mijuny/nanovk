@@ -1,0 +1,75 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 FullAttention Fused Q/K RMSNorm + Partial NeoX RoPE (rotary_dim=64) + KV Cache Write
+// q_proj output layout: bf16 [S, 16, 512] where each head has [q(256), gate(256)]!
+// Dispatch: (20, S, 1) with local_size_x = 256 (1 thread per head_dim element!)
+//   wg in [0, 16):  Q -> q_norm(256) -> NeoX partial RoPE(0..63) -> q_out[s, h, 256]
+//   wg in [16, 18): K -> k_norm(256) -> NeoX partial RoPE(0..63) -> k_cache[h, pos0+s, 256]
+//   wg in [18, 20): V -> v_cache[h, pos0+s, 256]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qg_in_addr;   // bf16 [S, 16, 512] (q_proj output: interleaved q + gate!)
+    uint64_t k_in_addr;    // bf16 [S, 2, 256]
+    uint64_t v_in_addr;    // bf16 [S, 2, 256]
+    uint64_t q_norm_addr;  // bf16 [256] (folded 1+w!)
+    uint64_t k_norm_addr;  // bf16 [256] (folded 1+w!)
+    uint64_t q_out_addr;   // bf16 [S, 16, 256]
+    uint64_t k_cache_addr; // bf16 [2, max_ctx, 256]
+    uint64_t v_cache_addr; // bf16 [2, max_ctx, 256]
+    uint pos0;
+    uint kv_stride;        // max_ctx * 256
+    float rope_theta;      // 1e7
+    float eps;             // 1e-6
+} p;
+
+shared float s_vec[64];
+shared float sg_sq[8];
+
+float norm_partial_rope(float v, uint64_t nw_addr, uint my_pos, uint tid) {
+    float sg = subgroupAdd(v * v);
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+    barrier();
+    float tot = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]
+              + sg_sq[4] + sg_sq[5] + sg_sq[6] + sg_sq[7];
+    float inv_r = inversesqrt(tot / 256.0 + p.eps);
+    float normed = (v * inv_r) * bf16_to_f32(U16BufRO(nw_addr).v[tid]);
+    if (tid < 64u) s_vec[tid] = normed;
+    barrier();
+
+    if (tid < 64u) {
+        uint pair = tid & 31u; // half = 32 (rotary_dim = 64)
+        float freq = pow(p.rope_theta, -float(pair * 2u) / 64.0);
+        float angle = float(my_pos) * freq;
+        float c = cos(angle);
+        float sn = sin(angle);
+        float x1 = s_vec[pair];
+        float x2 = s_vec[pair + 32u];
+        return (tid < 32u) ? (x1 * c - x2 * sn) : (x2 * c + x1 * sn);
+    }
+    return normed;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint my_pos = p.pos0 + s;
+
+    if (wg < 16u) {
+        uint h = wg;
+        float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[s * 8192u + h * 512u + tid]);
+        float rot = norm_partial_rope(v, p.q_norm_addr, my_pos, tid);
+        U16BufWO(p.q_out_addr).v[s * 4096u + h * 256u + tid] = f32_to_bf16(rot);
+    } else if (wg < 18u) {
+        uint h = wg - 16u;
+        float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 512u + h * 256u + tid]);
+        float rot = norm_partial_rope(v, p.k_norm_addr, my_pos, tid);
+        U16BufWO(p.k_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = f32_to_bf16(rot);
+    } else {
+        uint h = wg - 18u;
+        uint16_t vv = U16BufRO(p.v_in_addr).v[s * 512u + h * 256u + tid];
+        U16BufWO(p.v_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = vv;
+    }
+}

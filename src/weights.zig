@@ -71,6 +71,15 @@ pub const WeightStore = struct {
         path: []const u8,
         skip_prefix: ?[]const u8,
     ) !usize {
+        return self.loadSafetensorsFileFiltered(path, skip_prefix, null);
+    }
+
+    pub fn loadSafetensorsFileFiltered(
+        self: *WeightStore,
+        path: []const u8,
+        skip_prefix: ?[]const u8,
+        skip_substr: ?[]const u8,
+    ) !usize {
         var sf = try safetensors.SafetensorsFile.open(self.allocator, path);
         defer sf.deinit();
 
@@ -78,6 +87,9 @@ pub const WeightStore = struct {
         for (sf.tensors) |t| {
             if (skip_prefix) |pref| {
                 if (std.mem.startsWith(u8, t.name, pref)) continue;
+            }
+            if (skip_substr) |sub| {
+                if (std.mem.indexOf(u8, t.name, sub) != null) continue;
             }
             const src = sf.tensorBytes(t);
             const slot = try self.allocBytes(src.len);
@@ -111,6 +123,15 @@ pub const WeightStore = struct {
         self: *WeightStore,
         model_dir: []const u8,
         skip_prefix: ?[]const u8,
+    ) !usize {
+        return self.loadShardedDirMultiFilter(model_dir, if (skip_prefix) |p| &[_][]const u8{p} else &[_][]const u8{}, &[_][]const u8{});
+    }
+
+    pub fn loadShardedDirMultiFilter(
+        self: *WeightStore,
+        model_dir: []const u8,
+        skip_prefixes: []const []const u8,
+        skip_substrs: []const []const u8,
     ) !usize {
         const idx_path = try std.fmt.allocPrint(self.allocator, "{s}/model.safetensors.index.json", .{model_dir});
         defer self.allocator.free(idx_path);
@@ -146,10 +167,62 @@ pub const WeightStore = struct {
         for (shard_names.items) |sname| {
             const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ model_dir, sname });
             defer self.allocator.free(full);
-            const n = try self.loadSafetensorsFile(full, skip_prefix);
-            total += n;
+
+            var sf = try safetensors.SafetensorsFile.open(self.allocator, full);
+            defer sf.deinit();
+
+            for (sf.tensors) |t| {
+                var skip = false;
+                for (skip_prefixes) |pref| {
+                    if (std.mem.startsWith(u8, t.name, pref)) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+                for (skip_substrs) |sub| {
+                    if (std.mem.indexOf(u8, t.name, sub) != null) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+
+                const src = sf.tensorBytes(t);
+                const slot = try self.allocBytes(src.len);
+                @memcpy(slot.dst[0..src.len], src);
+
+                const key_copy = try self.allocator.dupe(u8, t.name);
+                try self.owned_keys.append(self.allocator, key_copy);
+
+                const dt_copy = try self.allocator.dupe(u8, t.dtype);
+                try self.owned_keys.append(self.allocator, dt_copy);
+
+                var shape: [4]u64 = .{ 0, 0, 0, 0 };
+                const nd: usize = @min(t.shape.len, 4);
+                for (0..nd) |i| shape[i] = t.shape[i];
+
+                try self.map.put(key_copy, .{
+                    .addr = slot.addr,
+                    .bytes = src.len,
+                    .dtype = dt_copy,
+                    .shape = shape,
+                    .ndim = @intCast(nd),
+                });
+                total += 1;
+            }
         }
         return total;
+    }
+
+    pub fn hostPtrMut(self: *const WeightStore, t: TensorGpu) ![*]u8 {
+        for (self.slabs.items) |slab| {
+            if (t.addr >= slab.addr and t.addr < slab.addr + slab.size) {
+                const off: usize = @intCast(t.addr - slab.addr);
+                return slab.mapped + off;
+            }
+        }
+        return error.MissingWeight;
     }
 
     pub fn get(self: *const WeightStore, name: []const u8) ?TensorGpu {

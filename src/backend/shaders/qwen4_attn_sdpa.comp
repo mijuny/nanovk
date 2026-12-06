@@ -1,0 +1,110 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 FullAttention Causal GQA SDPA + Fused Output Sigmoid Gate (8-subgroup Split-K FlashDecoding!)
+// nh=16, nkv=2 (8 Q heads/KV head), hd=256 (8 floats/lane per 32-lane subgroup!), scale=1/sqrt(256)=0.0625.
+// Dispatch: (16, S, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, 16, 256]
+    uint64_t qg_addr;        // bf16 [S, 16, 512] (gate is at offset +256 inside each 512-el head!)
+    uint64_t k_cache_addr;   // bf16 [2, max_ctx, 256]
+    uint64_t v_cache_addr;   // bf16 [2, max_ctx, 256]
+    uint64_t out_addr;       // bf16 [S, 16, 256]
+    uint pos0;
+    uint kv_stride;          // max_ctx * 256
+    float scale;             // 0.0625
+} p;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_a[8][256];
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint kv_h = hq >> 3u;                // 16 / 2 = 8 Q heads per KV head
+    uint my_pos = p.pos0 + s;
+
+    U16BufRO q_buf = U16BufRO(p.q_addr);
+    uint q_base = s * 4096u + hq * 256u + lane;
+    float q0 = bf16_to_f32(q_buf.v[q_base +   0u]);
+    float q1 = bf16_to_f32(q_buf.v[q_base +  32u]);
+    float q2 = bf16_to_f32(q_buf.v[q_base +  64u]);
+    float q3 = bf16_to_f32(q_buf.v[q_base +  96u]);
+    float q4 = bf16_to_f32(q_buf.v[q_base + 128u]);
+    float q5 = bf16_to_f32(q_buf.v[q_base + 160u]);
+    float q6 = bf16_to_f32(q_buf.v[q_base + 192u]);
+    float q7 = bf16_to_f32(q_buf.v[q_base + 224u]);
+
+    U16BufRO k_cache = U16BufRO(p.k_cache_addr);
+    U16BufRO v_cache = U16BufRO(p.v_cache_addr);
+    uint kv_base = kv_h * p.kv_stride;
+
+    float m = -1e30;
+    float l = 0.0;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint kp = sg; kp <= my_pos; kp += 8u) {
+        uint kv_off = kv_base + kp * 256u + lane;
+        float dot_p = q0 * bf16_to_f32(k_cache.v[kv_off +   0u])
+                    + q1 * bf16_to_f32(k_cache.v[kv_off +  32u])
+                    + q2 * bf16_to_f32(k_cache.v[kv_off +  64u])
+                    + q3 * bf16_to_f32(k_cache.v[kv_off +  96u])
+                    + q4 * bf16_to_f32(k_cache.v[kv_off + 128u])
+                    + q5 * bf16_to_f32(k_cache.v[kv_off + 160u])
+                    + q6 * bf16_to_f32(k_cache.v[kv_off + 192u])
+                    + q7 * bf16_to_f32(k_cache.v[kv_off + 224u]);
+        float score = subgroupAdd(dot_p) * p.scale;
+
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float beta = exp(score - m_new);
+
+        a0 = fma(a0, alpha, beta * bf16_to_f32(v_cache.v[kv_off +   0u]));
+        a1 = fma(a1, alpha, beta * bf16_to_f32(v_cache.v[kv_off +  32u]));
+        a2 = fma(a2, alpha, beta * bf16_to_f32(v_cache.v[kv_off +  64u]));
+        a3 = fma(a3, alpha, beta * bf16_to_f32(v_cache.v[kv_off +  96u]));
+        a4 = fma(a4, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 128u]));
+        a5 = fma(a5, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 160u]));
+        a6 = fma(a6, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 192u]));
+        a7 = fma(a7, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 224u]));
+        l = fma(l, alpha, beta);
+        m = m_new;
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m;
+        s_l[sg] = l;
+    }
+    s_a[sg][lane +   0u] = a0;
+    s_a[sg][lane +  32u] = a1;
+    s_a[sg][lane +  64u] = a2;
+    s_a[sg][lane +  96u] = a3;
+    s_a[sg][lane + 128u] = a4;
+    s_a[sg][lane + 160u] = a5;
+    s_a[sg][lane + 192u] = a6;
+    s_a[sg][lane + 224u] = a7;
+    barrier();
+
+    uint tid = gl_LocalInvocationID.x; // 0..255 (1 thread per head_dim element!)
+    float m_max = s_m[0];
+    for (uint k = 1u; k < 8u; ++k) m_max = max(m_max, s_m[k]);
+    float l_tot = 0.0;
+    float v_tot = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        float ls = s_l[k];
+        if (ls > 0.0) {
+            float w = exp(s_m[k] - m_max);
+            l_tot = fma(ls, w, l_tot);
+            v_tot = fma(s_a[k][tid], w, v_tot);
+        }
+    }
+    float o_val = v_tot / l_tot;
+    float g_val = bf16_to_f32(U16BufRO(p.qg_addr).v[s * 8192u + hq * 512u + 256u + tid]);
+    U16BufWO(p.out_addr).v[s * 4096u + hq * 256u + tid] = f32_to_bf16(o_val / (1.0 + exp(-g_val)));
+}

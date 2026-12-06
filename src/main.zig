@@ -3,6 +3,7 @@ const vk_ctx = @import("backend/vk_ctx.zig");
 const safetensors = @import("safetensors.zig");
 const inkling2 = @import("models/inkling2.zig");
 const inkling2_mtp = @import("models/inkling2_mtp.zig");
+const qwen4 = @import("models/qwen4.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -553,6 +554,254 @@ fn cmdInklingMtp(
     std.debug.print("\n", .{});
 }
 
+fn cmdQwen4Gen(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    ids_csv: []const u8,
+    max_tokens: u32,
+    logits_out_path: ?[]const u8,
+) !void {
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    const t_load0 = nowNs();
+    var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
+    defer model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+    std.debug.print("Load time: {d:.2} s\n", .{load_s});
+
+    var prompt_ids: std.ArrayList(u32) = .empty;
+    defer prompt_ids.deinit(allocator);
+    var tok_it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (tok_it.next()) |part| {
+        if (part.len == 0) continue;
+        try prompt_ids.append(allocator, try std.fmt.parseInt(u32, part, 10));
+    }
+    if (prompt_ids.items.len == 0) return error.EmptyPrompt;
+
+    // Prefill prompt in chunks of MAX_BATCH (except last token if logits_out_path is set, so S=1 writes logits_f32!)
+    const t_pre0 = nowNs();
+    var cur_tok: u32 = 0;
+    var last_res: qwen4.Qwen4Model.BatchResult = undefined;
+    const pre_end: usize = if (logits_out_path != null and prompt_ids.items.len > 1) prompt_ids.items.len - 1 else prompt_ids.items.len;
+    var off: usize = 0;
+    while (off < pre_end) {
+        const n: usize = @min(qwen4.MAX_BATCH, pre_end - off);
+        const is_final = (off + n == prompt_ids.items.len);
+        last_res = try model.stepBatch(prompt_ids.items[off .. off + n], is_final, is_final and logits_out_path != null, false);
+        if (is_final) cur_tok = last_res.next_toks[n - 1];
+        off += n;
+    }
+    if (pre_end < prompt_ids.items.len) {
+        last_res = try model.stepBatch(prompt_ids.items[pre_end..], true, true, false);
+        cur_tok = last_res.next_toks[0];
+    }
+    const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    if (logits_out_path) |lp| {
+        const logits_f32 = model.logitsF32Slice();
+        const raw: [*]const u8 = @ptrCast(logits_f32.ptr);
+        try writeAllFile(allocator, lp, raw[0 .. logits_f32.len * 4]);
+    }
+
+    var gen_ids: std.ArrayList(u32) = .empty;
+    defer gen_ids.deinit(allocator);
+    try gen_ids.append(allocator, cur_tok);
+
+    const t_dec0 = nowNs();
+    var generated: u32 = 1;
+    while (generated < max_tokens) : (generated += 1) {
+        const one = [_]u32{cur_tok};
+        last_res = try model.stepBatch(&one, true, false, false);
+        cur_tok = last_res.next_toks[0];
+        try gen_ids.append(allocator, cur_tok);
+    }
+    const dec_ns = nowNs() - t_dec0;
+    const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
+    const dec_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
+    const dec_tps = (@as(f64, @floatFromInt(dec_tokens)) * 1e9) / @as(f64, @floatFromInt(@max(dec_ns, 1)));
+
+    std.debug.print("Prefill ({d} tok): {d:.2} ms ({d:.1} tok/s) | dispatches/step={d}, barriers/step={d}\n", .{
+        prompt_ids.items.len,
+        pre_ms,
+        @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
+        last_res.dispatches,
+        last_res.barriers,
+    });
+    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+        dec_tokens,
+        dec_ms,
+        dec_tps,
+        dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+    });
+    std.debug.print("Generated IDs:", .{});
+    for (gen_ids.items) |id| {
+        std.debug.print(" {d}", .{id});
+    }
+    std.debug.print("\n", .{});
+}
+
+fn cmdQwen4Mtp(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    ids_csv: []const u8,
+    max_tokens: u32,
+    max_draft_arg: u32,
+) !void {
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    const t_load0 = nowNs();
+    var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, model_dir, 4096, true);
+    defer model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+    std.debug.print("Load time (trunk + MTP): {d:.2} s\n", .{load_s});
+
+    var prompt_ids: std.ArrayList(u32) = .empty;
+    defer prompt_ids.deinit(allocator);
+    var tok_it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (tok_it.next()) |part| {
+        if (part.len == 0) continue;
+        try prompt_ids.append(allocator, try std.fmt.parseInt(u32, part, 10));
+    }
+    if (prompt_ids.items.len == 0) return error.EmptyPrompt;
+
+    // 1. Batched prompt prefill + shifted MTP observe (draft pos i pairs token p[i+1] with trunk hidden h_i!)
+    const t_pre0 = nowNs();
+    var anchor: u32 = 0;
+    var off: usize = 0;
+    while (off < prompt_ids.items.len) {
+        const n: usize = @min(qwen4.MAX_BATCH, prompt_ids.items.len - off);
+        const is_last = (off + n == prompt_ids.items.len);
+        const r = try model.stepBatch(prompt_ids.items[off .. off + n], is_last, false, false);
+        if (is_last) anchor = r.next_toks[n - 1];
+
+        if (off == 0) {
+            for (0..n - 1) |j| model.copyTrunkHyperToMtpIn(j, j);
+            model.saveTrunkTail(n - 1);
+            if (n > 1) try model.mtpObserveBatch(prompt_ids.items[1..n]);
+        } else {
+            model.copyTailToMtpIn(0);
+            for (0..n - 1) |j| model.copyTrunkHyperToMtpIn(j, j + 1);
+            model.saveTrunkTail(n - 1);
+            try model.mtpObserveBatch(prompt_ids.items[off .. off + n]);
+        }
+        off += n;
+    }
+    const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    var gen_ids: std.ArrayList(u32) = .empty;
+    defer gen_ids.deinit(allocator);
+    try gen_ids.append(allocator, anchor);
+
+    const max_draft: u32 = @min(@max(max_draft_arg, 1), qwen4.MAX_BATCH - 1);
+    var all_accepted = false;
+    var prev_last_draft: u32 = 0;
+
+    // 2. Speculative draft-verify loop (single-submit chained MTP + zero-snapshot GDN verify!)
+    const t_dec0 = nowNs();
+    var rounds: u32 = 0;
+    var total_drafted: u32 = 0;
+    var total_accepted: u32 = 0;
+    var draft_ns_sum: u64 = 0;
+    var verify_ns_sum: u64 = 0;
+    var commit_ns_sum: u64 = 0;
+
+    while (gen_ids.items.len < max_tokens) {
+        const rem: u32 = @intCast(max_tokens - gen_ids.items.len);
+        const num_draft: u32 = @min(max_draft, if (rem > 1) rem - 1 else 1);
+
+        // A. Single-submit chained MTP drafting!
+        const td0 = nowNs();
+        var draft_toks: [qwen4.MAX_BATCH]u32 = undefined;
+        if (!all_accepted) {
+            model.copyTailToMtpIn(0);
+            const seed = [_]u32{anchor};
+            try model.mtpDraftChain(&seed, num_draft, &draft_toks);
+        } else {
+            const seed = [_]u32{ prev_last_draft, anchor };
+            try model.mtpDraftChain(&seed, num_draft, &draft_toks);
+        }
+        draft_ns_sum += nowNs() - td0;
+
+        // B. Batched target verify S = num_draft + 1 (ZERO 1 GB GDN rollback snapshots!)
+        var verify_toks: [qwen4.MAX_BATCH]u32 = undefined;
+        verify_toks[0] = anchor;
+        for (0..num_draft) |k| verify_toks[1 + k] = draft_toks[k];
+        const pos0 = model.pos;
+
+        const tv0 = nowNs();
+        const vr = try model.stepBatch(verify_toks[0 .. num_draft + 1], true, false, true);
+        verify_ns_sum += nowNs() - tv0;
+
+        // C. Exact greedy accept check
+        var n_acc: u32 = 0;
+        while (n_acc < num_draft and vr.next_toks[n_acc] == draft_toks[n_acc]) : (n_acc += 1) {}
+        const keep: u32 = n_acc + 1;
+        const bonus: u32 = vr.next_toks[n_acc];
+
+        // D. Zero-snapshot GDN+PLE commit + O(1) MTP state update
+        const tc0 = nowNs();
+        try model.commitSpec(pos0, num_draft + 1, keep);
+        if (n_acc == num_draft) {
+            model.copyTrunkHyperToMtpIn(num_draft - 1, 0);
+            model.copyTrunkHyperToMtpIn(num_draft, 1);
+            prev_last_draft = draft_toks[num_draft - 1];
+            all_accepted = true;
+        } else {
+            model.mtp_pos = pos0 + n_acc;
+            model.saveTrunkTail(n_acc);
+            all_accepted = false;
+        }
+        commit_ns_sum += nowNs() - tc0;
+
+        // Emit accepted draft tokens + bonus token
+        for (0..n_acc) |k| {
+            if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, draft_toks[k]);
+        }
+        if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+        anchor = bonus;
+        rounds += 1;
+        total_drafted += num_draft;
+        total_accepted += n_acc;
+    }
+
+    const dec_ns = nowNs() - t_dec0;
+    const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
+    const dec_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
+    const dec_tps = (@as(f64, @floatFromInt(dec_tokens)) * 1e9) / @as(f64, @floatFromInt(@max(dec_ns, 1)));
+    const avg_emit = @as(f64, @floatFromInt(dec_tokens)) / @as(f64, @floatFromInt(@max(rounds, 1)));
+    const acc_pct = 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(@max(total_drafted, 1)));
+
+    std.debug.print("Prefill ({d} tok): {d:.2} ms ({d:.1} tok/s)\n", .{
+        prompt_ids.items.len,
+        pre_ms,
+        @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
+    });
+    std.debug.print("Qwen4 MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+        dec_tokens,
+        max_draft,
+        rounds,
+        dec_ms,
+        dec_tps,
+        dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+    });
+    std.debug.print("  accept={d}/{d} ({d:.1}%), avg_emit={d:.2} tok/round | draft={d:.2} ms/rd, verify={d:.2} ms/rd, commit={d:.2} ms/rd\n", .{
+        total_accepted,
+        total_drafted,
+        acc_pct,
+        avg_emit,
+        @as(f64, @floatFromInt(draft_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(verify_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(commit_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+    });
+    std.debug.print("Generated IDs:", .{});
+    for (gen_ids.items) |id| {
+        std.debug.print(" {d}", .{id});
+    }
+    std.debug.print("\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -561,11 +810,16 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             \\usage: omarchy-nano <command> [args]
             \\commands:
-            \\  info                                              Print Borealis Vulkan BDA device capabilities
-            \\  membw [mb=256] [iters=20]                         Run pure-BDA memory bandwidth benchmark
-            \\  inspect <file.safetensors>                        Zero-copy mmap safetensors inspection
-            \\  parity <fixture_dir>                              Run M0 BDA kernels on MLX parity fixtures
-            \\  inkling-gen <dir> <ids_csv> <max_tok> [logits.bin] Run Inkling 2 Mini end-to-end on Vulkan BDA
+            \\  info                                               Print Borealis Vulkan BDA device capabilities
+            \\  membw [mb=256] [iters=20]                          Run pure-BDA memory bandwidth benchmark
+            \\  inspect <file.safetensors>                         Zero-copy mmap safetensors inspection
+            \\  parity <fixture_dir>                               Run M0 BDA kernels on MLX parity fixtures
+            \\  inkling-gen <dir> <ids_csv> <max_tok> [logits.bin] Run Inkling 2 Mini plain decode
+            \\  inkling-mtp <dir> <ids_csv> <max_tok> [gamma=3]    Run Inkling 2 Mini 8-token Markov MTP
+            \\  inkling-batch-test <dir>                           Verify Inkling 2 S=8 batch/rewind parity + profile
+            \\  qwen4-gen <dir> <ids_csv> <max_tok> [logits.bin]   Run Qwen4-35B-A3B plain decode
+            \\  qwen4-mtp <dir> <ids_csv> <max_tok> [gamma=1]      Run Qwen4-35B-A3B built-in MTP speculative decode
+            \\  qwen4-batch-test <dir>                             Verify Qwen4 S=8/commitSpec parity + profile
             \\
         , .{});
         return;
@@ -643,6 +897,56 @@ pub fn main(init: std.process.Init) !void {
         var model = try inkling2.Inkling2Model.init(allocator, &ctx, args[2], 4096);
         defer model.deinit();
         try model.profileComponents();
+    } else if (std.mem.eql(u8, cmd, "qwen4-gen")) {
+        if (args.len < 5) return error.MissingArgs;
+        const max_tok = try std.fmt.parseInt(u32, args[4], 10);
+        const logits_out: ?[]const u8 = if (args.len >= 6) args[5] else null;
+        try cmdQwen4Gen(allocator, args[2], args[3], max_tok, logits_out);
+    } else if (std.mem.eql(u8, cmd, "qwen4-mtp")) {
+        if (args.len < 5) return error.MissingArgs;
+        const max_tok = try std.fmt.parseInt(u32, args[4], 10);
+        const max_draft: u32 = if (args.len >= 6) try std.fmt.parseInt(u32, args[5], 10) else 1;
+        try cmdQwen4Mtp(allocator, args[2], args[3], max_tok, max_draft);
+    } else if (std.mem.eql(u8, cmd, "qwen4-batch-test")) {
+        if (args.len < 3) return error.MissingArgs;
+        var ctx = try vk_ctx.VkCtx.init();
+        defer ctx.deinit();
+        var model = try qwen4.Qwen4Model.init(allocator, &ctx, args[2], 4096);
+        defer model.deinit();
+
+        const test_seq = [_]u32{ 248045, 872, 198, 9707, 11, 1879, 0, 248046, 198, 248045, 77091, 198, 248068, 198, 760, 315 };
+        var seq_out: [16]u32 = undefined;
+        for (test_seq, 0..) |tok, i| {
+            const one = [_]u32{tok};
+            const r = try model.stepBatch(&one, true, false, false);
+            seq_out[i] = r.next_toks[0];
+        }
+
+        // Batched S=8 x 2 test (with spec_verify + commitSpec!)
+        model.resetCache();
+        const b0 = try model.stepBatch(test_seq[0..8], true, false, true);
+        try model.commitSpec(0, 8, 8);
+        const b1 = try model.stepBatch(test_seq[8..16], true, false, true);
+        try model.commitSpec(8, 8, 8);
+        var matches: u32 = 0;
+        for (0..8) |i| {
+            if (b0.next_toks[i] == seq_out[i]) matches += 1 else std.debug.print("  mismatch[{d}]: s1={d} s8={d}\n", .{ i, seq_out[i], b0.next_toks[i] });
+            if (b1.next_toks[i] == seq_out[8 + i]) matches += 1 else std.debug.print("  mismatch[{d}]: s1={d} s8={d}\n", .{ 8 + i, seq_out[8 + i], b1.next_toks[i] });
+        }
+        std.debug.print("Qwen4 Batched S=8 parity vs S=1: {d}/16 exact matches\n", .{matches});
+
+        // Speculative commitSpec(keep=3) rollback test (GDN + PLE + KV!)
+        model.resetCache();
+        _ = try model.stepBatch(test_seq[0..8], true, false, true);
+        try model.commitSpec(0, 8, 3);
+        var rw_matches: u32 = 0;
+        for (3..16) |i| {
+            const one = [_]u32{test_seq[i]};
+            const r = try model.stepBatch(&one, true, false, false);
+            if (r.next_toks[0] == seq_out[i]) rw_matches += 1 else std.debug.print("  commitSpec mismatch[{d}]: s1={d} rw={d}\n", .{ i, seq_out[i], r.next_toks[0] });
+        }
+        std.debug.print("Qwen4 commitSpec(keep=3) parity vs S=1: {d}/13 exact matches\n", .{rw_matches});
+        try model.profileVerify();
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;

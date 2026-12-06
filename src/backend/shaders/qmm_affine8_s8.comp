@@ -1,0 +1,110 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA 8-bit Affine Quantized MatMul (weight-reusing 8-row scalar-register tile, ZERO local arrays!)
+// Loads every quantized weight ONCE and dots against up to 8 tokens in scalar registers a0..a7!
+// Dispatch: (ceil(M / 4), ceil(S / 8), 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t s_addr;
+    uint64_t b_addr;
+    uint64_t y_addr;
+    uint M;
+    uint K;
+    uint group_size;
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25))
+} p;
+
+#define ACC_ROW8(ROW_IDX, ACC_VAR) { \
+    uvec4 xv = x_v4.v[(ROW_IDX) * v4_per_row + vi]; \
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+    float dot = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3 + x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7; \
+    float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+    ACC_VAR = fma(dot, sc, fma(xsum, bi, ACC_VAR)); \
+}
+
+#define STORE_ROW8(LOCAL_S, ACC_VAR) { \
+    float rs = subgroupAdd(ACC_VAR); \
+    if (lane == 0u) { \
+        uint out_idx = (s0 + (LOCAL_S)) * p.M + row; \
+        if (p.out_mode == 0u) { \
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(rs); \
+        } else if (p.out_mode == 1u) { \
+            F32BufWO(p.y_addr).v[out_idx] = rs; \
+        } else if (p.out_mode == 2u) { \
+            float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25; \
+            U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v))); \
+        } else { \
+            float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25; \
+            F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v)); \
+        } \
+    } \
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s0 = gl_WorkGroupID.y * 8u;
+    if (row >= p.M || s0 >= p.S) return;
+    uint s_cnt = min(8u, p.S - s0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint v4_per_row = p.K >> 3u;
+    uint g_shift = (p.group_size == 128u) ? 4u : 3u;
+    uint groups_per_row = v4_per_row >> g_shift;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint w_base = row * v4_per_row;
+    uint g_base = row * groups_per_row;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+        uvec2 ww = w_v2.v[w_base + vi];
+        uint g = vi >> g_shift;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+
+        float q0 = float((ww.x >>  0u) & 0xFFu);
+        float q1 = float((ww.x >>  8u) & 0xFFu);
+        float q2 = float((ww.x >> 16u) & 0xFFu);
+        float q3 = float((ww.x >> 24u) & 0xFFu);
+        float q4 = float((ww.y >>  0u) & 0xFFu);
+        float q5 = float((ww.y >>  8u) & 0xFFu);
+        float q6 = float((ww.y >> 16u) & 0xFFu);
+        float q7 = float((ww.y >> 24u) & 0xFFu);
+
+        ACC_ROW8(s0 + 0u, a0)
+        if (s_cnt > 1u) { ACC_ROW8(s0 + 1u, a1) }
+        if (s_cnt > 2u) { ACC_ROW8(s0 + 2u, a2) }
+        if (s_cnt > 3u) { ACC_ROW8(s0 + 3u, a3) }
+        if (s_cnt > 4u) { ACC_ROW8(s0 + 4u, a4) }
+        if (s_cnt > 5u) { ACC_ROW8(s0 + 5u, a5) }
+        if (s_cnt > 6u) { ACC_ROW8(s0 + 6u, a6) }
+        if (s_cnt > 7u) { ACC_ROW8(s0 + 7u, a7) }
+    }
+
+    STORE_ROW8(0u, a0)
+    if (s_cnt > 1u) { STORE_ROW8(1u, a1) }
+    if (s_cnt > 2u) { STORE_ROW8(2u, a2) }
+    if (s_cnt > 3u) { STORE_ROW8(3u, a3) }
+    if (s_cnt > 4u) { STORE_ROW8(4u, a4) }
+    if (s_cnt > 5u) { STORE_ROW8(5u, a5) }
+    if (s_cnt > 6u) { STORE_ROW8(6u, a6) }
+    if (s_cnt > 7u) { STORE_ROW8(7u, a7) }
+}
