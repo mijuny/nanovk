@@ -1,7 +1,7 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA 4-bit Affine Quantized MatVec/MatMul (uvec4 vectorized x loads!)
+// Pure-BDA 4-bit Affine Quantized MatVec/MatMul (lean S=1 / gl_WorkGroupID.y path, ZERO local arrays!)
 // 128 threads = 4 subgroups of 32 lanes = 4 output rows per workgroup.
 // Dispatch: (ceil(M / 4), S, 1)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -15,6 +15,7 @@ layout(push_constant) uniform Params {
     uint M;
     uint K;
     uint group_size;      // 32 or 64
+    uint S;               // unused here (kept for push-constant parity with qmm_affine4_s8)
 } p;
 
 void main() {
@@ -23,8 +24,8 @@ void main() {
     if (row >= p.M) return;
 
     uint lane = gl_SubgroupInvocationID;
-    uint words_per_row = p.K >> 3u;           // K / 8 (== uvec4s in bf16 x!)
-    uint groups_per_row = p.K / p.group_size; // K / gs
+    uint words_per_row = p.K >> 3u;
+    uint groups_per_row = p.K / p.group_size;
     uint words_per_group = p.group_size >> 3u;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);

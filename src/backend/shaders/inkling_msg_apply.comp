@@ -1,19 +1,17 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Inkling MessageGate Part 2 (FAST coalesced subgroup-per-dim!)
-// 128 threads = 4 subgroups of 32 lanes = 4 output dims per workgroup.
-// Each lane loads 2 consecutive floats (coalesced 256B per subgroup across rank=64!) -> 1 subgroupAdd!
-// Dispatch: (ceil(dim / 4), 1, 1) = (576, 1, 1)
+// Pure-BDA Inkling MessageGate Part 2 (supports S = 1..8 via gl_WorkGroupID.y!)
+// Dispatch: (ceil(dim / 4), S, 1) with local_size_x = 128
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t h_addr;      // f32 [dim]
-    uint64_t m_addr;      // f32 [dim]
-    uint64_t down_addr;   // f32 [rank]
+    uint64_t h_addr;      // f32 [S, dim]
+    uint64_t m_addr;      // f32 [S, dim]
+    uint64_t down_addr;   // f32 [S, rank]
     uint64_t forget_w;    // f32 [dim, rank]
     uint64_t msg_w;       // f32 [dim, rank]
-    uint64_t out_addr;    // f32 [dim]
+    uint64_t out_addr;    // f32 [S, dim]
     uint dim;             // 2304
     uint rank;            // 64
 } p;
@@ -21,9 +19,10 @@ layout(push_constant) uniform Params {
 shared float s_down[64];
 
 void main() {
+    uint s = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
     if (tid < p.rank) {
-        s_down[tid] = F32BufRO(p.down_addr).v[tid];
+        s_down[tid] = F32BufRO(p.down_addr).v[s * p.rank + tid];
     }
     barrier();
 
@@ -37,7 +36,6 @@ void main() {
 
     float f_acc = 0.0;
     float m_acc = 0.0;
-    // rank == 64 -> 2 coalesced passes of 32 lanes!
     for (uint r = lane; r < p.rank; r += 32u) {
         float d = s_down[r];
         f_acc += fw.v[base + r] * d;
@@ -49,8 +47,9 @@ void main() {
     if (lane == 0u) {
         float fg = tanh(f_sum);
         float mg = tanh(m_sum);
-        float hv = F32BufRO(p.h_addr).v[idx];
-        float mv = F32BufRO(p.m_addr).v[idx];
-        F32BufWO(p.out_addr).v[idx] = (1.0 - fg) * hv + mg * mv;
+        uint s_off = s * p.dim + idx;
+        float hv = F32BufRO(p.h_addr).v[s_off];
+        float mv = F32BufRO(p.m_addr).v[s_off];
+        F32BufWO(p.out_addr).v[s_off] = (1.0 - fg) * hv + mg * mv;
     }
 }

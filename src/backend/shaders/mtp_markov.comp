@@ -1,0 +1,212 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling2 MTP Markov RNN Head + Pre-Folded Vocab Argmax (3 phases, ZERO host syncs!)
+//   phase=0 (RNN step): dispatch (1, 1, 1), local_size_x=256
+//     - reads prev_tok from draft_toks[step] (index 0 = anchor, index 1..7 = drafted tokens)
+//     - gathers markov_w1[prev_tok, 256], concats with state[256] -> z_se[512]
+//     - computes proj[768] = w_se[768, 512] @ z_se + hf_proj[step, 768]
+//     - updates state[256] = sig(gate)*state + (1-sig(gate))*tanh(cand)
+//     - writes latent_bf16[256] = bf16(tanh(out))
+//   phase=1 (Folded vocab dot + block argmax): dispatch (512, 1, 1), local_size_x=256
+//     - 8 subgroups/WG -> each subgroup handles 1 vocab row per iter with 1 SINGLE uvec4 load per lane!
+//     - writes partial best (part_val[wg], part_idx[wg]) for all 512 WGs
+//   phase=2 (Final argmax reduce): dispatch (1, 1, 1), local_size_x=256
+//     - reduces 512 partials -> writes draft_toks[step + 1]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;       // p0: state f32[256];       p1: latent bf16[256];      p2: part_val f32[512]
+    uint64_t b_addr;       // p0: markov_w1 bf16[V,256];p1: fold_w bf16[V,256];    p2: part_idx u32[512]
+    uint64_t c_addr;       // p0: w_se bf16[768,512];   p1: fold_b f32[V];         p2: draft_toks u32[8]
+    uint64_t d_addr;       // p0: hf_proj f32[7,768];   p1: base_logits bf16[7,V]; p2: 0
+    uint64_t e_addr;       // p0: latent bf16[256];     p1: part_val f32[512];     p2: 0
+    uint64_t f_addr;       // p0: draft_toks u32[8];    p1: part_idx u32[512];     p2: 0
+    uint vocab_size;       // 200058
+    uint step_idx;         // 0..6 (for p0/p1/p2)
+    uint num_blocks;       // 512 (for p2)
+    uint phase;            // 0, 1, 2
+} p;
+
+shared float s_zse[512];
+shared float s_vals[256];
+shared uint s_idxs[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (p.phase == 0u) {
+        // 1. Load state[0..255] and markov_w1[prev_tok, 0..255] into s_zse[512]
+        //    (step_idx == 0 starts from zero state!)
+        F32BufRW st_buf = F32BufRW(p.a_addr);
+        float st_val = (p.step_idx == 0u) ? 0.0 : st_buf.v[tid];
+        uint prev_tok = UintBufRO(p.f_addr).v[p.step_idx];
+        float emb_val = bf16_to_f32(U16BufRO(p.b_addr).v[prev_tok * 256u + tid]);
+
+        // Round z_se to bf16 to match MLX's z_se.astype(w_se.dtype) @ w_se.T
+        s_zse[tid] = bf16_to_f32(f32_to_bf16(st_val));
+        s_zse[256u + tid] = emb_val;
+        barrier();
+
+        // 2. Thread tid computes 3 rows of proj[768]: gate=tid, cand=tid+256, out=tid+512
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.c_addr);
+        F32BufRO hf_buf = F32BufRO(p.d_addr);
+        uint hf_base = p.step_idx * 768u;
+        uint v4_row = 64u; // 512 / 8
+
+        float g_acc = 0.0;
+        float c_acc = 0.0;
+        float o_acc = 0.0;
+        uint wg_base = tid * v4_row;
+        uint wc_base = (tid + 256u) * v4_row;
+        uint wo_base = (tid + 512u) * v4_row;
+
+        for (uint vi = 0u; vi < 64u; ++vi) {
+            uint k0 = vi << 3u;
+            float z0 = s_zse[k0 + 0u];
+            float z1 = s_zse[k0 + 1u];
+            float z2 = s_zse[k0 + 2u];
+            float z3 = s_zse[k0 + 3u];
+            float z4 = s_zse[k0 + 4u];
+            float z5 = s_zse[k0 + 5u];
+            float z6 = s_zse[k0 + 6u];
+            float z7 = s_zse[k0 + 7u];
+
+            uvec4 wg = w_v4.v[wg_base + vi];
+            g_acc = fma(z0, uintBitsToFloat((wg.x & 0xFFFFu) << 16u), g_acc);
+            g_acc = fma(z1, uintBitsToFloat(wg.x & 0xFFFF0000u),      g_acc);
+            g_acc = fma(z2, uintBitsToFloat((wg.y & 0xFFFFu) << 16u), g_acc);
+            g_acc = fma(z3, uintBitsToFloat(wg.y & 0xFFFF0000u),      g_acc);
+            g_acc = fma(z4, uintBitsToFloat((wg.z & 0xFFFFu) << 16u), g_acc);
+            g_acc = fma(z5, uintBitsToFloat(wg.z & 0xFFFF0000u),      g_acc);
+            g_acc = fma(z6, uintBitsToFloat((wg.w & 0xFFFFu) << 16u), g_acc);
+            g_acc = fma(z7, uintBitsToFloat(wg.w & 0xFFFF0000u),      g_acc);
+
+            uvec4 wc = w_v4.v[wc_base + vi];
+            c_acc = fma(z0, uintBitsToFloat((wc.x & 0xFFFFu) << 16u), c_acc);
+            c_acc = fma(z1, uintBitsToFloat(wc.x & 0xFFFF0000u),      c_acc);
+            c_acc = fma(z2, uintBitsToFloat((wc.y & 0xFFFFu) << 16u), c_acc);
+            c_acc = fma(z3, uintBitsToFloat(wc.y & 0xFFFF0000u),      c_acc);
+            c_acc = fma(z4, uintBitsToFloat((wc.z & 0xFFFFu) << 16u), c_acc);
+            c_acc = fma(z5, uintBitsToFloat(wc.z & 0xFFFF0000u),      c_acc);
+            c_acc = fma(z6, uintBitsToFloat((wc.w & 0xFFFFu) << 16u), c_acc);
+            c_acc = fma(z7, uintBitsToFloat(wc.w & 0xFFFF0000u),      c_acc);
+
+            uvec4 wo = w_v4.v[wo_base + vi];
+            o_acc = fma(z0, uintBitsToFloat((wo.x & 0xFFFFu) << 16u), o_acc);
+            o_acc = fma(z1, uintBitsToFloat(wo.x & 0xFFFF0000u),      o_acc);
+            o_acc = fma(z2, uintBitsToFloat((wo.y & 0xFFFFu) << 16u), o_acc);
+            o_acc = fma(z3, uintBitsToFloat(wo.y & 0xFFFF0000u),      o_acc);
+            o_acc = fma(z4, uintBitsToFloat((wo.z & 0xFFFFu) << 16u), o_acc);
+            o_acc = fma(z5, uintBitsToFloat(wo.z & 0xFFFF0000u),      o_acc);
+            o_acc = fma(z6, uintBitsToFloat((wo.w & 0xFFFFu) << 16u), o_acc);
+            o_acc = fma(z7, uintBitsToFloat(wo.w & 0xFFFF0000u),      o_acc);
+        }
+
+        float gate = 1.0 / (1.0 + exp(-(g_acc + hf_buf.v[hf_base + tid])));
+        float cand = tanh(c_acc + hf_buf.v[hf_base + 256u + tid]);
+        float out_v = tanh(o_acc + hf_buf.v[hf_base + 512u + tid]);
+
+        st_buf.v[tid] = gate * st_val + (1.0 - gate) * cand;
+        U16BufWO(p.e_addr).v[tid] = f32_to_bf16(out_v);
+    } else if (p.phase == 1u) {
+        // 8 subgroups/WG; each subgroup holds latent[256] in registers (1 uvec4/lane!)
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+
+        uvec4 lv = Uvec4BufRO(p.a_addr).v[lane];
+        float l0 = uintBitsToFloat((lv.x & 0xFFFFu) << 16u);
+        float l1 = uintBitsToFloat(lv.x & 0xFFFF0000u);
+        float l2 = uintBitsToFloat((lv.y & 0xFFFFu) << 16u);
+        float l3 = uintBitsToFloat(lv.y & 0xFFFF0000u);
+        float l4 = uintBitsToFloat((lv.z & 0xFFFFu) << 16u);
+        float l5 = uintBitsToFloat(lv.z & 0xFFFF0000u);
+        float l6 = uintBitsToFloat((lv.w & 0xFFFFu) << 16u);
+        float l7 = uintBitsToFloat(lv.w & 0xFFFF0000u);
+
+        Uvec4BufRO fw_v4 = Uvec4BufRO(p.b_addr);
+        F32BufRO fb_buf = F32BufRO(p.c_addr);
+        U16BufRO base_buf = U16BufRO(p.d_addr);
+        uint base_off = p.step_idx * p.vocab_size;
+
+        uint v_start = gl_WorkGroupID.x * 8u + sg;
+        uint v_stride = gl_NumWorkGroups.x * 8u;
+
+        float best_v = -1e30;
+        uint best_i = 0u;
+
+        for (uint v = v_start; v < p.vocab_size; v += v_stride) {
+            uvec4 wv = fw_v4.v[v * 32u + lane];
+            float d = 0.0;
+            d = fma(l0, uintBitsToFloat((wv.x & 0xFFFFu) << 16u), d);
+            d = fma(l1, uintBitsToFloat(wv.x & 0xFFFF0000u),      d);
+            d = fma(l2, uintBitsToFloat((wv.y & 0xFFFFu) << 16u), d);
+            d = fma(l3, uintBitsToFloat(wv.y & 0xFFFF0000u),      d);
+            d = fma(l4, uintBitsToFloat((wv.z & 0xFFFFu) << 16u), d);
+            d = fma(l5, uintBitsToFloat(wv.z & 0xFFFF0000u),      d);
+            d = fma(l6, uintBitsToFloat((wv.w & 0xFFFFu) << 16u), d);
+            d = fma(l7, uintBitsToFloat(wv.w & 0xFFFF0000u),      d);
+            float dot_val = subgroupAdd(d);
+            if (lane == 0u) {
+                float logit = bf16_to_f32(base_buf.v[base_off + v]) + dot_val + fb_buf.v[v];
+                if (logit > best_v || (logit == best_v && v < best_i)) {
+                    best_v = logit;
+                    best_i = v;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            s_vals[sg] = best_v;
+            s_idxs[sg] = best_i;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float bv = s_vals[0];
+            uint bi = s_idxs[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                if (s_vals[s] > bv || (s_vals[s] == bv && s_idxs[s] < bi)) {
+                    bv = s_vals[s];
+                    bi = s_idxs[s];
+                }
+            }
+            F32BufWO(p.e_addr).v[gl_WorkGroupID.x] = bv;
+            UintBufWO(p.f_addr).v[gl_WorkGroupID.x] = bi;
+        }
+    } else {
+        // Phase 2: reduce num_blocks (512) partials -> draft_toks[step_idx + 1]
+        F32BufRO pv = F32BufRO(p.a_addr);
+        UintBufRO pi = UintBufRO(p.b_addr);
+
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint i = tid; i < p.num_blocks; i += 256u) {
+            float ov = pv.v[i];
+            uint oi = pi.v[i];
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        s_vals[tid] = bv;
+        s_idxs[tid] = bi;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                float ov = s_vals[tid + stride];
+                uint oi = s_idxs[tid + stride];
+                if (ov > s_vals[tid] || (ov == s_vals[tid] && oi < s_idxs[tid])) {
+                    s_vals[tid] = ov;
+                    s_idxs[tid] = oi;
+                }
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            UintBufWO(p.c_addr).v[p.step_idx + 1u] = s_idxs[0];
+        }
+    }
+}

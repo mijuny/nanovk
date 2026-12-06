@@ -1,18 +1,18 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Inkling TopKRouter (FAST 2-phase: multi-workgroup GEMV -> 1-WG top-8 select!)
-// phase=0: dispatch (32, 1, 1), local_size_x=128 (4 experts/WG = 128 experts across 32 WGs!)
-//          writes scores[128] and biased[128] into scratch (idx_out_addr = scores_buf, w_out_addr = biased_buf)
-// phase=1: dispatch (1, 1, 1), selects top-8 from biased[128], normalizes * route_scale -> idx_out[8], w_out[8]
+// Pure-BDA Inkling TopKRouter (supports S = 1..8 via gl_WorkGroupID.y!)
+// phase=0: dispatch (32, S, 1), local_size_x=128 (4 experts/WG = 128 experts across 32 WGs per token!)
+//          writes scores[S, 128] and biased[S, 128] into scratch
+// phase=1: dispatch (1, S, 1), selects top-8 from biased[s, 128] -> idx_out[S, 8], w_out[S, 8]
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t x_addr;       // phase 0: bf16 [dim]; phase 1: scores f32 [128]
-    uint64_t w_addr;       // phase 0: f32 [128, dim]; phase 1: biased f32 [128]
+    uint64_t x_addr;       // phase 0: bf16 [S, dim]; phase 1: scores f32 [S, 128]
+    uint64_t w_addr;       // phase 0: f32 [128, dim]; phase 1: biased f32 [S, 128]
     uint64_t bias_addr;    // phase 0: f32 [128]
-    uint64_t idx_out_addr; // phase 0: scores_out f32 [128]; phase 1: idx_out u32 [8]
-    uint64_t w_out_addr;   // phase 0: biased_out f32 [128]; phase 1: w_out f32 [8]
+    uint64_t idx_out_addr; // phase 0: scores_out f32 [S, 128]; phase 1: idx_out u32 [S, 8]
+    uint64_t w_out_addr;   // phase 0: biased_out f32 [S, 128]; phase 1: w_out f32 [S, 8]
     uint dim;              // 2304
     uint num_experts;      // 128
     uint top_k;            // 8
@@ -24,6 +24,7 @@ shared float s_scores[128];
 shared float s_biased[128];
 
 void main() {
+    uint s = gl_WorkGroupID.y;
     if (p.phase == 0u) {
         uint e = gl_WorkGroupID.x * 4u + gl_SubgroupID;
         if (e >= p.num_experts) return;
@@ -32,11 +33,12 @@ void main() {
         Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
         F32BufRO w_buf = F32BufRO(p.w_addr);
         uint vec4_per_row = p.dim >> 3u; // 2304 / 8 = 288
+        uint x_base = s * vec4_per_row;
         uint w_base = e * p.dim;
 
         float acc = 0.0;
         for (uint vi = lane; vi < vec4_per_row; vi += 32u) {
-            uvec4 xv = x_v4.v[vi];
+            uvec4 xv = x_v4.v[x_base + vi];
             uint k0 = w_base + (vi << 3u);
             acc += bf16_to_f32(uint16_t(xv.x & 0xFFFFu)) * w_buf.v[k0 + 0u];
             acc += bf16_to_f32(uint16_t(xv.x >> 16u))    * w_buf.v[k0 + 1u];
@@ -50,14 +52,16 @@ void main() {
         float logit = subgroupAdd(acc);
         if (lane == 0u) {
             float sc = 1.0 / (1.0 + exp(-logit));
-            F32BufWO(p.idx_out_addr).v[e] = sc;
-            F32BufWO(p.w_out_addr).v[e] = sc + F32BufRO(p.bias_addr).v[e];
+            uint out_idx = s * p.num_experts + e;
+            F32BufWO(p.idx_out_addr).v[out_idx] = sc;
+            F32BufWO(p.w_out_addr).v[out_idx] = sc + F32BufRO(p.bias_addr).v[e];
         }
     } else {
         uint tid = gl_LocalInvocationID.x;
+        uint in_base = s * p.num_experts;
         if (tid < p.num_experts) {
-            s_scores[tid] = F32BufRO(p.x_addr).v[tid];
-            s_biased[tid] = F32BufRO(p.w_addr).v[tid];
+            s_scores[tid] = F32BufRO(p.x_addr).v[in_base + tid];
+            s_biased[tid] = F32BufRO(p.w_addr).v[in_base + tid];
         }
         barrier();
         if (tid == 0u) {
@@ -80,11 +84,12 @@ void main() {
                 s_biased[best_idx] = -1e30;
             }
             float inv = p.route_scale / (sum_sc + 1e-20);
+            uint out_base = s * p.top_k;
             UintBufWO idx_out = UintBufWO(p.idx_out_addr);
             F32BufWO w_out = F32BufWO(p.w_out_addr);
             for (uint k = 0u; k < p.top_k; ++k) {
-                idx_out.v[k] = chosen[k];
-                w_out.v[k] = chosen_sc[k] * inv;
+                idx_out.v[out_base + k] = chosen[k];
+                w_out.v[out_base + k] = chosen_sc[k] * inv;
             }
         }
     }

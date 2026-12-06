@@ -2,6 +2,7 @@ const std = @import("std");
 const vk_ctx = @import("backend/vk_ctx.zig");
 const safetensors = @import("safetensors.zig");
 const inkling2 = @import("models/inkling2.zig");
+const inkling2_mtp = @import("models/inkling2_mtp.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -45,6 +46,7 @@ const QmmAffine4Push = extern struct {
     M: u32,
     K: u32,
     group_size: u32,
+    S: u32,
 };
 
 const QmmNvfp4Push = extern struct {
@@ -292,6 +294,7 @@ fn cmdParity(allocator: std.mem.Allocator, dir: []const u8) !void {
             .M = M,
             .K = K,
             .group_size = gs,
+            .S = S,
         };
         const gx = (M + 3) / 4;
         const ns = try ctx.dispatchTimed(pipe, &pc, gx, S, 1, 1);
@@ -410,6 +413,146 @@ fn cmdInklingGen(
     std.debug.print("\n", .{});
 }
 
+fn cmdInklingMtp(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    ids_csv: []const u8,
+    max_tokens: u32,
+    max_draft_arg: u32,
+) !void {
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    const t_load0 = nowNs();
+    var model = try inkling2.Inkling2Model.init(allocator, &ctx, model_dir, 4096);
+    defer model.deinit();
+
+    const mtp_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{model_dir});
+    defer allocator.free(mtp_path);
+    var mtp = try inkling2_mtp.Inkling2Mtp.init(allocator, &ctx, &model, mtp_path);
+    defer mtp.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+    std.debug.print("Total load + fold time: {d:.2} s\n", .{load_s});
+
+    var prompt_ids: std.ArrayList(u32) = .empty;
+    defer prompt_ids.deinit(allocator);
+    var tok_it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (tok_it.next()) |part| {
+        if (part.len == 0) continue;
+        try prompt_ids.append(allocator, try std.fmt.parseInt(u32, part, 10));
+    }
+    if (prompt_ids.items.len == 0) return error.EmptyPrompt;
+
+    // 1. Batched prompt prefill (chunks of MAX_BATCH=8) + MTP observe + stage_f_rnn
+    const t_pre0 = nowNs();
+    var anchor: u32 = 0;
+    var off: usize = 0;
+    while (off < prompt_ids.items.len) {
+        const n: usize = @min(inkling2.MAX_BATCH, prompt_ids.items.len - off);
+        const is_last = (off + n == prompt_ids.items.len);
+        const pos0 = model.pos;
+        const r = try model.stepBatch(prompt_ids.items[off .. off + n], is_last, false, true, false);
+        try mtp.observeAndStage(@intCast(n), @intCast(n), pos0);
+        if (is_last) anchor = r.next_toks[n - 1];
+        off += n;
+    }
+    const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    var gen_ids: std.ArrayList(u32) = .empty;
+    defer gen_ids.deinit(allocator);
+    try gen_ids.append(allocator, anchor);
+
+    var anchor_pos: u32 = @intCast(prompt_ids.items.len);
+    const max_draft: u32 = @min(@max(max_draft_arg, 1), inkling2_mtp.GAMMA);
+
+    // 2. Speculative draft-verify loop
+    const t_dec0 = nowNs();
+    var ntoks: u32 = 1;
+    var rounds: u32 = 0;
+    var total_drafted: u32 = 0;
+    var total_accepted: u32 = 0;
+    var draft_ns_sum: u64 = 0;
+    var verify_ns_sum: u64 = 0;
+    var obs_ns_sum: u64 = 0;
+
+    var drafts: [inkling2_mtp.GAMMA]u32 = undefined;
+    var verify_buf: [inkling2.MAX_BATCH]u32 = undefined;
+
+    while (ntoks < max_tokens) {
+        const num_draft: u32 = @min(max_tokens - ntoks, max_draft);
+        const td0 = nowNs();
+        try mtp.draft(anchor, anchor_pos, num_draft, drafts[0..num_draft]);
+        draft_ns_sum += nowNs() - td0;
+
+        verify_buf[0] = anchor;
+        for (0..num_draft) |i| verify_buf[i + 1] = drafts[i];
+        const S: u32 = num_draft + 1;
+
+        const tv0 = nowNs();
+        const r = try model.stepBatch(verify_buf[0..S], true, false, true, true);
+        verify_ns_sum += nowNs() - tv0;
+
+        var n_acc: u32 = 0;
+        while (n_acc < num_draft and r.next_toks[n_acc] == drafts[n_acc]) {
+            try gen_ids.append(allocator, r.next_toks[n_acc]);
+            ntoks += 1;
+            n_acc += 1;
+            if (ntoks >= max_tokens) break;
+        }
+        if (ntoks < max_tokens) {
+            try gen_ids.append(allocator, r.next_toks[n_acc]);
+            ntoks += 1;
+        }
+
+        const keep: u32 = n_acc + 1;
+        const to0 = nowNs();
+        model.rewindTo(anchor_pos, S, keep);
+        try mtp.observeAndStage(S, keep, anchor_pos);
+        obs_ns_sum += nowNs() - to0;
+
+        anchor = r.next_toks[n_acc];
+        anchor_pos += keep;
+        rounds += 1;
+        total_drafted += num_draft;
+        total_accepted += n_acc;
+    }
+
+    const dec_ns = nowNs() - t_dec0;
+    const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
+    const dec_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
+    const dec_tps = (@as(f64, @floatFromInt(dec_tokens)) * 1e9) / @as(f64, @floatFromInt(@max(dec_ns, 1)));
+    const avg_emit = @as(f64, @floatFromInt(dec_tokens)) / @as(f64, @floatFromInt(@max(rounds, 1)));
+    const acc_pct = 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(@max(total_drafted, 1)));
+
+    std.debug.print("Prefill ({d} tok): {d:.2} ms ({d:.1} tok/s)\n", .{
+        prompt_ids.items.len,
+        pre_ms,
+        @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
+    });
+    std.debug.print("MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+        dec_tokens,
+        max_draft,
+        rounds,
+        dec_ms,
+        dec_tps,
+        dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+    });
+    std.debug.print("  accept={d}/{d} ({d:.1}%), avg_emit={d:.2} tok/round | draft={d:.2} ms/rd, verify={d:.2} ms/rd, obs+rw={d:.2} ms/rd\n", .{
+        total_accepted,
+        total_drafted,
+        acc_pct,
+        avg_emit,
+        @as(f64, @floatFromInt(draft_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(verify_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+        @as(f64, @floatFromInt(obs_ns_sum)) / 1e6 / @as(f64, @floatFromInt(@max(rounds, 1))),
+    });
+    std.debug.print("Generated IDs:", .{});
+    for (gen_ids.items) |id| {
+        std.debug.print(" {d}", .{id});
+    }
+    std.debug.print("\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -446,6 +589,53 @@ pub fn main(init: std.process.Init) !void {
         const max_tok = try std.fmt.parseInt(u32, args[4], 10);
         const logits_out: ?[]const u8 = if (args.len >= 6) args[5] else null;
         try cmdInklingGen(allocator, args[2], args[3], max_tok, logits_out);
+    } else if (std.mem.eql(u8, cmd, "inkling-mtp")) {
+        if (args.len < 5) return error.MissingArgs;
+        const max_tok = try std.fmt.parseInt(u32, args[4], 10);
+        const max_draft: u32 = if (args.len >= 6) try std.fmt.parseInt(u32, args[5], 10) else inkling2_mtp.GAMMA;
+        try cmdInklingMtp(allocator, args[2], args[3], max_tok, max_draft);
+    } else if (std.mem.eql(u8, cmd, "inkling-batch-test")) {
+        if (args.len < 3) return error.MissingArgs;
+        var ctx = try vk_ctx.VkCtx.init();
+        defer ctx.deinit();
+        var model = try inkling2.Inkling2Model.init(allocator, &ctx, args[2], 4096);
+        defer model.deinit();
+
+        const test_seq = [_]u32{ 200001, 200008, 12800, 315, 279, 1938, 374, 264, 1546, 315, 279, 4340, 13, 200007, 200008, 9906 };
+        var seq_out: [16]u32 = undefined;
+        for (test_seq, 0..) |tok, i| {
+            const r = try model.step(tok, true, false);
+            seq_out[i] = r.next_tok;
+        }
+
+        // Batched S=8 x 2 test
+        model.resetCache();
+        const b0 = try model.stepBatch(test_seq[0..8], true, false, true, true);
+        const b1 = try model.stepBatch(test_seq[8..16], true, false, true, true);
+        var matches: u32 = 0;
+        for (0..8) |i| {
+            if (b0.next_toks[i] == seq_out[i]) matches += 1;
+            if (b1.next_toks[i] == seq_out[8 + i]) matches += 1;
+        }
+        std.debug.print("Batched S=8 parity vs S=1: {d}/16 exact matches\n", .{matches});
+        if (matches < 16) {
+            for (0..8) |i| {
+                if (b0.next_toks[i] != seq_out[i]) std.debug.print("  mismatch[{d}]: s1={d} s8={d}\n", .{ i, seq_out[i], b0.next_toks[i] });
+                if (b1.next_toks[i] != seq_out[8 + i]) std.debug.print("  mismatch[{d}]: s1={d} s8={d}\n", .{ 8 + i, seq_out[8 + i], b1.next_toks[i] });
+            }
+        }
+
+        // Rewind test: run 0..7, rewind to keep=3, then run 3..15 sequentially!
+        model.resetCache();
+        _ = try model.stepBatch(test_seq[0..8], true, false, true, true);
+        model.rewindTo(0, 8, 3);
+        var rw_matches: u32 = 0;
+        for (3..16) |i| {
+            const r = try model.step(test_seq[i], true, false);
+            if (r.next_tok == seq_out[i]) rw_matches += 1 else std.debug.print("  rewind mismatch[{d}]: s1={d} rw={d}\n", .{ i, seq_out[i], r.next_tok });
+        }
+        std.debug.print("Rewind(keep=3) parity vs S=1: {d}/13 exact matches\n", .{rw_matches});
+        try model.profileComponents();
     } else if (std.mem.eql(u8, cmd, "inkling-profile")) {
         if (args.len < 3) return error.MissingArgs;
         var ctx = try vk_ctx.VkCtx.init();

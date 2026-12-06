@@ -1,10 +1,8 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Affine4 Embedding Gather + RMSNorm (embed_tokens + embed_norm)
-// Reads 1 row `tok_id` from affine4 (group_size=64) table, applies RMSNorm with embed_norm.weight,
-// writes BOTH bf16 and f32 output vectors of length `dim` (2304).
-// Dispatch: (1, 1, 1) with local_size_x = 256
+// Pure-BDA Affine4 Embedding Gather + RMSNorm (supports S = 1..8 tokens!)
+// Dispatch: (S, 1, 1) with local_size_x = 256
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
@@ -12,9 +10,10 @@ layout(push_constant) uniform Params {
     uint64_t s_addr;       // bf16 [vocab, dim/64]
     uint64_t b_addr;       // bf16 [vocab, dim/64]
     uint64_t norm_w_addr;  // bf16 [dim]
-    uint64_t out_bf16;     // bf16 [dim]
-    uint64_t out_f32;      // f32 [dim]
-    uint tok_id;
+    uint64_t out_bf16;     // bf16 [S, dim]
+    uint64_t out_f32;      // f32 [S, dim] (0 to skip)
+    uint64_t tok_ids_addr; // u32 [S] (if 0, uses tok_id scalar directly)
+    uint tok_id;           // fallback scalar tok_id when tok_ids_addr == 0
     uint dim;
     uint group_size;
     float eps;
@@ -25,7 +24,10 @@ shared float sg_sums[8];
 shared float s_inv_rms;
 
 void main() {
+    uint s = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint tok = (p.tok_ids_addr != 0ul) ? UintBufRO(p.tok_ids_addr).v[s] : p.tok_id;
+
     uint words_per_row = p.dim >> 3u;
     uint groups_per_row = p.dim / p.group_size;
 
@@ -34,10 +36,11 @@ void main() {
     U16BufRO b_buf = U16BufRO(p.b_addr);
     U16BufRO nw_buf = U16BufRO(p.norm_w_addr);
     U16BufWO ob = U16BufWO(p.out_bf16);
+    bool write_f32 = (p.out_f32 != 0ul);
     F32BufWO of = F32BufWO(p.out_f32);
 
-    uint w_base = p.tok_id * words_per_row;
-    uint g_base = p.tok_id * groups_per_row;
+    uint w_base = tok * words_per_row;
+    uint g_base = tok * groups_per_row;
 
     float sum_sq = 0.0;
     for (uint i = tid; i < p.dim; i += 256u) {
@@ -47,7 +50,6 @@ void main() {
         uint g = i / p.group_size;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);
         float bi = bf16_to_f32(b_buf.v[g_base + g]);
-        // Match MLX dequantize -> bf16 embedding -> RMSNorm
         float val = bf16_to_f32(f32_to_bf16(float(nib) * sc + bi));
         s_emb[i] = val;
         sum_sq += val * val;
@@ -59,16 +61,19 @@ void main() {
 
     if (tid == 0u) {
         float tot = 0.0;
-        for (uint s = 0u; s < 8u; ++s) tot += sg_sums[s];
+        for (uint j = 0u; j < 8u; ++j) tot += sg_sums[j];
         s_inv_rms = inversesqrt(tot / float(p.dim) + p.eps);
     }
     barrier();
 
     float inv_rms = s_inv_rms;
+    uint out_base = s * p.dim;
     for (uint i = tid; i < p.dim; i += 256u) {
         float nw = bf16_to_f32(nw_buf.v[i]);
         uint16_t b16 = f32_to_bf16((s_emb[i] * inv_rms) * nw);
-        ob.v[i] = b16;
-        of.v[i] = bf16_to_f32(b16);
+        ob.v[out_base + i] = b16;
+        if (write_f32) {
+            of.v[out_base + i] = bf16_to_f32(b16);
+        }
     }
 }

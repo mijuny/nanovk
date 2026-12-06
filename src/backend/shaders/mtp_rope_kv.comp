@@ -1,0 +1,93 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling2 MTP Fused Per-Head RMSNorm + NeoX RoPE + KV Cache / Block Write
+// mode=0 (observe context KV): dispatch (16, S, 1), local_size_x=128
+//   wg in [0, 8):  k_ctx -> k_norm_ctx -> NeoX RoPE(pos0 + s) -> k_dst[h, (pos0+s) % ring_cap, d]
+//   wg in [8, 16): v_ctx -> v_dst[h, (pos0+s) % ring_cap, d]
+// mode=1 (draft block Q/K/V): dispatch (40, S, 1), local_size_x=128
+//   wg in [0, 24): q_in -> q_norm -> NeoX RoPE(pos0 + s) -> q_dst[s, h, d]
+//   wg in [24, 32): k_in -> k_norm -> NeoX RoPE(pos0 + s) -> k_dst[h, s, d]
+//   wg in [32, 40): v_in -> v_dst[h, s, d]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;       // mode 1: bf16 [S, 24, 128] (in-place!)
+    uint64_t k_in_addr;    // bf16 [S, 8, 128]
+    uint64_t v_in_addr;    // bf16 [S, 8, 128]
+    uint64_t q_norm_addr;  // bf16 [128] (mode 1)
+    uint64_t k_norm_addr;  // bf16 [128] (k_norm_ctx for mode 0, k_norm for mode 1)
+    uint64_t k_dst_addr;   // bf16 [8, kv_cap, 128]
+    uint64_t v_dst_addr;   // bf16 [8, kv_cap, 128]
+    uint pos0;             // starting position
+    uint kv_cap;           // ring capacity (1024 for mode 0; 8 for mode 1)
+    uint mode;             // 0 = observe ctx ring, 1 = draft block
+    float rope_theta;      // 1e6
+    float eps;             // 1e-6
+} p;
+
+shared float s_vec[128];
+shared float sg_sq[4];
+
+void apply_norm_rope(float v, uint64_t norm_w_addr, uint my_pos, uint tid, out float out_v) {
+    float sg = subgroupAdd(v * v);
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+    barrier();
+    float tot = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float inv_r = inversesqrt(tot / 128.0 + p.eps);
+    float normed = (v * inv_r) * bf16_to_f32(U16BufRO(norm_w_addr).v[tid]);
+    s_vec[tid] = normed;
+    barrier();
+
+    // NeoX rotary embedding (half = 64)
+    uint pair_idx = tid & 63u;
+    float freq = pow(p.rope_theta, -float(pair_idx * 2u) / 128.0);
+    float angle = float(my_pos) * freq;
+    float c = cos(angle);
+    float sn = sin(angle);
+    float x1 = s_vec[pair_idx];
+    float x2 = s_vec[pair_idx + 64u];
+    out_v = (tid < 64u) ? (x1 * c - x2 * sn) : (x2 * c + x1 * sn);
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint my_pos = p.pos0 + s;
+    uint kv_stride = p.kv_cap * 128u;
+
+    if (p.mode == 0u) {
+        uint slot = my_pos % p.kv_cap;
+        if (wg < 8u) {
+            uint h = wg;
+            float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 1024u + h * 128u + tid]);
+            float rot;
+            apply_norm_rope(v, p.k_norm_addr, my_pos, tid, rot);
+            U16BufWO(p.k_dst_addr).v[h * kv_stride + slot * 128u + tid] = f32_to_bf16(rot);
+        } else {
+            uint h = wg - 8u;
+            uint16_t vv = U16BufRO(p.v_in_addr).v[s * 1024u + h * 128u + tid];
+            U16BufWO(p.v_dst_addr).v[h * kv_stride + slot * 128u + tid] = vv;
+        }
+    } else {
+        if (wg < 24u) {
+            uint h = wg;
+            uint q_idx = s * 3072u + h * 128u + tid;
+            float v = bf16_to_f32(U16BufRW(p.q_addr).v[q_idx]);
+            float rot;
+            apply_norm_rope(v, p.q_norm_addr, my_pos, tid, rot);
+            U16BufRW(p.q_addr).v[q_idx] = f32_to_bf16(rot);
+        } else if (wg < 32u) {
+            uint h = wg - 24u;
+            float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 1024u + h * 128u + tid]);
+            float rot;
+            apply_norm_rope(v, p.k_norm_addr, my_pos, tid, rot);
+            U16BufWO(p.k_dst_addr).v[h * kv_stride + s * 128u + tid] = f32_to_bf16(rot);
+        } else {
+            uint h = wg - 32u;
+            uint16_t vv = U16BufRO(p.v_in_addr).v[s * 1024u + h * 128u + tid];
+            U16BufWO(p.v_dst_addr).v[h * kv_stride + s * 128u + tid] = vv;
+        }
+    }
+}

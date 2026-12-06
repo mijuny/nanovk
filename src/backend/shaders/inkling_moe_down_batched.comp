@@ -1,0 +1,153 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Expert-Coalesced Batched NVFP4 MoE Down Projection (S = 2..8, ZERO local arrays!)
+// Processes up to 4 tokens hitting the same expert in ONE weight load (2x-3x less DRAM traffic!).
+// Dispatch: (ceil(M / 32), S * top_k, 1), local_size_x = 256 (inactive tiles exit on cycle 1!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;     // bf16 [S * top_k, K]
+    uint64_t w_addr;       // u32 [128, M, K/8]
+    uint64_t s_addr;       // u8  [128, M, K/16]
+    uint64_t gs_addr;      // f32 [128]
+    uint64_t tiles_addr;   // uvec4 [S * top_k]: (expert, cnt in 1..4, packed_sk, 0)
+    uint64_t count_addr;   // u32 [1]
+    uint64_t out_addr;     // bf16 [S * top_k, M]
+    uint M;                // 2304
+    uint K;                // 1152
+} p;
+
+float fp8_decode_scaled(uint bits) {
+    return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+    float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+    float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+    float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+    float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+    float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+    float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+    float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+    float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define DOT_PAIR16(XA, XB, ACC_VAR) { \
+    UNPACK_BF16_8(XB, b0, b1, b2, b3, b4, b5, b6, b7) \
+    float _d = fma(b6, y26.y, b7 * y37.y); \
+    _d = fma(b4, y04.y, fma(b5, y15.y, _d)); \
+    _d = fma(b2, y26.x, fma(b3, y37.x, _d)); \
+    _d = fma(b0, y04.x, fma(b1, y15.x, _d)); \
+    UNPACK_BF16_8(XA, a0, a1, a2, a3, a4, a5, a6, a7) \
+    _d = fma(a6, x26.y, fma(a7, x37.y, _d)); \
+    _d = fma(a4, x04.y, fma(a5, x15.y, _d)); \
+    _d = fma(a2, x26.x, fma(a3, x37.x, _d)); \
+    _d = fma(a0, x04.x, fma(a1, x15.x, _d)); \
+    ACC_VAR = fma(sc, _d, ACC_VAR); \
+}
+
+#define FINISH_STORE(ACC_VAR, SK_SLOT) { \
+    float _a = ACC_VAR; \
+    _a += subgroupShuffleXor(_a, 4u); \
+    _a += subgroupShuffleXor(_a, 2u); \
+    _a += subgroupShuffleXor(_a, 1u); \
+    if (lane_r == 0u && m < p.M) { \
+        out_buf.v[(SK_SLOT) * p.M + m] = f32_to_bf16(_a * gs); \
+    } \
+}
+
+void main() {
+    uint u = gl_WorkGroupID.y;
+    if (u >= UintBufRO(p.count_addr).v[0]) return;
+
+    uvec4 tile = Uvec4BufRO(p.tiles_addr).v[u];
+    uint expert = tile.x;
+    uint cnt = tile.y;
+    uint pack = tile.z;
+
+    uint sk0 = (pack >>  0u) & 0xFFu;
+    uint sk1 = (pack >>  8u) & 0xFFu;
+    uint sk2 = (pack >> 16u) & 0xFFu;
+    uint sk3 = (pack >> 24u) & 0xFFu;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint sg_in_wg = lid >> 5u;
+    uint lane = lid & 31u;
+    uint row_in_sg = lane >> 3u;
+    uint lane_r = lane & 7u;
+    uint m = gl_WorkGroupID.x * 32u + sg_in_wg * 4u + row_in_sg;
+    uint m_r = min(m, p.M - 1u);
+
+    uint half_groups = p.K >> 4u;
+    uint s_words_per_row = p.K >> 6u;
+    uint x_v4_stride = p.K >> 3u;
+    uint s_shift = (lane_r & 3u) << 3u;
+
+    uint row_id = expert * p.M + m_r;
+    uint wp = row_id * half_groups + lane_r;
+    uint sw = row_id * s_words_per_row + (lane_r >> 2u);
+
+    uint xp0 = sk0 * x_v4_stride + (lane_r << 1u);
+    uint xp1 = sk1 * x_v4_stride + (lane_r << 1u);
+    uint xp2 = sk2 * x_v4_stride + (lane_r << 1u);
+    uint xp3 = sk3 * x_v4_stride + (lane_r << 1u);
+
+    Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    UintBufRO s_u32 = UintBufRO(p.s_addr);
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    for (uint h = lane_r; h < half_groups; h += 8u) {
+        uvec2 ww = w_v2.v[wp];
+        wp += 8u;
+        uint sw_val = s_u32.v[sw];
+        sw += 2u;
+        float sc = fp8_decode_scaled((sw_val >> s_shift) & 0xFFu);
+
+        uint wy = ww.y;
+        vec2 y37 = unpackHalf2x16((wy & 0x80008000u) + ((wy & 0x70007000u) >> 3u));
+        vec2 y26 = unpackHalf2x16(((wy & 0x08000800u) << 4u) + ((wy & 0x07000700u) << 1u));
+        vec2 y15 = unpackHalf2x16(((wy & 0x00800080u) << 8u) + ((wy & 0x00700070u) << 5u));
+        vec2 y04 = unpackHalf2x16(((wy & 0x00080008u) << 12u) + ((wy & 0x00070007u) << 9u));
+
+        uint wx = ww.x;
+        vec2 x37 = unpackHalf2x16((wx & 0x80008000u) + ((wx & 0x70007000u) >> 3u));
+        vec2 x26 = unpackHalf2x16(((wx & 0x08000800u) << 4u) + ((wx & 0x07000700u) << 1u));
+        vec2 x15 = unpackHalf2x16(((wx & 0x00800080u) << 8u) + ((wx & 0x00700070u) << 5u));
+        vec2 x04 = unpackHalf2x16(((wx & 0x00080008u) << 12u) + ((wx & 0x00070007u) << 9u));
+
+        {
+            uvec4 xa = mid_v4.v[xp0];
+            uvec4 xb = mid_v4.v[xp0 + 1u];
+            xp0 += 16u;
+            DOT_PAIR16(xa, xb, acc0)
+        }
+        if (cnt > 1u) {
+            uvec4 xa = mid_v4.v[xp1];
+            uvec4 xb = mid_v4.v[xp1 + 1u];
+            xp1 += 16u;
+            DOT_PAIR16(xa, xb, acc1)
+        }
+        if (cnt > 2u) {
+            uvec4 xa = mid_v4.v[xp2];
+            uvec4 xb = mid_v4.v[xp2 + 1u];
+            xp2 += 16u;
+            DOT_PAIR16(xa, xb, acc2)
+        }
+        if (cnt > 3u) {
+            uvec4 xa = mid_v4.v[xp3];
+            uvec4 xb = mid_v4.v[xp3 + 1u];
+            xp3 += 16u;
+            DOT_PAIR16(xa, xb, acc3)
+        }
+    }
+
+    float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
+    U16BufWO out_buf = U16BufWO(p.out_addr);
+
+    FINISH_STORE(acc0, sk0)
+    if (cnt > 1u) { FINISH_STORE(acc1, sk1) }
+    if (cnt > 2u) { FINISH_STORE(acc2, sk2) }
+    if (cnt > 3u) { FINISH_STORE(acc3, sk3) }
+}

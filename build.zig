@@ -7,6 +7,7 @@ const shaders = [_]struct {
     .{ .name = "spv_membw", .src = "src/backend/shaders/membw.comp" },
     .{ .name = "spv_rms_norm", .src = "src/backend/shaders/rms_norm.comp" },
     .{ .name = "spv_qmm_affine4", .src = "src/backend/shaders/qmm_affine4.comp" },
+    .{ .name = "spv_qmm_affine4_s8", .src = "src/backend/shaders/qmm_affine4_s8.comp" },
     .{ .name = "spv_qmm_nvfp4", .src = "src/backend/shaders/qmm_nvfp4.comp" },
     .{ .name = "spv_embed_affine4", .src = "src/backend/shaders/embed_affine4.comp" },
     .{ .name = "spv_inkling_depth_attn", .src = "src/backend/shaders/inkling_depth_attn.comp" },
@@ -18,7 +19,17 @@ const shaders = [_]struct {
     .{ .name = "spv_inkling_moe_router", .src = "src/backend/shaders/inkling_moe_router.comp" },
     .{ .name = "spv_inkling_moe_gate_up", .src = "src/backend/shaders/inkling_moe_gate_up.comp" },
     .{ .name = "spv_inkling_moe_down_combine", .src = "src/backend/shaders/inkling_moe_down_combine.comp" },
+    .{ .name = "spv_inkling_moe_group", .src = "src/backend/shaders/inkling_moe_group.comp" },
+    .{ .name = "spv_inkling_moe_gate_up_batched", .src = "src/backend/shaders/inkling_moe_gate_up_batched.comp" },
+    .{ .name = "spv_inkling_moe_down_batched", .src = "src/backend/shaders/inkling_moe_down_batched.comp" },
     .{ .name = "spv_inkling_argmax_softcap", .src = "src/backend/shaders/inkling_argmax_softcap.comp" },
+    .{ .name = "spv_bf16_gemm_s8", .src = "src/backend/shaders/bf16_gemm_s8.comp" },
+    .{ .name = "spv_silu_mul_bf16", .src = "src/backend/shaders/silu_mul_bf16.comp" },
+    .{ .name = "spv_mtp_mix_norm", .src = "src/backend/shaders/mtp_mix_norm.comp" },
+    .{ .name = "spv_mtp_rope_kv", .src = "src/backend/shaders/mtp_rope_kv.comp" },
+    .{ .name = "spv_mtp_sdpa", .src = "src/backend/shaders/mtp_sdpa.comp" },
+    .{ .name = "spv_mtp_fold_lm_head", .src = "src/backend/shaders/mtp_fold_lm_head.comp" },
+    .{ .name = "spv_mtp_markov", .src = "src/backend/shaders/mtp_markov.comp" },
 };
 
 pub fn build(b: *std.Build) void {

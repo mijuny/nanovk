@@ -1,25 +1,28 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Fused Depth Attention (BlockAttentionResidual & MessageInput)
-// Optionally fuses:
-//   - Computing partial = unweighted_rms_norm(raw_h_f32) (and optionally storing it to save_norm_addr!)
-//   - Applying post-depth-attn RMSNorm(post_norm_w) -> bf16 (when post_norm_w != 0, e.g. sliding attn / mlp / final!)
-// Eliminates 2 full GPU pipeline barriers per call (~200 barriers/step saved!).
-// Dispatch: (num_queries, 1, 1) with local_size_x = 256
+// Pure-BDA Fused Depth Attention (supports S = 1..8 tokens via gl_WorkGroupID.y!)
+// Layout:
+//   blocks_addr:    f32 [num_blocks, S, dim]  (block_stride = S * dim)
+//   partial_addr:   f32 [S, dim]
+//   save_norm_addr: f32 [S, dim] (optional)
+//   out_addr:       f32 [num_q, S, dim] (or bf16 [num_q, S, dim] when post_norm_w != 0)
+//                   (note: num_q outer makes each query's [S, dim] contiguous for batched QMM/MsgGate!)
+// Dispatch: (num_queries, S, 1) with local_size_x = 256
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t blocks_addr;    // f32 [num_blocks, dim]
-    uint64_t partial_addr;   // f32 [dim]: raw hidden_f32 if (flags & 1) != 0, else pre-normed partial
+    uint64_t blocks_addr;    // f32 [num_blocks, S, dim]
+    uint64_t partial_addr;   // f32 [S, dim]
     uint64_t query_addr;     // f32 [num_q, dim]
-    uint64_t out_addr;       // f32 [num_q, dim] (or bf16 [dim] if post_norm_w != 0)
-    uint64_t save_norm_addr; // optional f32 [dim] to write normed partial (0 to skip; written by WG 0)
-    uint64_t post_norm_w;    // optional bf16 [dim] RMSNorm weight -> writes bf16 to out_addr (0 for raw f32 out)
+    uint64_t out_addr;       // [num_q, S, dim] (f32 or bf16)
+    uint64_t save_norm_addr; // optional f32 [S, dim] (written by q_idx == 0)
+    uint64_t post_norm_w;    // optional bf16 [dim] -> writes bf16 to out_addr
     uint num_blocks;
     uint dim;
     float scale;             // 1.0 / sqrt(dim)
     uint flags;              // bit 0: normalize partial_addr on the fly
+    uint S;                  // batch tokens (1..8)
 } p;
 
 shared float s_partial[2304];
@@ -30,19 +33,21 @@ shared float s_inv_rms;
 
 void main() {
     uint q_idx = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
     uint sg_id = gl_SubgroupID;
     uint N = p.num_blocks + 1u;
+    uint blk_stride = p.S * p.dim;
+    uint s_off = s * p.dim;
 
     F32BufRO blocks = F32BufRO(p.blocks_addr);
     F32BufRO partial_in = F32BufRO(p.partial_addr);
     F32BufRO queries = F32BufRO(p.query_addr);
 
-    // 0. Load partial into shared memory (optionally normalizing on the fly!)
     if ((p.flags & 1u) != 0u) {
         float sum_sq = 0.0;
         for (uint i = tid; i < p.dim; i += 256u) {
-            float v = partial_in.v[i];
+            float v = partial_in.v[s_off + i];
             s_partial[i] = v;
             sum_sq += v * v;
         }
@@ -51,7 +56,7 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint s = 0u; s < 8u; ++s) tot += sg_dots[s];
+            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
             s_inv_rms = inversesqrt(tot / float(p.dim) + 1e-6);
         }
         barrier();
@@ -61,23 +66,21 @@ void main() {
         for (uint i = tid; i < p.dim; i += 256u) {
             float nv = s_partial[i] * inv_r;
             s_partial[i] = nv;
-            if (do_save) save_buf.v[i] = nv;
+            if (do_save) save_buf.v[s_off + i] = nv;
         }
         barrier();
     } else {
         for (uint i = tid; i < p.dim; i += 256u) {
-            s_partial[i] = partial_in.v[i];
+            s_partial[i] = partial_in.v[s_off + i];
         }
         barrier();
     }
 
     uint q_base = q_idx * p.dim;
-
-    // 1. Compute dot(stacked[b], query[q_idx]) for all b in 0..N-1
     for (uint b = 0u; b < N; ++b) {
         float acc = 0.0;
         if (b < p.num_blocks) {
-            uint b_base = b * p.dim;
+            uint b_base = b * blk_stride + s_off;
             for (uint i = tid; i < p.dim; i += 256u) {
                 acc += blocks.v[b_base + i] * queries.v[q_base + i];
             }
@@ -91,13 +94,12 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint s = 0u; s < 8u; ++s) tot += sg_dots[s];
+            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
             s_logits[b] = tot * p.scale;
         }
         barrier();
     }
 
-    // 2. Softmax over N logits
     if (tid == 0u) {
         float mx = s_logits[0];
         for (uint b = 1u; b < N; ++b) mx = max(mx, s_logits[b]);
@@ -112,16 +114,16 @@ void main() {
     }
     barrier();
 
-    // 3. Weighted sum + optional fused RMSNorm -> bf16!
+    uint o_base = q_idx * blk_stride + s_off;
     if (p.post_norm_w != 0ul) {
         float sum_sq = 0.0;
         for (uint i = tid; i < p.dim; i += 256u) {
             float acc = 0.0;
             for (uint b = 0u; b < p.num_blocks; ++b) {
-                acc += s_weights[b] * blocks.v[b * p.dim + i];
+                acc += s_weights[b] * blocks.v[b * blk_stride + s_off + i];
             }
             acc += s_weights[p.num_blocks] * s_partial[i];
-            s_partial[i] = acc; // reuse s_partial for normed output
+            s_partial[i] = acc;
             sum_sq += acc * acc;
         }
         float sg = subgroupAdd(sum_sq);
@@ -129,24 +131,22 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint s = 0u; s < 8u; ++s) tot += sg_dots[s];
+            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
             s_inv_rms = inversesqrt(tot / float(p.dim) + 1e-6);
         }
         barrier();
         float inv_r = s_inv_rms;
         U16BufRO nw = U16BufRO(p.post_norm_w);
         U16BufWO ob = U16BufWO(p.out_addr);
-        uint o_base = q_idx * p.dim;
         for (uint i = tid; i < p.dim; i += 256u) {
             ob.v[o_base + i] = f32_to_bf16((s_partial[i] * inv_r) * bf16_to_f32(nw.v[i]));
         }
     } else {
         F32BufWO out_buf = F32BufWO(p.out_addr);
-        uint o_base = q_idx * p.dim;
         for (uint i = tid; i < p.dim; i += 256u) {
             float acc = 0.0;
             for (uint b = 0u; b < p.num_blocks; ++b) {
-                acc += s_weights[b] * blocks.v[b * p.dim + i];
+                acc += s_weights[b] * blocks.v[b * blk_stride + s_off + i];
             }
             acc += s_weights[p.num_blocks] * s_partial[i];
             out_buf.v[o_base + i] = acc;

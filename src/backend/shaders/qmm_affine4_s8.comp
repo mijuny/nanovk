@@ -1,0 +1,93 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA 4-bit Affine Quantized MatMul (weight-reusing 8-row scalar-register tile, ZERO local arrays!)
+// Loads every quantized weight ONCE and dots against up to 8 tokens in scalar registers a0..a7
+// using the EXACT same `dot * sc + xsum * bi` formula as qmm_affine4.comp for bit-exact S=1..8 parity!
+// Dispatch: (ceil(M / 4), ceil(S / 8), 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/8]
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 [S, M]
+    uint M;
+    uint K;
+    uint group_size;      // 32 or 64
+    uint S;               // total batch rows (>= 2)
+} p;
+
+#define ACC_ROW(ROW_IDX, ACC_VAR) { \
+    uvec4 xv = x_v4.v[(ROW_IDX) * words_per_row + wi]; \
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+    float dot = x0 * n0 + x1 * n1 + x2 * n2 + x3 * n3 + x4 * n4 + x5 * n5 + x6 * n6 + x7 * n7; \
+    float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+    ACC_VAR += dot * sc + xsum * bi; \
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s0 = gl_WorkGroupID.y * 8u;
+    if (row >= p.M || s0 >= p.S) return;
+    uint s_cnt = min(8u, p.S - s0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint words_per_row = p.K >> 3u;
+    uint groups_per_row = p.K / p.group_size;
+    uint words_per_group = p.group_size >> 3u;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    UintBufRO w_buf = UintBufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    U16BufWO y_buf = U16BufWO(p.y_addr);
+
+    uint w_base = row * words_per_row;
+    uint g_base = row * groups_per_row;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint wi = lane; wi < words_per_row; wi += 32u) {
+        uint packed = w_buf.v[w_base + wi];
+        uint g = wi / words_per_group;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+
+        float n0 = float((packed >>  0u) & 0xFu);
+        float n1 = float((packed >>  4u) & 0xFu);
+        float n2 = float((packed >>  8u) & 0xFu);
+        float n3 = float((packed >> 12u) & 0xFu);
+        float n4 = float((packed >> 16u) & 0xFu);
+        float n5 = float((packed >> 20u) & 0xFu);
+        float n6 = float((packed >> 24u) & 0xFu);
+        float n7 = float((packed >> 28u) & 0xFu);
+
+        ACC_ROW(s0 + 0u, a0)
+        if (s_cnt > 1u) { ACC_ROW(s0 + 1u, a1) }
+        if (s_cnt > 2u) { ACC_ROW(s0 + 2u, a2) }
+        if (s_cnt > 3u) { ACC_ROW(s0 + 3u, a3) }
+        if (s_cnt > 4u) { ACC_ROW(s0 + 4u, a4) }
+        if (s_cnt > 5u) { ACC_ROW(s0 + 5u, a5) }
+        if (s_cnt > 6u) { ACC_ROW(s0 + 6u, a6) }
+        if (s_cnt > 7u) { ACC_ROW(s0 + 7u, a7) }
+    }
+
+    float r0 = subgroupAdd(a0); if (lane == 0u) y_buf.v[(s0 + 0u) * p.M + row] = f32_to_bf16(r0);
+    if (s_cnt > 1u) { float r1 = subgroupAdd(a1); if (lane == 0u) y_buf.v[(s0 + 1u) * p.M + row] = f32_to_bf16(r1); }
+    if (s_cnt > 2u) { float r2 = subgroupAdd(a2); if (lane == 0u) y_buf.v[(s0 + 2u) * p.M + row] = f32_to_bf16(r2); }
+    if (s_cnt > 3u) { float r3 = subgroupAdd(a3); if (lane == 0u) y_buf.v[(s0 + 3u) * p.M + row] = f32_to_bf16(r3); }
+    if (s_cnt > 4u) { float r4 = subgroupAdd(a4); if (lane == 0u) y_buf.v[(s0 + 4u) * p.M + row] = f32_to_bf16(r4); }
+    if (s_cnt > 5u) { float r5 = subgroupAdd(a5); if (lane == 0u) y_buf.v[(s0 + 5u) * p.M + row] = f32_to_bf16(r5); }
+    if (s_cnt > 6u) { float r6 = subgroupAdd(a6); if (lane == 0u) y_buf.v[(s0 + 6u) * p.M + row] = f32_to_bf16(r6); }
+    if (s_cnt > 7u) { float r7 = subgroupAdd(a7); if (lane == 0u) y_buf.v[(s0 + 7u) * p.M + row] = f32_to_bf16(r7); }
+}

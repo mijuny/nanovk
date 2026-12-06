@@ -1,0 +1,90 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA One-Time Pre-Fold of Target Affine4 LM Head with Markov hidden_out!
+// Dispatch: (4096, 1, 1) with local_size_x = 256 (grid-stride over vocab_size!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t lm_w_addr;    // uint32 [vocab, K/8]
+    uint64_t lm_s_addr;    // bf16 [vocab, K/64]
+    uint64_t lm_b_addr;    // bf16 [vocab, K/64]
+    uint64_t proj_t_addr;  // bf16 [rank=256, K] (transposed hidden_out.weight!)
+    uint64_t bias_addr;    // bf16 [K] (hidden_out.bias)
+    uint64_t fold_w_addr;  // bf16 [vocab, 256]
+    uint64_t fold_b_addr;  // f32  [vocab]
+    uint vocab_size;
+    uint K;                // 2304
+    uint group_size;       // 64
+} p;
+
+shared float s_lm_row[2304];
+shared float sg_b[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint words_per_row = p.K >> 3u;
+    uint groups_per_row = p.K / p.group_size;
+    uint words_per_group = p.group_size >> 3u;
+    uint v4_per_row = p.K >> 3u;
+
+    UintBufRO w_buf = UintBufRO(p.lm_w_addr);
+    U16BufRO s_buf = U16BufRO(p.lm_s_addr);
+    U16BufRO b_buf = U16BufRO(p.lm_b_addr);
+    Uvec4BufRO pt_v4 = Uvec4BufRO(p.proj_t_addr);
+    U16BufRO bias_buf = U16BufRO(p.bias_addr);
+    U16BufWO fw_out = U16BufWO(p.fold_w_addr);
+    F32BufWO fb_out = F32BufWO(p.fold_b_addr);
+
+    uint pt_base = tid * v4_per_row;
+
+    for (uint v = gl_WorkGroupID.x; v < p.vocab_size; v += gl_NumWorkGroups.x) {
+        uint w_base = v * words_per_row;
+        uint g_base = v * groups_per_row;
+
+        for (uint wi = tid; wi < words_per_row; wi += 256u) {
+            uint packed = w_buf.v[w_base + wi];
+            uint g = wi / words_per_group;
+            float sc = bf16_to_f32(s_buf.v[g_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_base + g]);
+            uint k0 = wi << 3u;
+            s_lm_row[k0 + 0u] = fma(float((packed >>  0u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 1u] = fma(float((packed >>  4u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 2u] = fma(float((packed >>  8u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 3u] = fma(float((packed >> 12u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 4u] = fma(float((packed >> 16u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 5u] = fma(float((packed >> 20u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 6u] = fma(float((packed >> 24u) & 0xFu), sc, bi);
+            s_lm_row[k0 + 7u] = fma(float((packed >> 28u) & 0xFu), sc, bi);
+        }
+        barrier();
+
+        float acc = 0.0;
+        for (uint vi = 0u; vi < v4_per_row; ++vi) {
+            uvec4 pv = pt_v4.v[pt_base + vi];
+            uint k0 = vi << 3u;
+            acc = fma(s_lm_row[k0 + 0u], uintBitsToFloat((pv.x & 0xFFFFu) << 16u), acc);
+            acc = fma(s_lm_row[k0 + 1u], uintBitsToFloat(pv.x & 0xFFFF0000u),      acc);
+            acc = fma(s_lm_row[k0 + 2u], uintBitsToFloat((pv.y & 0xFFFFu) << 16u), acc);
+            acc = fma(s_lm_row[k0 + 3u], uintBitsToFloat(pv.y & 0xFFFF0000u),      acc);
+            acc = fma(s_lm_row[k0 + 4u], uintBitsToFloat((pv.z & 0xFFFFu) << 16u), acc);
+            acc = fma(s_lm_row[k0 + 5u], uintBitsToFloat(pv.z & 0xFFFF0000u),      acc);
+            acc = fma(s_lm_row[k0 + 6u], uintBitsToFloat((pv.w & 0xFFFFu) << 16u), acc);
+            acc = fma(s_lm_row[k0 + 7u], uintBitsToFloat(pv.w & 0xFFFF0000u),      acc);
+        }
+        fw_out.v[v * 256u + tid] = f32_to_bf16(acc);
+
+        float b_part = 0.0;
+        for (uint k = tid; k < p.K; k += 256u) {
+            b_part = fma(s_lm_row[k], bf16_to_f32(bias_buf.v[k]), b_part);
+        }
+        float sg = subgroupAdd(b_part);
+        if (subgroupElect()) sg_b[gl_SubgroupID] = sg;
+        barrier();
+        if (tid == 0u) {
+            float bt = sg_b[0] + sg_b[1] + sg_b[2] + sg_b[3] + sg_b[4] + sg_b[5] + sg_b[6] + sg_b[7];
+            fb_out.v[v] = bt;
+        }
+        barrier();
+    }
+}

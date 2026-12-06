@@ -168,6 +168,16 @@ pub const WeightStore = struct {
         const key = std.fmt.bufPrint(&buf, fmt, args) catch return error.KeyTooLong;
         return self.require(key);
     }
+
+    pub fn hostPtr(self: *const WeightStore, t: TensorGpu) ![*]const u8 {
+        for (self.slabs.items) |slab| {
+            if (t.addr >= slab.addr and t.addr < slab.addr + slab.size) {
+                const off: usize = @intCast(t.addr - slab.addr);
+                return slab.mapped + off;
+            }
+        }
+        return error.MissingWeight;
+    }
 };
 
 fn readAllFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

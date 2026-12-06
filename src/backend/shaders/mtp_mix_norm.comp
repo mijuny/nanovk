@@ -1,0 +1,68 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling2 MTP _mix_rmsnorm over 4 target residual taps!
+// taps_addr layout: bf16 [4, tap_S, dim] (tap t at t * tap_S * dim + (row_offset + s) * dim + i)
+// Computes mixed = sum_{t=0..3} alpha[t] * f32(tap[t]), then RMSNorm * norm_w -> bf16 (or f32).
+// Dispatch: (S, 1, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t taps_addr;    // bf16 [4, tap_S, dim]
+    uint64_t norm_w_addr;  // bf16 [dim]
+    uint64_t out_bf16;     // bf16 [S, dim] (optional, 0 to skip)
+    uint64_t out_f32;      // f32  [S, dim] (optional, 0 to skip)
+    float a0;
+    float a1;
+    float a2;
+    float a3;
+    uint dim;              // 2304
+    uint tap_S;            // stride of taps batch
+    uint row_offset;       // starting row inside tap_S (e.g. 0 for observe, keep-1 for stage_f_rnn)
+    float eps;             // 1e-6
+} p;
+
+shared float s_mixed[2304];
+shared float sg_sums[8];
+shared float s_inv_rms;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint tap_stride = p.tap_S * p.dim;
+    uint row_off = (p.row_offset + s) * p.dim;
+
+    U16BufRO taps = U16BufRO(p.taps_addr);
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float m = p.a0 * bf16_to_f32(taps.v[0u * tap_stride + row_off + i])
+                + p.a1 * bf16_to_f32(taps.v[1u * tap_stride + row_off + i])
+                + p.a2 * bf16_to_f32(taps.v[2u * tap_stride + row_off + i])
+                + p.a3 * bf16_to_f32(taps.v[3u * tap_stride + row_off + i]);
+        s_mixed[i] = m;
+        sum_sq += m * m;
+    }
+
+    float sg = subgroupAdd(sum_sq);
+    if (subgroupElect()) sg_sums[gl_SubgroupID] = sg;
+    barrier();
+
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint j = 0u; j < 8u; ++j) tot += sg_sums[j];
+        s_inv_rms = inversesqrt(tot / float(p.dim) + p.eps);
+    }
+    barrier();
+
+    float inv_r = s_inv_rms;
+    U16BufRO nw = U16BufRO(p.norm_w_addr);
+    uint out_off = s * p.dim;
+    bool w_bf16 = (p.out_bf16 != 0ul);
+    bool w_f32 = (p.out_f32 != 0ul);
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float y = (s_mixed[i] * inv_r) * bf16_to_f32(nw.v[i]);
+        if (w_bf16) U16BufWO(p.out_bf16).v[out_off + i] = f32_to_bf16(y);
+        if (w_f32) F32BufWO(p.out_f32).v[out_off + i] = y;
+    }
+}

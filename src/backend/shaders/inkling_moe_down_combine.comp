@@ -1,23 +1,23 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Inkling MoE Down Projection (2-phase: ALL 8 experts in parallel -> 576 WGs! -> tiny weighted combine!)
+// Pure-BDA Inkling MoE Down Projection (supports S = 1..8 via gl_WorkGroupID.z!)
 // NVFP4 fast path adapted from mlx-omarchy's gather_qmm_nvfp4_lanes.comp (MIT, Joshua Warren / mlx-omarchy contributors).
 // phase=0:
-//   mode=0 (NVFP4): dispatch (ceil(M / 32), top_k, 1) = (72, 8, 1) = 576 WGs! -> writes tmp_bf16[top_k, M] (36 KB in SLC!)
-//   mode=1 (MXFP8): dispatch (ceil(M / 8),  top_k, 1) = (288, 8, 1) -> writes tmp_bf16[top_k, M]
+//   mode=0 (NVFP4): dispatch (ceil(M / 32), top_k, S) -> writes tmp_bf16[S, top_k, M]
+//   mode=1 (MXFP8): dispatch (ceil(M / 8),  top_k, S) -> writes tmp_bf16[S, top_k, M]
 // phase=1:
-//   dispatch (ceil(M / 256), 1, 1) = (9, 1, 1) -> weighted combine tmp_bf16[8, M] * rw[8] -> out_bf16[M]
+//   dispatch (ceil(M / 256), S, 1) -> weighted combine tmp_bf16[S, top_k, M] * rw[S, top_k] -> out_bf16[S, M]
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t mid_addr;     // phase 0: bf16 [8, K]; phase 1: tmp_bf16 [8, M]
+    uint64_t mid_addr;     // phase 0: bf16 [S, top_k, K]; phase 1: tmp_bf16 [S, top_k, M]
     uint64_t w_addr;       // u32 [128, M, words_per_row]
     uint64_t s_addr;       // u8  [128, M, groups_per_row]
     uint64_t gs_addr;      // f32 [128] (global_scale for NVFP4, 0 for MXFP8)
-    uint64_t idx_addr;     // u32 [8]
-    uint64_t rw_addr;      // f32 [8] (routing weights)
-    uint64_t out_addr;     // phase 0: tmp_bf16 [8, M]; phase 1: out_bf16 [M]
+    uint64_t idx_addr;     // u32 [S, top_k]
+    uint64_t rw_addr;      // f32 [S, top_k]
+    uint64_t out_addr;     // phase 0: tmp_bf16 [S, top_k, M]; phase 1: out_bf16 [S, M]
     uint M;                // 2304
     uint K;                // 1152
     uint top_k;            // 8
@@ -66,14 +66,16 @@ void main() {
     if ((p.mode & 2u) != 0u) {
         // Phase 1: weighted combine across top_k experts
         uint m = gl_GlobalInvocationID.x;
+        uint s = gl_WorkGroupID.y;
         if (m >= p.M) return;
         U16BufRO tmp = U16BufRO(p.mid_addr);
         F32BufRO rw = F32BufRO(p.rw_addr);
         float acc = 0.0;
+        uint base_sk = s * p.top_k;
         for (uint k = 0u; k < p.top_k; ++k) {
-            acc = fma(bf16_to_f32(tmp.v[k * p.M + m]), rw.v[k], acc);
+            acc = fma(bf16_to_f32(tmp.v[(base_sk + k) * p.M + m]), rw.v[base_sk + k], acc);
         }
-        U16BufWO(p.out_addr).v[m] = f32_to_bf16(acc);
+        U16BufWO(p.out_addr).v[s * p.M + m] = f32_to_bf16(acc);
         return;
     }
 
@@ -81,18 +83,19 @@ void main() {
     uint sg_in_wg = lid >> 5u;
     uint lane = lid & 31u;
     uint k_slot = gl_WorkGroupID.y;
-    uint expert = UintBufRO(p.idx_addr).v[k_slot];
+    uint s = gl_WorkGroupID.z;
+    uint sk = s * p.top_k + k_slot;
+    uint expert = UintBufRO(p.idx_addr).v[sk];
 
     if ((p.mode & 1u) == 0u) {
-        // Phase 0 NVFP4: 576 WGs across all 8 experts in parallel!
         uint row_in_sg = lane >> 3u;
         uint lane_r = lane & 7u;
         uint m = gl_WorkGroupID.x * 32u + sg_in_wg * 4u + row_in_sg;
         uint m_r = min(m, p.M - 1u);
 
-        uint half_groups = p.K >> 4u;     // 72 uvec2s/row
-        uint s_words_per_row = p.K >> 6u; // 18 u32s/row
-        uint x_v4_stride = p.K >> 3u;     // 144 uvec4s/expert
+        uint half_groups = p.K >> 4u;
+        uint s_words_per_row = p.K >> 6u;
+        uint x_v4_stride = p.K >> 3u;
         uint s_shift = (lane_r & 3u) << 3u;
 
         Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
@@ -102,7 +105,7 @@ void main() {
         uint row_id = expert * p.M + m_r;
         uint wp = row_id * half_groups + lane_r;
         uint sw = row_id * s_words_per_row + (lane_r >> 2u);
-        uint xp = k_slot * x_v4_stride + (lane_r << 1u);
+        uint xp = sk * x_v4_stride + (lane_r << 1u);
 
         float acc = 0.0;
         for (uint h = lane_r; h < half_groups; h += 8u) {
@@ -132,10 +135,9 @@ void main() {
         acc += subgroupShuffleXor(acc, 1u);
         if (lane_r == 0u && m < p.M) {
             float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
-            U16BufWO(p.out_addr).v[k_slot * p.M + m] = f32_to_bf16(acc * gs);
+            U16BufWO(p.out_addr).v[sk * p.M + m] = f32_to_bf16(acc * gs);
         }
     } else {
-        // Phase 0 MXFP8
         uint m = gl_WorkGroupID.x * 8u + sg_in_wg;
         if (m >= p.M) return;
         U16BufRO mid_buf = U16BufRO(p.mid_addr);
@@ -144,7 +146,7 @@ void main() {
         uint wpr = p.K >> 2u;
         uint gpr = p.K >> 5u;
         uint row = expert * p.M + m;
-        uint x_base = k_slot * p.K;
+        uint x_base = sk * p.K;
         uint w_base = row * wpr;
         uint s_base = row * gpr;
         float acc = 0.0;
@@ -160,7 +162,7 @@ void main() {
         }
         float sum = subgroupAdd(acc);
         if (lane == 0u) {
-            U16BufWO(p.out_addr).v[k_slot * p.M + m] = f32_to_bf16(sum);
+            U16BufWO(p.out_addr).v[sk * p.M + m] = f32_to_bf16(sum);
         }
     }
 }

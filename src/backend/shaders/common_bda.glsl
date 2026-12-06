@@ -14,6 +14,14 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uv
     uvec4 v[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4BufWO {
+    uvec4 v[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64BufRO {
+    uint64_t v[];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2BufRO {
     uvec2 v[];
 };

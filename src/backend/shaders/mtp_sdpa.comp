@@ -1,0 +1,134 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling2 MTP Causal/Sliding GQA SDPA (8-subgroup Split-K FlashDecoding!)
+// Attends to committed context ring [ctx_start .. ctx_end-1] (filtered by window if local) + block rows [0 .. s]!
+// Dispatch: (24, S, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, 24, 128]
+    uint64_t k_ctx_addr;     // bf16 [8, ctx_cap, 128]
+    uint64_t v_ctx_addr;     // bf16 [8, ctx_cap, 128]
+    uint64_t k_blk_addr;     // bf16 [8, blk_cap, 128]
+    uint64_t v_blk_addr;     // bf16 [8, blk_cap, 128]
+    uint64_t out_addr;       // bf16 [S, 24, 128]
+    uint anchor_pos;         // position of block row 0
+    uint ctx_start;          // oldest valid position in ctx ring
+    uint ctx_end;            // one-past-newest valid position in ctx ring (== total committed count)
+    uint ctx_cap;            // 1024
+    uint blk_cap;            // 8
+    uint window;             // 1024 for local layers (0, 2), 0 for global layer (1)
+    float scale;             // 1.0 / sqrt(128)
+} p;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_a[8][128];
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint kv_h = hq / 3u;
+    uint my_pos = p.anchor_pos + s;
+
+    uint q_base = s * 3072u + hq * 128u;
+    U16BufRO q_buf = U16BufRO(p.q_addr);
+    float q0 = bf16_to_f32(q_buf.v[q_base + lane +  0u]);
+    float q1 = bf16_to_f32(q_buf.v[q_base + lane + 32u]);
+    float q2 = bf16_to_f32(q_buf.v[q_base + lane + 64u]);
+    float q3 = bf16_to_f32(q_buf.v[q_base + lane + 96u]);
+
+    U16BufRO k_ctx = U16BufRO(p.k_ctx_addr);
+    U16BufRO v_ctx = U16BufRO(p.v_ctx_addr);
+    U16BufRO k_blk = U16BufRO(p.k_blk_addr);
+    U16BufRO v_blk = U16BufRO(p.v_blk_addr);
+
+    uint ctx_kv_base = kv_h * p.ctx_cap * 128u;
+    uint blk_kv_base = kv_h * p.blk_cap * 128u;
+
+    // Effective context range visible to my_pos
+    uint eff_start = p.ctx_start;
+    if (p.window > 0u && my_pos >= p.window) {
+        uint win_lo = my_pos - p.window + 1u;
+        if (win_lo > eff_start) eff_start = win_lo;
+    }
+    uint ctx_count = (p.ctx_end > eff_start) ? (p.ctx_end - eff_start) : 0u;
+    uint blk_count = s + 1u;
+    uint total_keys = ctx_count + blk_count;
+
+    float m = -1e30;
+    float l = 0.0;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    for (uint idx = sg; idx < total_keys; idx += 8u) {
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if (idx < ctx_count) {
+            uint kp = eff_start + idx;
+            uint slot = kp % p.ctx_cap;
+            uint off = ctx_kv_base + slot * 128u + lane;
+            k0 = bf16_to_f32(k_ctx.v[off +  0u]);
+            k1 = bf16_to_f32(k_ctx.v[off + 32u]);
+            k2 = bf16_to_f32(k_ctx.v[off + 64u]);
+            k3 = bf16_to_f32(k_ctx.v[off + 96u]);
+            v0 = bf16_to_f32(v_ctx.v[off +  0u]);
+            v1 = bf16_to_f32(v_ctx.v[off + 32u]);
+            v2 = bf16_to_f32(v_ctx.v[off + 64u]);
+            v3 = bf16_to_f32(v_ctx.v[off + 96u]);
+        } else {
+            uint bs = idx - ctx_count;
+            uint off = blk_kv_base + bs * 128u + lane;
+            k0 = bf16_to_f32(k_blk.v[off +  0u]);
+            k1 = bf16_to_f32(k_blk.v[off + 32u]);
+            k2 = bf16_to_f32(k_blk.v[off + 64u]);
+            k3 = bf16_to_f32(k_blk.v[off + 96u]);
+            v0 = bf16_to_f32(v_blk.v[off +  0u]);
+            v1 = bf16_to_f32(v_blk.v[off + 32u]);
+            v2 = bf16_to_f32(v_blk.v[off + 64u]);
+            v3 = bf16_to_f32(v_blk.v[off + 96u]);
+        }
+
+        float dot_qk = subgroupAdd(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        float score = dot_qk * p.scale;
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float beta = exp(score - m_new);
+
+        a0 = fma(a0, alpha, beta * v0);
+        a1 = fma(a1, alpha, beta * v1);
+        a2 = fma(a2, alpha, beta * v2);
+        a3 = fma(a3, alpha, beta * v3);
+        l = fma(l, alpha, beta);
+        m = m_new;
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m;
+        s_l[sg] = l;
+    }
+    s_a[sg][lane +  0u] = a0;
+    s_a[sg][lane + 32u] = a1;
+    s_a[sg][lane + 64u] = a2;
+    s_a[sg][lane + 96u] = a3;
+    barrier();
+
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 128u) {
+        float m_max = s_m[0];
+        for (uint k = 1u; k < 8u; ++k) m_max = max(m_max, s_m[k]);
+        float l_tot = 0.0;
+        float v_tot = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            float ls = s_l[k];
+            if (ls > 0.0) {
+                float w = exp(s_m[k] - m_max);
+                l_tot = fma(ls, w, l_tot);
+                v_tot = fma(s_a[k][tid], w, v_tot);
+            }
+        }
+        U16BufWO(p.out_addr).v[q_base + tid] = f32_to_bf16(v_tot / l_tot);
+    }
+}

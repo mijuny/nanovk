@@ -1,0 +1,63 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA 1-Workgroup Expert Coalescer for Batched MoE (S = 2..8, top_k = 8, num_experts <= 128)!
+// Groups duplicate (s, k) routing slots hitting the same expert into tiles of up to 4 tokens
+// so batched NVFP4 MoE loads each unique expert's weights ONCE instead of up to 8x!
+// Each output tile is ONE 16-byte uvec4: (expert_id, cnt in 1..4, packed_4x_u8_sk_slots, 0).
+// Dispatch: (1, 1, 1) with local_size_x = 128
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t idx_addr;    // u32 [S * top_k]
+    uint64_t tiles_addr;  // uvec4 [S * top_k]
+    uint64_t count_addr;  // u32 [1] (number of active tiles written)
+    uint total_slots;     // S * top_k (<= 64)
+    uint num_experts;     // 128
+} p;
+
+shared uint s_idx[64];
+shared uint s_total_tiles;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < p.total_slots) {
+        s_idx[tid] = UintBufRO(p.idx_addr).v[tid];
+    }
+    if (tid == 0u) {
+        s_total_tiles = 0u;
+    }
+    barrier();
+
+    if (tid < p.num_experts) {
+        uint cnt = 0u;
+        uint pack0 = 0u;
+        uint pack1 = 0u;
+        for (uint sk = 0u; sk < p.total_slots; ++sk) {
+            if (s_idx[sk] == tid) {
+                if (cnt < 4u) {
+                    pack0 |= (sk << (cnt * 8u));
+                } else if (cnt < 8u) {
+                    pack1 |= (sk << ((cnt - 4u) * 8u));
+                }
+                cnt += 1u;
+            }
+        }
+        if (cnt > 0u) {
+            uint n_tiles = (cnt > 4u) ? 2u : 1u;
+            uint base_u = atomicAdd(s_total_tiles, n_tiles);
+            Uvec4BufWO out_t = Uvec4BufWO(p.tiles_addr);
+            if (cnt <= 4u) {
+                out_t.v[base_u] = uvec4(tid, cnt, pack0, 0u);
+            } else {
+                out_t.v[base_u] = uvec4(tid, 4u, pack0, 0u);
+                out_t.v[base_u + 1u] = uvec4(tid, cnt - 4u, pack1, 0u);
+            }
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        UintBufWO(p.count_addr).v[0] = s_total_tiles;
+    }
+}

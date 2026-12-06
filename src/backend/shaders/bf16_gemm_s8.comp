@@ -1,0 +1,108 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Dense BF16 GEMM (weight-reusing 8-row scalar-register tile, ZERO local arrays!)
+// Y[S, M] = X[S, K] @ W[M, K]^T (+ optional residual_bf16[S, M] + optional bias_bf16[M])
+// 128 threads = 4 subgroups = 4 output rows per workgroup; uvec4 (8 bf16) vectorized loads.
+// Dispatch: (ceil(M / 4), ceil(S / 8), 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;     // bf16 [S, K]
+    uint64_t w_addr;     // bf16 [M, K]
+    uint64_t y_addr;     // bf16 [S, M] (or f32 [S, M] if (flags & 1) != 0)
+    uint64_t add_addr;   // optional bf16 [S, M] residual (if flags & 2: f32 [M] or bf16 [M] bias broadcast across S!)
+    uint64_t bias_addr;  // optional bf16 [M] bias (added to every row s)
+    uint M;
+    uint K;
+    uint S;
+    uint flags;          // bit 0: write f32 output; bit 1: add_addr is broadcast f32[M] (e.g. f_term) instead of bf16[S,M]
+} p;
+
+#define BF16_DOT_ROW(ROW_IDX, ACC_VAR) { \
+    uvec4 xv = x_v4.v[(ROW_IDX) * v4_per_row + vi]; \
+    float d = 0.0; \
+    d = fma(uintBitsToFloat((xv.x & 0xFFFFu) << 16u), w0, d); \
+    d = fma(uintBitsToFloat(xv.x & 0xFFFF0000u),      w1, d); \
+    d = fma(uintBitsToFloat((xv.y & 0xFFFFu) << 16u), w2, d); \
+    d = fma(uintBitsToFloat(xv.y & 0xFFFF0000u),      w3, d); \
+    d = fma(uintBitsToFloat((xv.z & 0xFFFFu) << 16u), w4, d); \
+    d = fma(uintBitsToFloat(xv.z & 0xFFFF0000u),      w5, d); \
+    d = fma(uintBitsToFloat((xv.w & 0xFFFFu) << 16u), w6, d); \
+    d = fma(uintBitsToFloat(xv.w & 0xFFFF0000u),      w7, d); \
+    ACC_VAR += d; \
+}
+
+#define STORE_ROW(LOCAL_S, ACC_VAR) { \
+    float rs = subgroupAdd(ACC_VAR); \
+    if (lane == 0u) { \
+        uint g_s = s0 + (LOCAL_S); \
+        float val = rs; \
+        if (has_bias) val += bias_v; \
+        if (has_add) { \
+            if (add_is_bcast_f32) { \
+                val += F32BufRO(p.add_addr).v[row]; \
+            } else { \
+                val += bf16_to_f32(U16BufRO(p.add_addr).v[g_s * p.M + row]); \
+            } \
+        } \
+        if (out_f32) { \
+            F32BufWO(p.y_addr).v[g_s * p.M + row] = val; \
+        } else { \
+            U16BufWO(p.y_addr).v[g_s * p.M + row] = f32_to_bf16(val); \
+        } \
+    } \
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint s0 = gl_WorkGroupID.y * 8u;
+    if (row >= p.M || s0 >= p.S) return;
+    uint s_cnt = min(8u, p.S - s0);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint v4_per_row = p.K >> 3u;
+    uint w_base = row * v4_per_row;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+        uvec4 wv = w_v4.v[w_base + vi];
+        float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
+        float w4 = uintBitsToFloat((wv.z & 0xFFFFu) << 16u);
+        float w5 = uintBitsToFloat(wv.z & 0xFFFF0000u);
+        float w6 = uintBitsToFloat((wv.w & 0xFFFFu) << 16u);
+        float w7 = uintBitsToFloat(wv.w & 0xFFFF0000u);
+
+        BF16_DOT_ROW(s0 + 0u, a0)
+        if (s_cnt > 1u) { BF16_DOT_ROW(s0 + 1u, a1) }
+        if (s_cnt > 2u) { BF16_DOT_ROW(s0 + 2u, a2) }
+        if (s_cnt > 3u) { BF16_DOT_ROW(s0 + 3u, a3) }
+        if (s_cnt > 4u) { BF16_DOT_ROW(s0 + 4u, a4) }
+        if (s_cnt > 5u) { BF16_DOT_ROW(s0 + 5u, a5) }
+        if (s_cnt > 6u) { BF16_DOT_ROW(s0 + 6u, a6) }
+        if (s_cnt > 7u) { BF16_DOT_ROW(s0 + 7u, a7) }
+    }
+
+    bool out_f32 = (p.flags & 1u) != 0u;
+    bool add_is_bcast_f32 = (p.flags & 2u) != 0u;
+    bool has_add = (p.add_addr != 0ul);
+    bool has_bias = (p.bias_addr != 0ul);
+    float bias_v = (lane == 0u && has_bias) ? bf16_to_f32(U16BufRO(p.bias_addr).v[row]) : 0.0;
+
+    STORE_ROW(0u, a0)
+    if (s_cnt > 1u) { STORE_ROW(1u, a1) }
+    if (s_cnt > 2u) { STORE_ROW(2u, a2) }
+    if (s_cnt > 3u) { STORE_ROW(3u, a3) }
+    if (s_cnt > 4u) { STORE_ROW(4u, a4) }
+    if (s_cnt > 5u) { STORE_ROW(5u, a5) }
+    if (s_cnt > 6u) { STORE_ROW(6u, a6) }
+    if (s_cnt > 7u) { STORE_ROW(7u, a7) }
+}
