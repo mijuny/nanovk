@@ -1,0 +1,563 @@
+const std = @import("std");
+pub const vk = @cImport({
+    @cInclude("vulkan/vulkan.h");
+});
+
+pub const VkError = error{
+    VkCallFailed,
+    NoPhysicalDevice,
+    NoComputeQueue,
+    NoSuitableMemoryType,
+    MissingBufferDeviceAddress,
+};
+
+fn vkCheck(res: vk.VkResult) VkError!void {
+    if (res != vk.VK_SUCCESS) {
+        std.debug.print("Vulkan error: VkResult = {d}\n", .{res});
+        return VkError.VkCallFailed;
+    }
+}
+
+pub const GpuBuf = struct {
+    buffer: vk.VkBuffer,
+    memory: vk.VkDeviceMemory,
+    size: u64,
+    addr: u64,
+    mapped: [*]u8,
+
+    pub fn slice(self: GpuBuf) []u8 {
+        return self.mapped[0..@intCast(self.size)];
+    }
+
+    pub fn asSlice(self: GpuBuf, comptime T: type) []T {
+        const count: usize = @intCast(self.size / @sizeOf(T));
+        const ptr: [*]T = @ptrCast(@alignCast(self.mapped));
+        return ptr[0..count];
+    }
+};
+
+pub const ComputePipeline = struct {
+    layout: vk.VkPipelineLayout,
+    pipeline: vk.VkPipeline,
+    push_size: u32,
+};
+
+pub const DeviceInfo = struct {
+    name: [vk.VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
+    name_len: usize,
+    driver_version: u32,
+    api_version: u32,
+    max_storage_buffer_range: u32,
+    max_push_constants_size: u32,
+    max_shared_memory_size: u32,
+    subgroup_size: u32,
+    timestamp_period_ns: f32,
+    heap0_bytes: u64,
+    has_bda: bool,
+    has_fp16: bool,
+    has_int8: bool,
+    has_storage_16bit: bool,
+    has_storage_8bit: bool,
+
+    pub fn nameSlice(self: *const DeviceInfo) []const u8 {
+        return self.name[0..self.name_len];
+    }
+};
+
+pub const VkCtx = struct {
+    instance: vk.VkInstance,
+    phys: vk.VkPhysicalDevice,
+    device: vk.VkDevice,
+    queue: vk.VkQueue,
+    queue_family: u32,
+    cmd_pool: vk.VkCommandPool,
+    cmd_buf: vk.VkCommandBuffer,
+    fence: vk.VkFence,
+    query_pool: vk.VkQueryPool,
+    mem_props: vk.VkPhysicalDeviceMemoryProperties,
+    info: DeviceInfo,
+
+    pub fn init() !VkCtx {
+        const app_info = vk.VkApplicationInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pNext = null,
+            .pApplicationName = "omarchy-nano",
+            .applicationVersion = vk.VK_MAKE_VERSION(0, 1, 0),
+            .pEngineName = "omarchy-nano",
+            .engineVersion = vk.VK_MAKE_VERSION(0, 1, 0),
+            .apiVersion = vk.VK_API_VERSION_1_3,
+        };
+
+        const inst_ci = vk.VkInstanceCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .pApplicationInfo = &app_info,
+            .enabledLayerCount = 0,
+            .ppEnabledLayerNames = null,
+            .enabledExtensionCount = 0,
+            .ppEnabledExtensionNames = null,
+        };
+
+        var instance: vk.VkInstance = null;
+        try vkCheck(vk.vkCreateInstance(&inst_ci, null, &instance));
+        errdefer vk.vkDestroyInstance(instance, null);
+
+        var dev_count: u32 = 0;
+        try vkCheck(vk.vkEnumeratePhysicalDevices(instance, &dev_count, null));
+        if (dev_count == 0) return VkError.NoPhysicalDevice;
+
+        var devs: [16]vk.VkPhysicalDevice = undefined;
+        const n_devs = @min(dev_count, 16);
+        var count_inout: u32 = n_devs;
+        try vkCheck(vk.vkEnumeratePhysicalDevices(instance, &count_inout, &devs));
+
+        // Prefer first non-CPU (integrated/discrete) device
+        var phys: vk.VkPhysicalDevice = devs[0];
+        for (devs[0..count_inout]) |d| {
+            var p: vk.VkPhysicalDeviceProperties = undefined;
+            vk.vkGetPhysicalDeviceProperties(d, &p);
+            if (p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU or
+                p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+            {
+                phys = d;
+                break;
+            }
+        }
+
+        // Query properties + subgroup properties
+        var subgroup_props = std.mem.zeroes(vk.VkPhysicalDeviceSubgroupProperties);
+        subgroup_props.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+
+        var props2 = std.mem.zeroes(vk.VkPhysicalDeviceProperties2);
+        props2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &subgroup_props;
+        vk.vkGetPhysicalDeviceProperties2(phys, &props2);
+
+        // Query Vulkan 1.1 / 1.2 / 1.3 features
+        var f13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
+        f13.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+        var f12 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan12Features);
+        f12.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        f12.pNext = &f13;
+
+        var f11 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan11Features);
+        f11.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        f11.pNext = &f12;
+
+        var f2 = std.mem.zeroes(vk.VkPhysicalDeviceFeatures2);
+        f2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f11;
+        vk.vkGetPhysicalDeviceFeatures2(phys, &f2);
+
+        if (f12.bufferDeviceAddress != vk.VK_TRUE) {
+            return VkError.MissingBufferDeviceAddress;
+        }
+
+        var mem_props: vk.VkPhysicalDeviceMemoryProperties = undefined;
+        vk.vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+
+        // Find compute queue family
+        var qf_count: u32 = 0;
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, null);
+        var qfs: [16]vk.VkQueueFamilyProperties = undefined;
+        const n_qf = @min(qf_count, 16);
+        var qf_inout: u32 = n_qf;
+        vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_inout, &qfs);
+
+        var queue_family: ?u32 = null;
+        for (qfs[0..qf_inout], 0..) |qf, idx| {
+            if ((qf.queueFlags & vk.VK_QUEUE_COMPUTE_BIT) != 0) {
+                queue_family = @intCast(idx);
+                break;
+            }
+        }
+        const qf_idx = queue_family orelse return VkError.NoComputeQueue;
+
+        // Enable exact required Vulkan 1.1 + 1.2 + 1.3 compute/BDA features
+        var en13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
+        en13.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        en13.synchronization2 = f13.synchronization2;
+        en13.maintenance4 = f13.maintenance4;
+
+        var en12 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan12Features);
+        en12.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        en12.pNext = &en13;
+        en12.bufferDeviceAddress = vk.VK_TRUE;
+        en12.timelineSemaphore = f12.timelineSemaphore;
+        en12.shaderFloat16 = f12.shaderFloat16;
+        en12.shaderInt8 = f12.shaderInt8;
+        en12.storageBuffer8BitAccess = f12.storageBuffer8BitAccess;
+        en12.uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess;
+
+        var en11 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan11Features);
+        en11.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        en11.pNext = &en12;
+        en11.storageBuffer16BitAccess = f11.storageBuffer16BitAccess;
+        en11.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
+
+        var en_core = std.mem.zeroes(vk.VkPhysicalDeviceFeatures);
+        en_core.shaderInt64 = f2.features.shaderInt64;
+        en_core.shaderInt16 = f2.features.shaderInt16;
+
+        const q_prio: f32 = 1.0;
+        const q_ci = vk.VkDeviceQueueCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .queueFamilyIndex = qf_idx,
+            .queueCount = 1,
+            .pQueuePriorities = &q_prio,
+        };
+
+        const dev_ci = vk.VkDeviceCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .pNext = &en11,
+            .flags = 0,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &q_ci,
+            .enabledLayerCount = 0,
+            .ppEnabledLayerNames = null,
+            .enabledExtensionCount = 0,
+            .ppEnabledExtensionNames = null,
+            .pEnabledFeatures = &en_core,
+        };
+
+        var device: vk.VkDevice = null;
+        try vkCheck(vk.vkCreateDevice(phys, &dev_ci, null, &device));
+        errdefer vk.vkDestroyDevice(device, null);
+
+        var queue: vk.VkQueue = null;
+        vk.vkGetDeviceQueue(device, qf_idx, 0, &queue);
+
+        const pool_ci = vk.VkCommandPoolCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .pNext = null,
+            .flags = vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = qf_idx,
+        };
+        var cmd_pool: vk.VkCommandPool = null;
+        try vkCheck(vk.vkCreateCommandPool(device, &pool_ci, null, &cmd_pool));
+        errdefer vk.vkDestroyCommandPool(device, cmd_pool, null);
+
+        const cb_ai = vk.VkCommandBufferAllocateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .pNext = null,
+            .commandPool = cmd_pool,
+            .level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        var cmd_buf: vk.VkCommandBuffer = null;
+        try vkCheck(vk.vkAllocateCommandBuffers(device, &cb_ai, &cmd_buf));
+
+        const fence_ci = vk.VkFenceCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+        };
+        var fence: vk.VkFence = null;
+        try vkCheck(vk.vkCreateFence(device, &fence_ci, null, &fence));
+        errdefer vk.vkDestroyFence(device, fence, null);
+
+        const qp_ci = vk.VkQueryPoolCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .queryType = vk.VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 2,
+            .pipelineStatistics = 0,
+        };
+        var query_pool: vk.VkQueryPool = null;
+        try vkCheck(vk.vkCreateQueryPool(device, &qp_ci, null, &query_pool));
+        errdefer vk.vkDestroyQueryPool(device, query_pool, null);
+
+        var info = DeviceInfo{
+            .name = undefined,
+            .name_len = 0,
+            .driver_version = props2.properties.driverVersion,
+            .api_version = props2.properties.apiVersion,
+            .max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange,
+            .max_push_constants_size = props2.properties.limits.maxPushConstantsSize,
+            .max_shared_memory_size = props2.properties.limits.maxComputeSharedMemorySize,
+            .subgroup_size = subgroup_props.subgroupSize,
+            .timestamp_period_ns = props2.properties.limits.timestampPeriod,
+            .heap0_bytes = if (mem_props.memoryHeapCount > 0) mem_props.memoryHeaps[0].size else 0,
+            .has_bda = f12.bufferDeviceAddress == vk.VK_TRUE,
+            .has_fp16 = f12.shaderFloat16 == vk.VK_TRUE,
+            .has_int8 = f12.shaderInt8 == vk.VK_TRUE,
+            .has_storage_16bit = f11.storageBuffer16BitAccess == vk.VK_TRUE,
+            .has_storage_8bit = f12.storageBuffer8BitAccess == vk.VK_TRUE,
+        };
+        for (props2.properties.deviceName, 0..) |ch, i| {
+            info.name[i] = @bitCast(ch);
+            if (ch == 0) {
+                info.name_len = i;
+                break;
+            }
+        }
+
+        return VkCtx{
+            .instance = instance,
+            .phys = phys,
+            .device = device,
+            .queue = queue,
+            .queue_family = qf_idx,
+            .cmd_pool = cmd_pool,
+            .cmd_buf = cmd_buf,
+            .fence = fence,
+            .query_pool = query_pool,
+            .mem_props = mem_props,
+            .info = info,
+        };
+    }
+
+    pub fn deinit(self: *VkCtx) void {
+        _ = vk.vkDeviceWaitIdle(self.device);
+        vk.vkDestroyQueryPool(self.device, self.query_pool, null);
+        vk.vkDestroyFence(self.device, self.fence, null);
+        vk.vkDestroyCommandPool(self.device, self.cmd_pool, null);
+        vk.vkDestroyDevice(self.device, null);
+        vk.vkDestroyInstance(self.instance, null);
+    }
+
+    fn findUmaMemoryType(self: *const VkCtx, type_bits: u32) VkError!u32 {
+        const preferred = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const fallback = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        for (0..self.mem_props.memoryTypeCount) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & preferred) == preferred) {
+                return @intCast(i);
+            }
+        }
+        for (0..self.mem_props.memoryTypeCount) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & fallback) == fallback) {
+                return @intCast(i);
+            }
+        }
+        return VkError.NoSuitableMemoryType;
+    }
+
+    pub fn allocBuf(self: *const VkCtx, size: u64) !GpuBuf {
+        const alloc_size = @max(size, 16);
+        const buf_ci = vk.VkBufferCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .size = alloc_size,
+            .usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = null,
+        };
+        var buffer: vk.VkBuffer = null;
+        try vkCheck(vk.vkCreateBuffer(self.device, &buf_ci, null, &buffer));
+        errdefer vk.vkDestroyBuffer(self.device, buffer, null);
+
+        var req: vk.VkMemoryRequirements = undefined;
+        vk.vkGetBufferMemoryRequirements(self.device, buffer, &req);
+
+        const mem_type = try self.findUmaMemoryType(req.memoryTypeBits);
+        var alloc_flags = vk.VkMemoryAllocateFlagsInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .pNext = null,
+            .flags = vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            .deviceMask = 0,
+        };
+        const mem_ai = vk.VkMemoryAllocateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &alloc_flags,
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type,
+        };
+        var memory: vk.VkDeviceMemory = null;
+        try vkCheck(vk.vkAllocateMemory(self.device, &mem_ai, null, &memory));
+        errdefer vk.vkFreeMemory(self.device, memory, null);
+
+        try vkCheck(vk.vkBindBufferMemory(self.device, buffer, memory, 0));
+
+        var raw_ptr: ?*anyopaque = null;
+        try vkCheck(vk.vkMapMemory(self.device, memory, 0, alloc_size, 0, &raw_ptr));
+
+        const addr_info = vk.VkBufferDeviceAddressInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .pNext = null,
+            .buffer = buffer,
+        };
+        const addr = vk.vkGetBufferDeviceAddress(self.device, &addr_info);
+
+        return GpuBuf{
+            .buffer = buffer,
+            .memory = memory,
+            .size = alloc_size,
+            .addr = addr,
+            .mapped = @ptrCast(raw_ptr.?),
+        };
+    }
+
+    pub fn freeBuf(self: *const VkCtx, buf: GpuBuf) void {
+        vk.vkUnmapMemory(self.device, buf.memory);
+        vk.vkDestroyBuffer(self.device, buf.buffer, null);
+        vk.vkFreeMemory(self.device, buf.memory, null);
+    }
+
+    pub fn createPipeline(self: *const VkCtx, spv_bytes: []const u8, push_size: u32) !ComputePipeline {
+        const mod_ci = vk.VkShaderModuleCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .codeSize = spv_bytes.len,
+            .pCode = @ptrCast(@alignCast(spv_bytes.ptr)),
+        };
+        var shader_mod: vk.VkShaderModule = null;
+        try vkCheck(vk.vkCreateShaderModule(self.device, &mod_ci, null, &shader_mod));
+        defer vk.vkDestroyShaderModule(self.device, shader_mod, null);
+
+        const pc_range = vk.VkPushConstantRange{
+            .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT,
+            .offset = 0,
+            .size = push_size,
+        };
+        const layout_ci = vk.VkPipelineLayoutCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .setLayoutCount = 0,
+            .pSetLayouts = null,
+            .pushConstantRangeCount = if (push_size > 0) 1 else 0,
+            .pPushConstantRanges = if (push_size > 0) &pc_range else null,
+        };
+        var layout: vk.VkPipelineLayout = null;
+        try vkCheck(vk.vkCreatePipelineLayout(self.device, &layout_ci, null, &layout));
+        errdefer vk.vkDestroyPipelineLayout(self.device, layout, null);
+
+        const pipe_ci = vk.VkComputePipelineCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .pNext = null,
+            .flags = 0,
+            .stage = vk.VkPipelineShaderStageCreateInfo{
+                .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = null,
+                .flags = 0,
+                .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = shader_mod,
+                .pName = "main",
+                .pSpecializationInfo = null,
+            },
+            .layout = layout,
+            .basePipelineHandle = null,
+            .basePipelineIndex = -1,
+        };
+        var pipeline: vk.VkPipeline = null;
+        try vkCheck(vk.vkCreateComputePipelines(self.device, null, 1, &pipe_ci, null, &pipeline));
+
+        return ComputePipeline{
+            .layout = layout,
+            .pipeline = pipeline,
+            .push_size = push_size,
+        };
+    }
+
+    pub fn destroyPipeline(self: *const VkCtx, pipe: ComputePipeline) void {
+        vk.vkDestroyPipeline(self.device, pipe.pipeline, null);
+        vk.vkDestroyPipelineLayout(self.device, pipe.layout, null);
+    }
+
+    /// Dispatches a BDA compute pipeline `repeat` times inside ONE single command buffer
+    /// and returns GPU elapsed time in nanoseconds via hardware timestamp queries.
+    pub fn dispatchTimed(
+        self: *const VkCtx,
+        pipe: ComputePipeline,
+        push_data: *const anyopaque,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        repeat: u32,
+    ) !f64 {
+        try vkCheck(vk.vkResetCommandBuffer(self.cmd_buf, 0));
+        try vkCheck(vk.vkResetFences(self.device, 1, &self.fence));
+
+        const begin_info = vk.VkCommandBufferBeginInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = null,
+            .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = null,
+        };
+        try vkCheck(vk.vkBeginCommandBuffer(self.cmd_buf, &begin_info));
+        vk.vkCmdResetQueryPool(self.cmd_buf, self.query_pool, 0, 2);
+        vk.vkCmdBindPipeline(self.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        if (pipe.push_size > 0) {
+            vk.vkCmdPushConstants(
+                self.cmd_buf,
+                pipe.layout,
+                vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                pipe.push_size,
+                push_data,
+            );
+        }
+
+        vk.vkCmdWriteTimestamp(self.cmd_buf, vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.query_pool, 0);
+        const mem_barrier = vk.VkMemoryBarrier{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = null,
+            .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        for (0..repeat) |i| {
+            vk.vkCmdDispatch(self.cmd_buf, gx, gy, gz);
+            if (i + 1 < repeat) {
+                vk.vkCmdPipelineBarrier(
+                    self.cmd_buf,
+                    vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    &mem_barrier,
+                    0,
+                    null,
+                    0,
+                    null,
+                );
+            }
+        }
+        vk.vkCmdWriteTimestamp(self.cmd_buf, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, 1);
+        try vkCheck(vk.vkEndCommandBuffer(self.cmd_buf));
+
+        const sub = vk.VkSubmitInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = null,
+            .waitSemaphoreCount = 0,
+            .pWaitSemaphores = null,
+            .pWaitDstStageMask = null,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &self.cmd_buf,
+            .signalSemaphoreCount = 0,
+            .pSignalSemaphores = null,
+        };
+        try vkCheck(vk.vkQueueSubmit(self.queue, 1, &sub, self.fence));
+        try vkCheck(vk.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, std.math.maxInt(u64)));
+
+        var ts: [2]u64 = .{ 0, 0 };
+        try vkCheck(vk.vkGetQueryPoolResults(
+            self.device,
+            self.query_pool,
+            0,
+            2,
+            @sizeOf(@TypeOf(ts)),
+            &ts,
+            @sizeOf(u64),
+            vk.VK_QUERY_RESULT_64_BIT | vk.VK_QUERY_RESULT_WAIT_BIT,
+        ));
+        const delta_ticks: f64 = @floatFromInt(ts[1] -| ts[0]);
+        return delta_ticks * @as(f64, self.info.timestamp_period_ns);
+    }
+};

@@ -1,0 +1,63 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA streaming read bandwidth benchmark (uvec4 = 16 bytes/load, 4x unrolled per thread)
+// Reduces ALL 256 threads per workgroup via shared memory so no load can be DCE'd.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint num_vec4;
+    uint stride_vec4;
+} p;
+
+shared uint sg_xors[8];
+
+void main() {
+    Uvec4BufRO src = Uvec4BufRO(p.src_addr);
+    F32BufWO dst = F32BufWO(p.dst_addr);
+
+    uint gid = gl_GlobalInvocationID.x;
+    uint total_threads = gl_NumWorkGroups.x * 256u;
+
+    uint acc0 = 0u;
+    uint acc1 = 0u;
+    uint acc2 = 0u;
+    uint acc3 = 0u;
+
+    uint idx = gid;
+    uint step = total_threads;
+    uint limit = p.num_vec4;
+
+    while (idx + 3u * step < limit) {
+        uvec4 a = src.v[idx];
+        uvec4 b = src.v[idx + step];
+        uvec4 c = src.v[idx + 2u * step];
+        uvec4 d = src.v[idx + 3u * step];
+        acc0 ^= a.x ^ a.y ^ a.z ^ a.w;
+        acc1 ^= b.x ^ b.y ^ b.z ^ b.w;
+        acc2 ^= c.x ^ c.y ^ c.z ^ c.w;
+        acc3 ^= d.x ^ d.y ^ d.z ^ d.w;
+        idx += 4u * step;
+    }
+    while (idx < limit) {
+        uvec4 a = src.v[idx];
+        acc0 ^= a.x ^ a.y ^ a.z ^ a.w;
+        idx += step;
+    }
+
+    uint sg_val = subgroupXor(acc0 ^ acc1 ^ acc2 ^ acc3);
+    if (subgroupElect()) {
+        sg_xors[gl_SubgroupID] = sg_val;
+    }
+    barrier();
+
+    if (gl_LocalInvocationID.x == 0u) {
+        uint total = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            total ^= sg_xors[s];
+        }
+        dst.v[gl_WorkGroupID.x] = uintBitsToFloat(total);
+    }
+}

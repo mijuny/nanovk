@@ -1,0 +1,77 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA 4-bit Affine Quantized MatVec/MatMul (oQ4e / MLX affine4, group_size 32 or 64)
+// 128 threads = 4 subgroups of 32 lanes = 4 output rows per workgroup.
+// Dispatch: (ceil(M / 4), S, 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/8]
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 [S, M]
+    uint M;
+    uint K;
+    uint group_size;      // 32 or 64
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint batch = gl_WorkGroupID.y;
+    if (row >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint words_per_row = p.K >> 3u;           // K / 8
+    uint groups_per_row = p.K / p.group_size; // K / gs
+    uint words_per_group = p.group_size >> 3u;
+
+    U16BufRO x_buf = U16BufRO(p.x_addr);
+    UintBufRO w_buf = UintBufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    U16BufWO y_buf = U16BufWO(p.y_addr);
+
+    uint x_base = batch * p.K;
+    uint w_base = row * words_per_row;
+    uint g_base = row * groups_per_row;
+
+    float acc = 0.0;
+    for (uint wi = lane; wi < words_per_row; wi += 32u) {
+        uint packed = w_buf.v[w_base + wi];
+        uint g = wi / words_per_group;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
+        uint k0 = x_base + (wi << 3u);
+
+        float dot = 0.0;
+        float xsum = 0.0;
+
+        float x0 = bf16_to_f32(x_buf.v[k0 + 0u]);
+        float x1 = bf16_to_f32(x_buf.v[k0 + 1u]);
+        float x2 = bf16_to_f32(x_buf.v[k0 + 2u]);
+        float x3 = bf16_to_f32(x_buf.v[k0 + 3u]);
+        float x4 = bf16_to_f32(x_buf.v[k0 + 4u]);
+        float x5 = bf16_to_f32(x_buf.v[k0 + 5u]);
+        float x6 = bf16_to_f32(x_buf.v[k0 + 6u]);
+        float x7 = bf16_to_f32(x_buf.v[k0 + 7u]);
+
+        dot += x0 * float((packed >>  0u) & 0xFu);
+        dot += x1 * float((packed >>  4u) & 0xFu);
+        dot += x2 * float((packed >>  8u) & 0xFu);
+        dot += x3 * float((packed >> 12u) & 0xFu);
+        dot += x4 * float((packed >> 16u) & 0xFu);
+        dot += x5 * float((packed >> 20u) & 0xFu);
+        dot += x6 * float((packed >> 24u) & 0xFu);
+        dot += x7 * float((packed >> 28u) & 0xFu);
+
+        xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+        acc += dot * sc + xsum * bi;
+    }
+
+    float row_sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        y_buf.v[batch * p.M + row] = f32_to_bf16(row_sum);
+    }
+}

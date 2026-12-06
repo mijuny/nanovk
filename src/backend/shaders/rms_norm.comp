@@ -1,0 +1,63 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA RMSNorm: bf16 [rows, dim] -> bf16 [rows, dim]
+// 1 workgroup (256 threads = 8 subgroups) per row.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;
+    uint64_t w_addr;   // 0 for weightless RMSNorm
+    uint64_t out_addr;
+    uint dim;
+    float eps;
+} p;
+
+shared float sg_sums[8];
+shared float s_inv_rms;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+
+    U16BufRO x_buf = U16BufRO(p.x_addr);
+    U16BufWO out_buf = U16BufWO(p.out_addr);
+
+    uint base = row * p.dim;
+    float sum_sq = 0.0;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float v = bf16_to_f32(x_buf.v[base + i]);
+        sum_sq += v * v;
+    }
+
+    float sg_sum = subgroupAdd(sum_sq);
+    if (subgroupElect()) {
+        sg_sums[sg_id] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint s = 0u; s < 8u; ++s) {
+            total += sg_sums[s];
+        }
+        s_inv_rms = inversesqrt(total / float(p.dim) + p.eps);
+    }
+    barrier();
+
+    float inv_rms = s_inv_rms;
+    if (p.w_addr != 0ul) {
+        U16BufRO w_buf = U16BufRO(p.w_addr);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = bf16_to_f32(x_buf.v[base + i]);
+            float w = bf16_to_f32(w_buf.v[i]);
+            out_buf.v[base + i] = f32_to_bf16((v * inv_rms) * w);
+        }
+    } else {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = bf16_to_f32(x_buf.v[base + i]);
+            out_buf.v[base + i] = f32_to_bf16(v * inv_rms);
+        }
+    }
+}
