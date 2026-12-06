@@ -1,0 +1,63 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Final Logit Softcap (tanh(x / 30.0) * 30.0) + Single-Workgroup Greedy Argmax
+// Dispatch: (1, 1, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_bf16;   // bf16 [vocab]
+    uint64_t logits_f32;    // optional f32 [vocab] softcapped output (0 to skip writing)
+    uint64_t out_tok_addr;  // u32 [1]
+    uint64_t out_val_addr;  // f32 [1]
+    uint vocab_size;        // 200058 (unpadded_vocab_size)
+    float softcap;          // 30.0
+} p;
+
+shared float s_vals[256];
+shared uint s_idxs[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    U16BufRO in_buf = U16BufRO(p.logits_bf16);
+    bool write_f32 = (p.logits_f32 != 0ul);
+    F32BufWO out_f = F32BufWO(p.logits_f32);
+    float inv_cap = 1.0 / p.softcap;
+
+    float best_v = -1e30;
+    uint best_i = 0u;
+    for (uint i = tid; i < p.vocab_size; i += 256u) {
+        float raw = bf16_to_f32(in_buf.v[i]);
+        float capped = tanh(raw * inv_cap) * p.softcap;
+        if (write_f32) {
+            out_f.v[i] = capped;
+        }
+        if (capped > best_v) {
+            best_v = capped;
+            best_i = i;
+        }
+    }
+
+    s_vals[tid] = best_v;
+    s_idxs[tid] = best_i;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float ov = s_vals[tid + stride];
+            uint oi = s_idxs[tid + stride];
+            if (ov > s_vals[tid] || (ov == s_vals[tid] && oi < s_idxs[tid])) {
+                s_vals[tid] = ov;
+                s_idxs[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        UintBufWO(p.out_tok_addr).v[0] = s_idxs[0];
+        if (p.out_val_addr != 0ul) {
+            F32BufWO(p.out_val_addr).v[0] = s_vals[0];
+        }
+    }
+}

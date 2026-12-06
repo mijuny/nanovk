@@ -8,6 +8,17 @@ const shaders = [_]struct {
     .{ .name = "spv_rms_norm", .src = "src/backend/shaders/rms_norm.comp" },
     .{ .name = "spv_qmm_affine4", .src = "src/backend/shaders/qmm_affine4.comp" },
     .{ .name = "spv_qmm_nvfp4", .src = "src/backend/shaders/qmm_nvfp4.comp" },
+    .{ .name = "spv_embed_affine4", .src = "src/backend/shaders/embed_affine4.comp" },
+    .{ .name = "spv_inkling_depth_attn", .src = "src/backend/shaders/inkling_depth_attn.comp" },
+    .{ .name = "spv_inkling_msg_down", .src = "src/backend/shaders/inkling_msg_down.comp" },
+    .{ .name = "spv_inkling_msg_apply", .src = "src/backend/shaders/inkling_msg_apply.comp" },
+    .{ .name = "spv_inkling_sconv", .src = "src/backend/shaders/inkling_sconv.comp" },
+    .{ .name = "spv_inkling_qkvr_kv", .src = "src/backend/shaders/inkling_qkvr_kv.comp" },
+    .{ .name = "spv_inkling_rel_attn_decode", .src = "src/backend/shaders/inkling_rel_attn_decode.comp" },
+    .{ .name = "spv_inkling_moe_router", .src = "src/backend/shaders/inkling_moe_router.comp" },
+    .{ .name = "spv_inkling_moe_gate_up", .src = "src/backend/shaders/inkling_moe_gate_up.comp" },
+    .{ .name = "spv_inkling_moe_down_combine", .src = "src/backend/shaders/inkling_moe_down_combine.comp" },
+    .{ .name = "spv_inkling_argmax_softcap", .src = "src/backend/shaders/inkling_argmax_softcap.comp" },
 };
 
 pub fn build(b: *std.Build) void {

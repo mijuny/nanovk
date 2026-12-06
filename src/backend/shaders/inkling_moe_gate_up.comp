@@ -1,0 +1,182 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling MoE Fused Gate+Up + Interleaved SoftcappedSwiGLU
+// NVFP4 fast path adapted from mlx-omarchy's gather_qmm_nvfp4_lanes.comp (MIT, Joshua Warren / mlx-omarchy contributors):
+//   - LANES_PER_ROW = 8 (4 rows = 2 gate/up pairs per 32-lane subgroup, 8 subgroups = 32 rows = 16 H outputs per WG)
+//   - 128 elements/iter = exact divisor of K=2304 (zero tail-lane waste, ~20 regs/thread = full G13D occupancy)
+//   - Hardware unpackHalf2x16 dual-nibble FP4 E2M1 + FP8 E4M3 decode (zero LUT, zero branches)
+//   - subgroupShuffleXor(acc, 8u) pairs even(gate) & odd(up) rows inside the same subgroup!
+// Dispatch:
+//   mode=0 (NVFP4): (ceil(2*H / 32), top_k, 1) = (72, 8, 1), local_size_x = 256
+//   mode=1 (MXFP8): (ceil(H / 4), top_k, 1)    = (288, 8, 1), local_size_x = 128 -> handled cleanly with local_size_x = 256 (8 H/WG -> 144, 8, 1)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;       // bf16 [K] (K = 2304)
+    uint64_t w_addr;       // u32 [128, 2*H, words_per_row]
+    uint64_t s_addr;       // u8  [128, 2*H, groups_per_row]
+    uint64_t gs_addr;      // f32 [128] (global_scale for NVFP4, 0 for MXFP8)
+    uint64_t idx_addr;     // u32 [8]
+    uint64_t out_addr;     // bf16 [8, H] (H = 1152)
+    uint H;                // 1152
+    uint K;                // 2304
+    uint mode;             // 0 = NVFP4 (g=16), 1 = MXFP8 (g=32)
+} p;
+
+float fp8_decode_scaled(uint bits) {
+    return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+    float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+    float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+    float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+    float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+    float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+    float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+    float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+    float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+    uint _w = (W); \
+    vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+    vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+    float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+    vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+    vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+    _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+    _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+    OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+    uint _w = (W); \
+    vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+    vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+    float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+    vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+    vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+    _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+    _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+    OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sg_in_wg = lid >> 5u;
+    uint lane = lid & 31u;
+    uint k_slot = gl_WorkGroupID.y;
+    uint expert = UintBufRO(p.idx_addr).v[k_slot];
+    uint n = p.H * 2u;
+
+    if (p.mode == 0u) {
+        // LANES_PER_ROW = 8 -> 4 rows/sg, 32 rows/WG (16 gate/up pairs!)
+        uint row_in_sg = lane >> 3u;
+        uint lane_r = lane & 7u;
+        uint col = gl_WorkGroupID.x * 32u + sg_in_wg * 4u + row_in_sg;
+        uint c_r = min(col, n - 1u);
+
+        uint half_groups = p.K >> 4u;     // K / 16 = 144 uvec2s per row
+        uint s_words_per_row = p.K >> 6u; // K / 64 = 36 u32s per row
+        uint s_shift = (lane_r & 3u) << 3u;
+
+        uint row_id = expert * n + c_r;
+        uint wp = row_id * half_groups + lane_r;
+        uint sw = row_id * s_words_per_row + (lane_r >> 2u);
+        uint xp = lane_r << 1u;
+
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+        Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+        UintBufRO s_u32 = UintBufRO(p.s_addr);
+
+        float acc = 0.0;
+        for (uint h = lane_r; h < half_groups; h += 8u) {
+            uvec2 ww = w_v2.v[wp];
+            wp += 8u;
+            uint sw_val = s_u32.v[sw];
+            sw += 2u;
+
+            float d;
+            {
+                uvec4 xb = x_v4.v[xp + 1u];
+                UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+                FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
+            }
+            {
+                uvec4 xa = x_v4.v[xp];
+                xp += 16u;
+                UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+                float dr;
+                FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
+                uint sb = (sw_val >> s_shift) & 0xFFu;
+                acc = fma(fp8_decode_scaled(sb), dr, acc);
+            }
+        }
+
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+
+        float up_acc = subgroupShuffleXor(acc, 8u);
+        if (lane_r == 0u && (row_in_sg & 1u) == 0u && (col + 1u) < n) {
+            float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
+            float gate = bf16_to_f32(f32_to_bf16(acc * gs));
+            float up   = bf16_to_f32(f32_to_bf16(up_acc * gs));
+            float gate_c = tanh(gate * 0.25) * 4.0;
+            float up_c   = tanh(up * 0.04) * 25.0;
+            float sig_g  = 1.0 / (1.0 + exp(-gate));
+            U16BufWO(p.out_addr).v[k_slot * p.H + (col >> 1u)] = f32_to_bf16(gate_c * sig_g * up_c);
+        }
+    } else {
+        // MXFP8 (Layer 23 only): 8 subgroups = 8 H outputs per WG
+        uint j = gl_WorkGroupID.x * 8u + sg_in_wg;
+        if (j >= p.H) return;
+        uint row_g = expert * n + (j * 2u);
+        uint row_u = row_g + 1u;
+        U16BufRO x_buf = U16BufRO(p.x_addr);
+        UintBufRO w_buf = UintBufRO(p.w_addr);
+        U8BufRO s_buf = U8BufRO(p.s_addr);
+        uint wpr = p.K >> 2u;
+        uint gpr = p.K >> 5u;
+        uint wg_base = row_g * wpr;
+        uint wu_base = row_u * wpr;
+        uint sg_base = row_g * gpr;
+        uint su_base = row_u * gpr;
+
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        for (uint wi = lane; wi < wpr; wi += 32u) {
+            uint k0 = wi << 2u;
+            float x0 = bf16_to_f32(x_buf.v[k0 + 0u]);
+            float x1 = bf16_to_f32(x_buf.v[k0 + 1u]);
+            float x2 = bf16_to_f32(x_buf.v[k0 + 2u]);
+            float x3 = bf16_to_f32(x_buf.v[k0 + 3u]);
+
+            uint g = wi >> 3u;
+            uint pg = w_buf.v[wg_base + wi];
+            float sc_g = e8m0_to_f32(uint(s_buf.v[sg_base + g]));
+            acc_g += (x0 * e4m3_to_f32((pg >>  0u) & 0xFFu)
+                    + x1 * e4m3_to_f32((pg >>  8u) & 0xFFu)
+                    + x2 * e4m3_to_f32((pg >> 16u) & 0xFFu)
+                    + x3 * e4m3_to_f32((pg >> 24u) & 0xFFu)) * sc_g;
+
+            uint pu = w_buf.v[wu_base + wi];
+            float sc_u = e8m0_to_f32(uint(s_buf.v[su_base + g]));
+            acc_u += (x0 * e4m3_to_f32((pu >>  0u) & 0xFFu)
+                    + x1 * e4m3_to_f32((pu >>  8u) & 0xFFu)
+                    + x2 * e4m3_to_f32((pu >> 16u) & 0xFFu)
+                    + x3 * e4m3_to_f32((pu >> 24u) & 0xFFu)) * sc_u;
+        }
+        acc_g = subgroupAdd(acc_g);
+        acc_u = subgroupAdd(acc_u);
+        if (lane == 0u) {
+            float gate = bf16_to_f32(f32_to_bf16(acc_g));
+            float up   = bf16_to_f32(f32_to_bf16(acc_u));
+            float gate_c = tanh(gate * 0.25) * 4.0;
+            float up_c   = tanh(up * 0.04) * 25.0;
+            float sig_g  = 1.0 / (1.0 + exp(-gate));
+            U16BufWO(p.out_addr).v[k_slot * p.H + j] = f32_to_bf16(gate_c * sig_g * up_c);
+        }
+    }
+}

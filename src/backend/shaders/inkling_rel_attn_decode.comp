@@ -1,0 +1,119 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Fused Relative Attention Decode + Sinks + Sigmoid Gate (8-subgroup Split-K FlashDecoding!)
+// 256 threads = 8 subgroups of 32 lanes per Q head (24 x 8 = 192 subgroups saturating all 64 M1 Ultra cores!).
+// Each subgroup `sg` (0..7) strides `dist = sg, sg+8, sg+16, ...` with ZERO barriers inside the KV loop,
+// then combines all 8 partial online-softmax states in ONE final shared-memory reduction!
+// Dispatch: (24, 1, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [24, 128]
+    uint64_t r_addr;         // bf16 [24, 16]
+    uint64_t rel_proj_addr;  // bf16 [rel_extent, 16] (pre-transposed!)
+    uint64_t k_cache_addr;   // bf16 [8, max_kv, 128]
+    uint64_t v_cache_addr;   // bf16 [8, max_kv, 128]
+    uint64_t sink_addr;      // bf16 [24]
+    uint64_t gate_addr;      // bf16 [24, 128]
+    uint64_t out_addr;       // bf16 [24, 128]
+    uint pos;                // current 0-based token position
+    uint window;             // 1024 for sliding, 0 for full
+    uint rel_extent;         // 1024
+    uint kv_stride;          // max_kv * 128
+    float scale;             // 1.0 / sqrt(128)
+} p;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_a[8][128];
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID;          // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint kv_h = hq / 3u;
+
+    U16BufRO q_buf = U16BufRO(p.q_addr);
+    uint q_base = hq * 128u;
+    float q0 = bf16_to_f32(q_buf.v[q_base + lane +  0u]);
+    float q1 = bf16_to_f32(q_buf.v[q_base + lane + 32u]);
+    float q2 = bf16_to_f32(q_buf.v[q_base + lane + 64u]);
+    float q3 = bf16_to_f32(q_buf.v[q_base + lane + 96u]);
+
+    float r_lane = (lane < 16u) ? bf16_to_f32(U16BufRO(p.r_addr).v[hq * 16u + lane]) : 0.0;
+    float sink_val = bf16_to_f32(U16BufRO(p.sink_addr).v[hq]);
+
+    U16BufRO rel_proj = U16BufRO(p.rel_proj_addr);
+    U16BufRO k_cache = U16BufRO(p.k_cache_addr);
+    U16BufRO v_cache = U16BufRO(p.v_cache_addr);
+
+    uint kv_base = kv_h * p.kv_stride;
+    uint visible_len = (p.window > 0u) ? min(p.pos + 1u, p.window) : (p.pos + 1u);
+
+    // Subgroup 0 holds the attention sink; subgroups 1..7 start empty
+    float m = (sg == 0u) ? sink_val : -1e30;
+    float l = (sg == 0u) ? 1.0 : 0.0;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    for (uint dist = sg; dist < visible_len; dist += 8u) {
+        uint key_pos = p.pos - dist;
+        uint slot = (p.window > 0u) ? (key_pos % p.window) : key_pos;
+        uint kv_off = kv_base + slot * 128u + lane;
+
+        float dot_part = q0 * bf16_to_f32(k_cache.v[kv_off +  0u])
+                       + q1 * bf16_to_f32(k_cache.v[kv_off + 32u])
+                       + q2 * bf16_to_f32(k_cache.v[kv_off + 64u])
+                       + q3 * bf16_to_f32(k_cache.v[kv_off + 96u]);
+        float dot_qk = subgroupAdd(dot_part);
+
+        float bias = 0.0;
+        if (dist < p.rel_extent) {
+            float rb = (lane < 16u) ? (r_lane * bf16_to_f32(rel_proj.v[dist * 16u + lane])) : 0.0;
+            bias = bf16_to_f32(f32_to_bf16(subgroupAdd(rb)));
+        }
+
+        float score = dot_qk * p.scale + bias;
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float beta = exp(score - m_new);
+
+        a0 = fma(a0, alpha, beta * bf16_to_f32(v_cache.v[kv_off +  0u]));
+        a1 = fma(a1, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 32u]));
+        a2 = fma(a2, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 64u]));
+        a3 = fma(a3, alpha, beta * bf16_to_f32(v_cache.v[kv_off + 96u]));
+        l = fma(l, alpha, beta);
+        m = m_new;
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m;
+        s_l[sg] = l;
+    }
+    s_a[sg][lane +  0u] = a0;
+    s_a[sg][lane + 32u] = a1;
+    s_a[sg][lane + 64u] = a2;
+    s_a[sg][lane + 96u] = a3;
+    barrier();
+
+    // Final exact online-softmax merge across 8 subgroups (lanes 0..127 in subgroups 0..3)
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 128u) {
+        float m_max = s_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_max = max(m_max, s_m[s]);
+
+        float l_tot = 0.0;
+        float v_tot = 0.0;
+        for (uint s = 0u; s < 8u; ++s) {
+            float ls = s_l[s];
+            if (ls > 0.0) {
+                float w = exp(s_m[s] - m_max);
+                l_tot = fma(ls, w, l_tot);
+                v_tot = fma(s_a[s][tid], w, v_tot);
+            }
+        }
+        float o_val = v_tot / l_tot;
+        float g_val = bf16_to_f32(U16BufRO(p.gate_addr).v[q_base + tid]);
+        U16BufWO(p.out_addr).v[q_base + tid] = f32_to_bf16(o_val / (1.0 + exp(-g_val)));
+    }
+}

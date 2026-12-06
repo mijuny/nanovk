@@ -1,0 +1,91 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling MessageGate Part 1 (FAST, multi-workgroup, uvec4 vectorized!)
+// Step 1a (phase=0): dispatch (1, 1, 1), computes [bf16(unweighted_rms(h)), bf16(unweighted_rms(m))] -> cat_bf16[4608]
+// Step 1b (phase=1): dispatch (16, 1, 1) (4 rows/WG, 64 rows across 16 WGs!), uvec4 16-byte loads on cat_bf16 & down_w -> out_f32[64]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t h_addr;      // f32 [dim] (phase 0) or cat_bf16 [2*dim] (phase 1)
+    uint64_t m_addr;      // f32 [dim] (phase 0) or unused (phase 1)
+    uint64_t down_w_addr; // bf16 [rank, 2*dim] (phase 1)
+    uint64_t out_addr;    // cat_bf16 [2*dim] (phase 0) or out_f32 [rank] (phase 1)
+    uint dim;             // 2304
+    uint rank;            // 64
+    float eps;            // 1e-6
+    uint phase;           // 0 = norm+concat, 1 = parallel matvec
+} p;
+
+shared float sg_h[4];
+shared float sg_m[4];
+shared float s_inv_h;
+shared float s_inv_m;
+
+float dot_uvec4_bf16(uvec4 a, uvec4 b) {
+    float s = 0.0;
+    s += bf16_to_f32(uint16_t(a.x & 0xFFFFu)) * bf16_to_f32(uint16_t(b.x & 0xFFFFu));
+    s += bf16_to_f32(uint16_t(a.x >> 16u))    * bf16_to_f32(uint16_t(b.x >> 16u));
+    s += bf16_to_f32(uint16_t(a.y & 0xFFFFu)) * bf16_to_f32(uint16_t(b.y & 0xFFFFu));
+    s += bf16_to_f32(uint16_t(a.y >> 16u))    * bf16_to_f32(uint16_t(b.y >> 16u));
+    s += bf16_to_f32(uint16_t(a.z & 0xFFFFu)) * bf16_to_f32(uint16_t(b.z & 0xFFFFu));
+    s += bf16_to_f32(uint16_t(a.z >> 16u))    * bf16_to_f32(uint16_t(b.z >> 16u));
+    s += bf16_to_f32(uint16_t(a.w & 0xFFFFu)) * bf16_to_f32(uint16_t(b.w & 0xFFFFu));
+    s += bf16_to_f32(uint16_t(a.w >> 16u))    * bf16_to_f32(uint16_t(b.w >> 16u));
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (p.phase == 0u) {
+        F32BufRO h_buf = F32BufRO(p.h_addr);
+        F32BufRO m_buf = F32BufRO(p.m_addr);
+        float sh = 0.0;
+        float sm = 0.0;
+        for (uint i = tid; i < p.dim; i += 128u) {
+            float hv = h_buf.v[i];
+            float mv = m_buf.v[i];
+            sh += hv * hv;
+            sm += mv * mv;
+        }
+        float sgh = subgroupAdd(sh);
+        float sgm = subgroupAdd(sm);
+        if (subgroupElect()) {
+            sg_h[sg_id] = sgh;
+            sg_m[sg_id] = sgm;
+        }
+        barrier();
+        if (tid == 0u) {
+            float th = sg_h[0] + sg_h[1] + sg_h[2] + sg_h[3];
+            float tm = sg_m[0] + sg_m[1] + sg_m[2] + sg_m[3];
+            s_inv_h = inversesqrt(th / float(p.dim) + p.eps);
+            s_inv_m = inversesqrt(tm / float(p.dim) + p.eps);
+        }
+        barrier();
+        float inv_h = s_inv_h;
+        float inv_m = s_inv_m;
+        U16BufWO cat = U16BufWO(p.out_addr);
+        for (uint i = tid; i < p.dim; i += 128u) {
+            cat.v[i] = f32_to_bf16(h_buf.v[i] * inv_h);
+            cat.v[p.dim + i] = f32_to_bf16(m_buf.v[i] * inv_m);
+        }
+    } else {
+        uint row = gl_WorkGroupID.x * 4u + sg_id;
+        if (row >= p.rank) return;
+        uint vec4_per_row = (p.dim * 2u) >> 3u; // 4608 / 8 = 576 uvec4s
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.h_addr);
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.down_w_addr);
+        uint w_base = row * vec4_per_row;
+        float acc = 0.0;
+        for (uint vi = lane; vi < vec4_per_row; vi += 32u) {
+            acc += dot_uvec4_bf16(x_v4.v[vi], w_v4.v[w_base + vi]);
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            F32BufWO(p.out_addr).v[row] = bf16_to_f32(f32_to_bf16(sum));
+        }
+    }
+}

@@ -1,6 +1,7 @@
 const std = @import("std");
 const vk_ctx = @import("backend/vk_ctx.zig");
 const safetensors = @import("safetensors.zig");
+const inkling2 = @import("models/inkling2.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -32,6 +33,7 @@ const RmsNormPush = extern struct {
     out_addr: u64,
     dim: u32,
     eps: f32,
+    flags: u32,
 };
 
 const QmmAffine4Push = extern struct {
@@ -253,6 +255,7 @@ fn cmdParity(allocator: std.mem.Allocator, dir: []const u8) !void {
             .out_addr = out.addr,
             .dim = dim,
             .eps = 1e-6,
+            .flags = 0,
         };
         const ns = try ctx.dispatchTimed(pipe, &pc, rows, 1, 1, 1);
         try saveFromGpu(allocator, out, @as(usize, rows) * dim * 2, dir, "rms_out_vk.bin");
@@ -329,6 +332,84 @@ fn cmdParity(allocator: std.mem.Allocator, dir: []const u8) !void {
     }
 }
 
+fn cmdInklingGen(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    ids_csv: []const u8,
+    max_tokens: u32,
+    logits_out_path: ?[]const u8,
+) !void {
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    const t_load0 = nowNs();
+    var model = try inkling2.Inkling2Model.init(allocator, &ctx, model_dir, 4096);
+    defer model.deinit();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+    std.debug.print("Load time: {d:.2} s\n", .{load_s});
+
+    // Parse comma-separated prompt token IDs
+    var prompt_ids: std.ArrayList(u32) = .empty;
+    defer prompt_ids.deinit(allocator);
+    var tok_it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (tok_it.next()) |part| {
+        if (part.len == 0) continue;
+        try prompt_ids.append(allocator, try std.fmt.parseInt(u32, part, 10));
+    }
+    if (prompt_ids.items.len == 0) return error.EmptyPrompt;
+
+    // Prefill prompt
+    const t_pre0 = nowNs();
+    var last_res: inkling2.Inkling2Model.StepResult = undefined;
+    for (prompt_ids.items, 0..) |tid, idx| {
+        const is_last = (idx + 1 == prompt_ids.items.len);
+        last_res = try model.step(tid, is_last, is_last and logits_out_path != null);
+    }
+    const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    if (logits_out_path) |lp| {
+        const logits_f32 = model.logitsF32Slice();
+        const raw: [*]const u8 = @ptrCast(logits_f32.ptr);
+        try writeAllFile(allocator, lp, raw[0 .. logits_f32.len * 4]);
+    }
+
+    var gen_ids: std.ArrayList(u32) = .empty;
+    defer gen_ids.deinit(allocator);
+    try gen_ids.append(allocator, last_res.next_tok);
+
+    const t_dec0 = nowNs();
+    var cur_tok = last_res.next_tok;
+    var generated: u32 = 1;
+    while (generated < max_tokens) : (generated += 1) {
+        last_res = try model.step(cur_tok, true, false);
+        cur_tok = last_res.next_tok;
+        try gen_ids.append(allocator, cur_tok);
+    }
+    const dec_ns = nowNs() - t_dec0;
+    const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
+    const dec_ms = @as(f64, @floatFromInt(dec_ns)) / 1e6;
+    const dec_tps = (@as(f64, @floatFromInt(dec_tokens)) * 1e9) / @as(f64, @floatFromInt(@max(dec_ns, 1)));
+
+    std.debug.print("Prefill ({d} tok): {d:.2} ms ({d:.1} tok/s) | dispatches/step={d}, barriers/step={d}\n", .{
+        prompt_ids.items.len,
+        pre_ms,
+        @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
+        last_res.dispatches,
+        last_res.barriers,
+    });
+    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+        dec_tokens,
+        dec_ms,
+        dec_tps,
+        dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+    });
+    std.debug.print("Generated IDs:", .{});
+    for (gen_ids.items) |id| {
+        std.debug.print(" {d}", .{id});
+    }
+    std.debug.print("\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -337,10 +418,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             \\usage: omarchy-nano <command> [args]
             \\commands:
-            \\  info                       Print Borealis Vulkan BDA device capabilities
-            \\  membw [mb=256] [iters=20]  Run pure-BDA memory bandwidth benchmark
-            \\  inspect <file.safetensors> Zero-copy mmap safetensors inspection
-            \\  parity <fixture_dir>       Run M0 BDA kernels on MLX parity fixtures
+            \\  info                                              Print Borealis Vulkan BDA device capabilities
+            \\  membw [mb=256] [iters=20]                         Run pure-BDA memory bandwidth benchmark
+            \\  inspect <file.safetensors>                        Zero-copy mmap safetensors inspection
+            \\  parity <fixture_dir>                              Run M0 BDA kernels on MLX parity fixtures
+            \\  inkling-gen <dir> <ids_csv> <max_tok> [logits.bin] Run Inkling 2 Mini end-to-end on Vulkan BDA
             \\
         , .{});
         return;
@@ -359,6 +441,18 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "parity")) {
         if (args.len < 3) return error.MissingPath;
         try cmdParity(allocator, args[2]);
+    } else if (std.mem.eql(u8, cmd, "inkling-gen")) {
+        if (args.len < 5) return error.MissingArgs;
+        const max_tok = try std.fmt.parseInt(u32, args[4], 10);
+        const logits_out: ?[]const u8 = if (args.len >= 6) args[5] else null;
+        try cmdInklingGen(allocator, args[2], args[3], max_tok, logits_out);
+    } else if (std.mem.eql(u8, cmd, "inkling-profile")) {
+        if (args.len < 3) return error.MissingArgs;
+        var ctx = try vk_ctx.VkCtx.init();
+        defer ctx.deinit();
+        var model = try inkling2.Inkling2Model.init(allocator, &ctx, args[2], 4096);
+        defer model.deinit();
+        try model.profileComponents();
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;

@@ -1,0 +1,166 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Inkling MoE Down Projection (2-phase: ALL 8 experts in parallel -> 576 WGs! -> tiny weighted combine!)
+// NVFP4 fast path adapted from mlx-omarchy's gather_qmm_nvfp4_lanes.comp (MIT, Joshua Warren / mlx-omarchy contributors).
+// phase=0:
+//   mode=0 (NVFP4): dispatch (ceil(M / 32), top_k, 1) = (72, 8, 1) = 576 WGs! -> writes tmp_bf16[top_k, M] (36 KB in SLC!)
+//   mode=1 (MXFP8): dispatch (ceil(M / 8),  top_k, 1) = (288, 8, 1) -> writes tmp_bf16[top_k, M]
+// phase=1:
+//   dispatch (ceil(M / 256), 1, 1) = (9, 1, 1) -> weighted combine tmp_bf16[8, M] * rw[8] -> out_bf16[M]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;     // phase 0: bf16 [8, K]; phase 1: tmp_bf16 [8, M]
+    uint64_t w_addr;       // u32 [128, M, words_per_row]
+    uint64_t s_addr;       // u8  [128, M, groups_per_row]
+    uint64_t gs_addr;      // f32 [128] (global_scale for NVFP4, 0 for MXFP8)
+    uint64_t idx_addr;     // u32 [8]
+    uint64_t rw_addr;      // f32 [8] (routing weights)
+    uint64_t out_addr;     // phase 0: tmp_bf16 [8, M]; phase 1: out_bf16 [M]
+    uint M;                // 2304
+    uint K;                // 1152
+    uint top_k;            // 8
+    uint mode;             // bit 0: 0=NVFP4 1=MXFP8; bit 1: 0=phase0(down) 1=phase1(combine)
+} p;
+
+float fp8_decode_scaled(uint bits) {
+    return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+    float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+    float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+    float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+    float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+    float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+    float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+    float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+    float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+    uint _w = (W); \
+    vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+    vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+    float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+    vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+    vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+    _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+    _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+    OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+    uint _w = (W); \
+    vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+    vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+    float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+    vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+    vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+    _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+    _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+    OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+void main() {
+    if ((p.mode & 2u) != 0u) {
+        // Phase 1: weighted combine across top_k experts
+        uint m = gl_GlobalInvocationID.x;
+        if (m >= p.M) return;
+        U16BufRO tmp = U16BufRO(p.mid_addr);
+        F32BufRO rw = F32BufRO(p.rw_addr);
+        float acc = 0.0;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            acc = fma(bf16_to_f32(tmp.v[k * p.M + m]), rw.v[k], acc);
+        }
+        U16BufWO(p.out_addr).v[m] = f32_to_bf16(acc);
+        return;
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint sg_in_wg = lid >> 5u;
+    uint lane = lid & 31u;
+    uint k_slot = gl_WorkGroupID.y;
+    uint expert = UintBufRO(p.idx_addr).v[k_slot];
+
+    if ((p.mode & 1u) == 0u) {
+        // Phase 0 NVFP4: 576 WGs across all 8 experts in parallel!
+        uint row_in_sg = lane >> 3u;
+        uint lane_r = lane & 7u;
+        uint m = gl_WorkGroupID.x * 32u + sg_in_wg * 4u + row_in_sg;
+        uint m_r = min(m, p.M - 1u);
+
+        uint half_groups = p.K >> 4u;     // 72 uvec2s/row
+        uint s_words_per_row = p.K >> 6u; // 18 u32s/row
+        uint x_v4_stride = p.K >> 3u;     // 144 uvec4s/expert
+        uint s_shift = (lane_r & 3u) << 3u;
+
+        Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
+        Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+        UintBufRO s_u32 = UintBufRO(p.s_addr);
+
+        uint row_id = expert * p.M + m_r;
+        uint wp = row_id * half_groups + lane_r;
+        uint sw = row_id * s_words_per_row + (lane_r >> 2u);
+        uint xp = k_slot * x_v4_stride + (lane_r << 1u);
+
+        float acc = 0.0;
+        for (uint h = lane_r; h < half_groups; h += 8u) {
+            uvec2 ww = w_v2.v[wp];
+            wp += 8u;
+            uint sw_val = s_u32.v[sw];
+            sw += 2u;
+
+            float d;
+            {
+                uvec4 xb = mid_v4.v[xp + 1u];
+                UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+                FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
+            }
+            {
+                uvec4 xa = mid_v4.v[xp];
+                xp += 16u;
+                UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+                float dr;
+                FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
+                uint sb = (sw_val >> s_shift) & 0xFFu;
+                acc = fma(fp8_decode_scaled(sb), dr, acc);
+            }
+        }
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (lane_r == 0u && m < p.M) {
+            float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
+            U16BufWO(p.out_addr).v[k_slot * p.M + m] = f32_to_bf16(acc * gs);
+        }
+    } else {
+        // Phase 0 MXFP8
+        uint m = gl_WorkGroupID.x * 8u + sg_in_wg;
+        if (m >= p.M) return;
+        U16BufRO mid_buf = U16BufRO(p.mid_addr);
+        UintBufRO w_buf = UintBufRO(p.w_addr);
+        U8BufRO s_buf = U8BufRO(p.s_addr);
+        uint wpr = p.K >> 2u;
+        uint gpr = p.K >> 5u;
+        uint row = expert * p.M + m;
+        uint x_base = k_slot * p.K;
+        uint w_base = row * wpr;
+        uint s_base = row * gpr;
+        float acc = 0.0;
+        for (uint wi = lane; wi < wpr; wi += 32u) {
+            uint packed = w_buf.v[w_base + wi];
+            float sc = e8m0_to_f32(uint(s_buf.v[s_base + (wi >> 3u)]));
+            uint k0 = x_base + (wi << 2u);
+            float d = bf16_to_f32(mid_buf.v[k0 + 0u]) * e4m3_to_f32((packed >>  0u) & 0xFFu)
+                    + bf16_to_f32(mid_buf.v[k0 + 1u]) * e4m3_to_f32((packed >>  8u) & 0xFFu)
+                    + bf16_to_f32(mid_buf.v[k0 + 2u]) * e4m3_to_f32((packed >> 16u) & 0xFFu)
+                    + bf16_to_f32(mid_buf.v[k0 + 3u]) * e4m3_to_f32((packed >> 24u) & 0xFFu);
+            acc += d * sc;
+        }
+        float sum = subgroupAdd(acc);
+        if (lane == 0u) {
+            U16BufWO(p.out_addr).v[k_slot * p.M + m] = f32_to_bf16(sum);
+        }
+    }
+}

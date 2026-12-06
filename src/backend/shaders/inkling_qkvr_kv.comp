@@ -1,0 +1,87 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Fused Q/K/V/R Clip + Norm + Tau + KV Cache Write (1 dispatch per attention layer!)
+// Dispatch: (num_heads + num_kv_heads + num_kv_heads + num_heads, 1, 1) = (64, 1, 1)
+// local_size_x = 128 (matches head_dim = 128!)
+//   wg in [0, 24):  Q ScaledL2Clip (thresh=22.627417) + tau -> q_out[h, d]
+//   wg in [24, 32): K L2Clip (thresh=22.627417) -> k_cache[h, kv_slot, d]
+//   wg in [32, 40): V unweighted RMSNorm (eps=1e-6) -> v_cache[h, kv_slot, d]
+//   wg in [40, 64): R ScaledL2Clip (d_rel=16, thresh=8.0) + tau -> r_out[h, d]
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [24, 128] (in-place or out)
+    uint64_t q_scale_addr;   // bf16 [24, 128]
+    uint64_t k_in_addr;      // bf16 [8, 128]
+    uint64_t v_in_addr;      // bf16 [8, 128]
+    uint64_t r_addr;         // bf16 [24, 16] (in-place)
+    uint64_t r_scale_addr;   // bf16 [24, 16]
+    uint64_t k_cache_addr;   // bf16 [8, max_kv, 128]
+    uint64_t v_cache_addr;   // bf16 [8, max_kv, 128]
+    uint kv_slot;            // pos % window (sliding) or pos (full)
+    uint kv_stride;          // max_kv * 128
+    float tau;               // 1.0 unless FullAttention && pos+1 > 8192
+    float eps;               // 1e-6
+} p;
+
+shared float sg_sq[4];
+shared float s_factor;
+
+float reduce128_sum(float val) {
+    float sg = subgroupAdd(val);
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+    barrier();
+    return sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (wg < 24u) {
+        // Q ScaledL2Clip + tau
+        uint idx = wg * 128u + tid;
+        float v = bf16_to_f32(U16BufRW(p.q_addr).v[idx]) * bf16_to_f32(U16BufRO(p.q_scale_addr).v[idx]);
+        float norm_sq = reduce128_sum(v * v);
+        float scale = min(22.627416997969522 / (sqrt(norm_sq) + 1e-6), 1.0);
+        uint16_t clipped = f32_to_bf16(v * scale);
+        if (p.tau != 1.0) {
+            clipped = f32_to_bf16(bf16_to_f32(clipped) * p.tau);
+        }
+        U16BufRW(p.q_addr).v[idx] = clipped;
+    } else if (wg < 32u) {
+        // K L2Clip -> k_cache[h, kv_slot, tid]
+        uint h = wg - 24u;
+        float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[h * 128u + tid]);
+        float norm_sq = reduce128_sum(v * v);
+        float scale = min(22.627416997969522 / (sqrt(norm_sq) + 1e-6), 1.0);
+        U16BufWO(p.k_cache_addr).v[h * p.kv_stride + p.kv_slot * 128u + tid] = f32_to_bf16(v * scale);
+    } else if (wg < 40u) {
+        // V unweighted RMSNorm -> v_cache[h, kv_slot, tid]
+        uint h = wg - 32u;
+        float v = bf16_to_f32(U16BufRO(p.v_in_addr).v[h * 128u + tid]);
+        float sum_sq = reduce128_sum(v * v);
+        float inv_rms = inversesqrt(sum_sq / 128.0 + p.eps);
+        U16BufWO(p.v_cache_addr).v[h * p.kv_stride + p.kv_slot * 128u + tid] = f32_to_bf16(v * inv_rms);
+    } else {
+        // R ScaledL2Clip (d_rel = 16) + tau (only lanes 0..15 active)
+        uint h = wg - 40u;
+        if (gl_SubgroupID == 0u) {
+            float v = 0.0;
+            uint idx = h * 16u + tid;
+            if (tid < 16u) {
+                v = bf16_to_f32(U16BufRW(p.r_addr).v[idx]) * bf16_to_f32(U16BufRO(p.r_scale_addr).v[idx]);
+            }
+            float norm_sq = subgroupAdd(v * v);
+            if (tid < 16u) {
+                float scale = min(8.0 / (sqrt(norm_sq) + 1e-6), 1.0);
+                uint16_t clipped = f32_to_bf16(v * scale);
+                if (p.tau != 1.0) {
+                    clipped = f32_to_bf16(bf16_to_f32(clipped) * p.tau);
+                }
+                U16BufRW(p.r_addr).v[idx] = clipped;
+            }
+        }
+    }
+}

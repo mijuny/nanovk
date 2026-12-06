@@ -1,16 +1,20 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA RMSNorm: bf16 [rows, dim] -> bf16 [rows, dim]
+// Pure-BDA RMSNorm supporting bf16 or f32 input/output via `flags`:
+//   bit 0: 0 = bf16 input,  1 = f32 input
+//   bit 1: 0 = bf16 output, 1 = f32 output
+//   w_addr == 0 -> weightless RMSNorm (gamma = 1.0)
 // 1 workgroup (256 threads = 8 subgroups) per row.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
     uint64_t x_addr;
-    uint64_t w_addr;   // 0 for weightless RMSNorm
+    uint64_t w_addr;   // bf16 [dim], or 0 for weightless
     uint64_t out_addr;
     uint dim;
     float eps;
+    uint flags;
 } p;
 
 shared float sg_sums[8];
@@ -20,15 +24,23 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint sg_id = gl_SubgroupID;
-
-    U16BufRO x_buf = U16BufRO(p.x_addr);
-    U16BufWO out_buf = U16BufWO(p.out_addr);
+    bool in_f32 = (p.flags & 1u) != 0u;
+    bool out_f32 = (p.flags & 2u) != 0u;
 
     uint base = row * p.dim;
     float sum_sq = 0.0;
-    for (uint i = tid; i < p.dim; i += 256u) {
-        float v = bf16_to_f32(x_buf.v[base + i]);
-        sum_sq += v * v;
+    if (in_f32) {
+        F32BufRO x_f = F32BufRO(p.x_addr);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = x_f.v[base + i];
+            sum_sq += v * v;
+        }
+    } else {
+        U16BufRO x_b = U16BufRO(p.x_addr);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = bf16_to_f32(x_b.v[base + i]);
+            sum_sq += v * v;
+        }
     }
 
     float sg_sum = subgroupAdd(sum_sq);
@@ -47,17 +59,20 @@ void main() {
     barrier();
 
     float inv_rms = s_inv_rms;
-    if (p.w_addr != 0ul) {
-        U16BufRO w_buf = U16BufRO(p.w_addr);
-        for (uint i = tid; i < p.dim; i += 256u) {
-            float v = bf16_to_f32(x_buf.v[base + i]);
-            float w = bf16_to_f32(w_buf.v[i]);
-            out_buf.v[base + i] = f32_to_bf16((v * inv_rms) * w);
+    bool has_w = (p.w_addr != 0ul);
+    U16BufRO w_buf = U16BufRO(p.w_addr);
+
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float v = in_f32 ? F32BufRO(p.x_addr).v[base + i]
+                         : bf16_to_f32(U16BufRO(p.x_addr).v[base + i]);
+        float y = v * inv_rms;
+        if (has_w) {
+            y *= bf16_to_f32(w_buf.v[i]);
         }
-    } else {
-        for (uint i = tid; i < p.dim; i += 256u) {
-            float v = bf16_to_f32(x_buf.v[base + i]);
-            out_buf.v[base + i] = f32_to_bf16(v * inv_rms);
+        if (out_f32) {
+            F32BufWO(p.out_addr).v[base + i] = y;
+        } else {
+            U16BufWO(p.out_addr).v[base + i] = f32_to_bf16(y);
         }
     }
 }
