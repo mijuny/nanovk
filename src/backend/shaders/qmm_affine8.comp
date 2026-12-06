@@ -16,12 +16,13 @@ layout(push_constant) uniform Params {
     uint64_t w_addr;      // uint32 [M, K/4] (4 x uint8 per u32)
     uint64_t s_addr;      // bf16 [M, K/group_size]
     uint64_t b_addr;      // bf16 [M, K/group_size]
-    uint64_t y_addr;      // bf16 or f32 [S, M]
+    uint64_t y_addr;      // bf16 or f32 [S, M] (or hyper [S, 4, M] when out_mode==4)
+    uint64_t extra_addr;  // f32 [S, 4] hc_inject when out_mode==4, else 0
     uint M;
     uint K;
     uint group_size;      // 64 or 128
     uint S;
-    uint out_mode;        // 0..3
+    uint out_mode;        // 0..4
 } p;
 
 void main() {
@@ -83,9 +84,18 @@ void main() {
         } else if (p.out_mode == 2u) {
             float v = bf16_to_f32(f32_to_bf16(row_sum)) * 0.25;
             U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
-        } else {
+        } else if (p.out_mode == 3u) {
             float v = bf16_to_f32(f32_to_bf16(row_sum)) * 0.25;
             F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+        } else {
+            float xv = bf16_to_f32(f32_to_bf16(row_sum));
+            F32BufRO inj = F32BufRO(p.extra_addr);
+            U16BufRW hyp = U16BufRW(p.y_addr);
+            uint hb = batch * (4u * p.M) + row;
+            for (uint c = 0u; c < 4u; ++c) {
+                float hv = bf16_to_f32(hyp.v[hb + c * p.M]);
+                hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[batch * 4u + c], hv));
+            }
         }
     }
 }

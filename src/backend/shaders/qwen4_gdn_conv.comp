@@ -68,6 +68,128 @@ void main() {
         st.v[0u * p.C + c] = f32_to_bf16(s0);
         st.v[1u * p.C + c] = f32_to_bf16(s1);
         st.v[2u * p.C + c] = f32_to_bf16(s2);
+    } else if (p.mode == 2u) {
+        // Mode 2: FUSED conv1d (k=4) + SiLU + L2 normalize Q (wg 0..15, *1/sqrt(128)) and K (wg 16..31) in ONE dispatch!
+        // Dispatch: (64, 1, 1), local_size_x = 128 (1 WG = 1 head of 128 channels!).
+        uint wg = gl_WorkGroupID.x;
+        uint tid = gl_LocalInvocationID.x; // 0..127
+        uint c = wg * 128u + tid;
+        if (c >= p.C) return;
+
+        U16BufRW st = U16BufRW(p.state_addr);
+        float s0 = bf16_to_f32(st.v[0u * p.C + c]);
+        float s1 = bf16_to_f32(st.v[1u * p.C + c]);
+        float s2 = bf16_to_f32(st.v[2u * p.C + c]);
+
+        bool save_hist = (p.hist_addr != 0ul);
+        U16BufWO hb = U16BufWO(p.hist_addr);
+        if (save_hist) {
+            hb.v[0u * p.C + c] = f32_to_bf16(s0);
+            hb.v[1u * p.C + c] = f32_to_bf16(s1);
+            hb.v[2u * p.C + c] = f32_to_bf16(s2);
+        }
+
+        U16BufRO wb = U16BufRO(p.w_addr);
+        float w0 = bf16_to_f32(wb.v[c * 4u + 0u]);
+        float w1 = bf16_to_f32(wb.v[c * 4u + 1u]);
+        float w2 = bf16_to_f32(wb.v[c * 4u + 2u]);
+        float w3 = bf16_to_f32(wb.v[c * 4u + 3u]);
+
+        U16BufRO xb = U16BufRO(p.x_addr);
+        U16BufWO ob = U16BufWO(p.out_addr);
+        bool do_norm = (wg < 32u);
+        float head_scale = (wg < 16u) ? 0.08838834764831845 : 1.0;
+
+        for (uint s = 0u; s < p.S; ++s) {
+            uint16_t raw = xb.v[s * p.C + c];
+            float x = bf16_to_f32(raw);
+            if (save_hist) hb.v[(3u + s) * p.C + c] = raw;
+
+            float csum = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+            float y = csum / (1.0 + exp(-csum));
+            uint16_t y_b16 = f32_to_bf16(y);
+
+            if (do_norm) {
+                float yf = bf16_to_f32(y_b16);
+                float sg = subgroupAdd(yf * yf);
+                if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+                barrier();
+                float sum_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+                float sc = inversesqrt(sum_sq + p.eps) * head_scale;
+                ob.v[s * p.C + c] = f32_to_bf16(yf * sc);
+                barrier();
+            } else {
+                ob.v[s * p.C + c] = y_b16;
+            }
+
+            s0 = s1;
+            s1 = s2;
+            s2 = x;
+        }
+
+        st.v[0u * p.C + c] = f32_to_bf16(s0);
+        st.v[1u * p.C + c] = f32_to_bf16(s1);
+        st.v[2u * p.C + c] = f32_to_bf16(s2);
+    } else if (p.mode == 3u) {
+        // Mode 3: 2D PARALLEL prefill conv1d (k=4) + SiLU + L2 norm Q/K! (ZERO state write -> zero race!)
+        // Dispatch: (64, ceil(S / 8), 1), local_size_x = 128 (1 WG = 1 head x 8 tokens = 4,096 WGs at S=512!)
+        uint wg = gl_WorkGroupID.x;
+        uint tid = gl_LocalInvocationID.x;
+        uint c = wg * 128u + tid;
+        if (c >= p.C) return;
+
+        uint s_start = gl_WorkGroupID.y * 8u;
+        uint s_end = min(s_start + 8u, p.S);
+        if (s_start >= p.S) return;
+
+        U16BufRO st = U16BufRO(p.state_addr);
+        U16BufRO xb = U16BufRO(p.x_addr);
+        float s0 = (s_start >= 3u) ? bf16_to_f32(xb.v[(s_start - 3u) * p.C + c]) : bf16_to_f32(st.v[(s_start + 0u) * p.C + c]);
+        float s1 = (s_start >= 2u) ? bf16_to_f32(xb.v[(s_start - 2u) * p.C + c]) : bf16_to_f32(st.v[(s_start + 1u) * p.C + c]);
+        float s2 = (s_start >= 1u) ? bf16_to_f32(xb.v[(s_start - 1u) * p.C + c]) : bf16_to_f32(st.v[(s_start + 2u) * p.C + c]);
+
+        U16BufRO wb = U16BufRO(p.w_addr);
+        float w0 = bf16_to_f32(wb.v[c * 4u + 0u]);
+        float w1 = bf16_to_f32(wb.v[c * 4u + 1u]);
+        float w2 = bf16_to_f32(wb.v[c * 4u + 2u]);
+        float w3 = bf16_to_f32(wb.v[c * 4u + 3u]);
+
+        U16BufWO ob = U16BufWO(p.out_addr);
+        bool do_norm = (wg < 32u);
+        float head_scale = (wg < 16u) ? 0.08838834764831845 : 1.0;
+
+        for (uint s = s_start; s < s_end; ++s) {
+            float x = bf16_to_f32(xb.v[s * p.C + c]);
+            float csum = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+            float y = csum / (1.0 + exp(-csum));
+            uint16_t y_b16 = f32_to_bf16(y);
+
+            if (do_norm) {
+                float yf = bf16_to_f32(y_b16);
+                float sg = subgroupAdd(yf * yf);
+                if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+                barrier();
+                float sum_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+                float sc = inversesqrt(sum_sq + p.eps) * head_scale;
+                ob.v[s * p.C + c] = f32_to_bf16(yf * sc);
+                barrier();
+            } else {
+                ob.v[s * p.C + c] = y_b16;
+            }
+
+            s0 = s1;
+            s1 = s2;
+            s2 = x;
+        }
+    } else if (p.mode == 4u) {
+        // Mode 4: Update conv_state[0..2] from x_addr[S-3..S-1] (requires S >= 3; 64 WGs, <0.02 ms!)
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= p.C) return;
+        U16BufRO xb = U16BufRO(p.x_addr);
+        U16BufWO st = U16BufWO(p.state_addr);
+        st.v[0u * p.C + c] = xb.v[(p.S - 3u) * p.C + c];
+        st.v[1u * p.C + c] = xb.v[(p.S - 2u) * p.C + c];
+        st.v[2u * p.C + c] = xb.v[(p.S - 1u) * p.C + c];
     } else {
         // Mode 1: L2 normalize Q (wg 0..15) with * (1/sqrt(128)) and K (wg 16..31) with * 1.0
         uint wg = gl_WorkGroupID.x;

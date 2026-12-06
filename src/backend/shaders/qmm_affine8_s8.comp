@@ -12,11 +12,12 @@ layout(push_constant) uniform Params {
     uint64_t s_addr;
     uint64_t b_addr;
     uint64_t y_addr;
+    uint64_t extra_addr;
     uint M;
     uint K;
     uint group_size;
     uint S;
-    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25))
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject
 } p;
 
 #define ACC_ROW8(ROW_IDX, ACC_VAR) { \
@@ -45,9 +46,19 @@ layout(push_constant) uniform Params {
         } else if (p.out_mode == 2u) { \
             float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25; \
             U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v))); \
-        } else { \
+        } else if (p.out_mode == 3u) { \
             float v = bf16_to_f32(f32_to_bf16(rs)) * 0.25; \
             F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v)); \
+        } else { \
+            uint _s = s0 + (LOCAL_S); \
+            float xv = bf16_to_f32(f32_to_bf16(rs)); \
+            F32BufRO inj = F32BufRO(p.extra_addr); \
+            U16BufRW hyp = U16BufRW(p.y_addr); \
+            uint hb = _s * (4u * p.M) + row; \
+            for (uint c = 0u; c < 4u; ++c) { \
+                float hv = bf16_to_f32(hyp.v[hb + c * p.M]); \
+                hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[_s * 4u + c], hv)); \
+            } \
         } \
     } \
 }

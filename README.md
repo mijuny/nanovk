@@ -5,7 +5,7 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 ## Verified Results on `hehku` (Apple M1 Ultra `G13D C0`, 64 GB)
 
 ### Milestone 0 — Pure-BDA Vulkan Compute & Parity Gate
-- **Binary:** Single Zig 0.16 binary with 54 GLSL 460 + BDA compute shaders compiled via `glslc --target-env=vulkan1.3 -O` and embedded via `@embedFile`.
+- **Binary:** Single Zig 0.16 binary with 57 GLSL 460 + BDA compute shaders compiled via `glslc --target-env=vulkan1.3 -O` and embedded via `@embedFile`.
 - **Zero descriptor sets:** All kernels pass 64-bit GPU pointers directly via `VK_KHR_buffer_device_address` push constants, eliminating Vulkan's 2 GiB `maxStorageBufferRange` cap and per-step descriptor churn.
 - **Sustained DRAM Bandwidth (`512 MiB x 20`, exceeding M1 Ultra SLC):** **719.1 GB/s peak / 709.0 GB/s mean** (89.9% of M1 Ultra's 800 GB/s theoretical ceiling).
 - **Kernel Parity vs `omarchy-mlx` (`f3849004`):** `rms_norm` (`max_abs=0.000000`), `qmm_affine4` g=32 & g=64 (`max_abs=0.000000`, `cos=1.00000000`), `qmm_nvfp4` g=16 (`max_abs=0.007812`, `cos=0.99999589`).
@@ -84,6 +84,31 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 | DFlash2 adaptive (`p_min=0.80, max_d=4`, thinking) | **65.46 tok/s** | 74.1% | 2.37 tok/rd | 2.84 | **512/512** |
 | **DFlash2 adaptive (`p_min=0.85, max_d=4`, direct code)** | **68.49 tok/s** | **80.1%** | 2.44 tok/rd | 2.80 | **512/512** |
 | Built-in MTP (`gamma=1`, single-submit) | **68.14–69.23 tok/s** | **85.8%** | 1.86 tok/rd | 2.00 | **512/512** |
+
+### Milestone 5 — Decode Super-Fusion (`77.7 tok/s` MTP) + Apple G13D Hardware `VK_KHR_cooperative_matrix` + Dual-ANE `740.8 tok/s` Prefill
+- **Decode Barrier Wall & Kernel Fusion (`1,100 -> 749` dispatches/step, `708 -> 517` barriers/step):**
+  - `qwen4_hc_norm_down.comp`: fuses Group RMSNorm (`16 KB` `shared uvec4`) + `down_proj` + `inject_proj` into 1 dispatch (eliminates 81 barriers & 81 4-WG stalls).
+  - `qwen4_moe_down_fused.comp`: fuses `down_proj` over all 8 routed experts + weighted combine + `shared_out` + `hc_inject` into 512 WGs (eliminates 40 barriers & `moe_down_tmp` R/W).
+  - `qwen4_sh_gate_up.comp`: fuses Shared Expert `gate+up+SiLU*up` (eliminates 40 `silu_mul` dispatches and overlaps `sh_down` with `moe_router(p1)`).
+  - Fused `out_mode == 4` (`hyper += bf16(val) * inject`) inside `qmm_affine8*` for `out_proj_gdn` & `o_proj` (eliminates 40 `hc_fuse(mode=2)` dispatches & barriers).
+  - Fused `qwen4_gdn_conv.comp` (`mode=2`: `conv1d + SiLU + L2 norm_qk`) and 4-row-per-subgroup `qwen4_gdn_delta.comp` (256 WGs = 1 single wave on 64 cores, 4x `q/k/g/beta` reuse), plus pure-compute barriers in [vk_ctx.zig](src/backend/vk_ctx.zig).
+  - Warm full 40-layer latency: `S=1: 13.59 ms` (**73.6 tok/s** ceiling), `S=4: 30.27 ms`, `S=8: 51.86 ms` (**16/16** `S=8` & **13/13** `commitSpec` exact).
+  - End-to-end 512-token decode (Borealis ICD, **512/512 exact greedy parity** across plain, MTP, and DFlash2):
+    - Built-in MTP (`gamma=1`): **77.70 tok/s** direct code (`90.0%` accept, `12.87 ms/tok`, **4.28x** faster than `mlx-lm` MTP) / **73.53–74.80 tok/s** thinking (`83.2–86.5%` accept).
+    - Plain `S=1`: **70.25 tok/s** (warm PLE cache) / **55.93–58.20 tok/s** (cold mmap PLE).
+    - DFlash2 adaptive (`max_d=4`): **64.65 tok/s** direct code / **63.33–66.99 tok/s** thinking (**512/512 exact parity**).
+- **Hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) + Expanded Dual-ANE Prefill (`S=512`):**
+  - Enabled `VK_KHR_cooperative_matrix` + `vulkanMemoryModel` in [vk_ctx.zig](src/backend/vk_ctx.zig) and upgraded all 4 prefill GEMM shaders (`qmm_affine8_gemm`, `qwen4_hc_up_gemm`, `qwen4_moe_gate_up_gemm`, `qwen4_moe_down_gemm`) to Apple G13D hardware `16x16x16 FP16->FP32` `simd_matrix_fmadd32` in dual-`RowMajor` (`W @ X^T`) layout (triggering Borealis's `VEC2` `i16,xy` fragment load fast path on both operands).
+  - Added `gl_NumWorkGroups.z` Split-K (`sk=8`) on `hc.down` (`116.9 -> 35.8 ms`, **3.27x**), 2D parallel `gdn_conv + norm_qk` (`2.67 ms`), 4-row-per-subgroup `gdn_delta` (`72.3 -> 37.0 ms`, **1.95x**), and workgroup-uniform `cnt <= 16` fast path + native FP16 affine4 dequant on MoE GEMMs (`444.5 -> 292.5 ms`).
+  - Vectorized Dual-ANE staging (`NEON f32x8` minimax `fastExp8` SiLU + 128-bit DMA loads, cutting `SE` wall time `162 -> 42 ms`) and expanded Dual-ANE offload via [compile_qwen4_ane_gdn_z.py](scripts/compile_qwen4_ane_gdn_z.py) to run **both** 40x Shared Expert AND 30x GDN `in_proj_z` (**220 live H13J handles**, `386.5 GFLOPs` offloaded concurrently with GPU).
+
+| Prefill Mode (512 tokens, 40 layers, Borealis ICD) | Total Time | Throughput | Speedup vs `S=16` | Next Token | Dual-ANE Telemetry |
+|---|---:|---:|---:|---:|---|
+| GPU-only `S=16 x 32` | 2708.92 ms | 189.0 tok/s | 1.00x | `271` | — |
+| GPU-only `S=512` (M3c baseline) | 1078.13 ms | 474.9 tok/s | 2.51x | `271` | — |
+| GPU + Dual-ANE SE `S=512` (M3c baseline) | 1003.69 ms | 510.1 tok/s | 2.70x | `271` | `accel0/1`: +80 jobs each (`~15.5 ms` busy) |
+| **GPU-only `S=512` (M5 `coopmat` + Split-K + parallel GDN)** | **738.86 ms** | **693.0 tok/s** | **3.67x** | **`271`** | — |
+| **GPU + Dual-ANE SE + GDN-Z `S=512` (M5 async overlap)** | **691.11 ms** | **740.8 tok/s** | **3.92x** (**+45%** vs M3c) | **`271`** | `accel0`: +110 jobs (`37.42 ms`), `accel1`: +110 jobs (`37.35 ms`) |
 
 ## Build & Verify
 

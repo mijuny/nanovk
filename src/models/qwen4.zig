@@ -19,6 +19,7 @@ const spv_embed_affine8 align(4) = @embedFile("spv_embed_affine8").*;
 const spv_silu_mul_bf16 align(4) = @embedFile("spv_silu_mul_bf16").*;
 const spv_argmax_softcap align(4) = @embedFile("spv_inkling_argmax_softcap").*;
 const spv_hc_fuse align(4) = @embedFile("spv_qwen4_hc_fuse").*;
+const spv_hc_norm_down align(4) = @embedFile("spv_qwen4_hc_norm_down").*;
 const spv_hc_up_gemm align(4) = @embedFile("spv_qwen4_hc_up_gemm").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
 const spv_gdn_conv align(4) = @embedFile("spv_qwen4_gdn_conv").*;
@@ -29,6 +30,8 @@ const spv_attn_sdpa align(4) = @embedFile("spv_qwen4_attn_sdpa").*;
 const spv_moe_router align(4) = @embedFile("spv_qwen4_moe_router").*;
 const spv_moe_gate_up align(4) = @embedFile("spv_qwen4_moe_gate_up").*;
 const spv_moe_down_combine align(4) = @embedFile("spv_qwen4_moe_down_combine").*;
+const spv_moe_down_fused align(4) = @embedFile("spv_qwen4_moe_down_fused").*;
+const spv_sh_gate_up align(4) = @embedFile("spv_qwen4_sh_gate_up").*;
 const spv_moe_group align(4) = @embedFile("spv_qwen4_moe_group").*;
 const spv_moe_gate_up_batched align(4) = @embedFile("spv_qwen4_moe_gate_up_batched").*;
 const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*;
@@ -82,6 +85,7 @@ pub const QmmAffine8Push = extern struct {
     s_addr: u64,
     b_addr: u64,
     y_addr: u64,
+    extra_addr: u64 = 0,
     M: u32,
     K: u32,
     group_size: u32,
@@ -259,6 +263,50 @@ const HcUpGemmPush = extern struct {
     S: u32,
     eps: f32,
     _pad: u32 = 0,
+};
+
+const HcNormDownPush = extern struct {
+    hyper_addr: u64,
+    hc_norm_addr: u64,
+    hc_normed_addr: u64,
+    down_w_addr: u64,
+    down_s_addr: u64,
+    down_b_addr: u64,
+    down_out_addr: u64,
+    inj_w_addr: u64,
+    inj_s_addr: u64,
+    inj_b_addr: u64,
+    inj_out_addr: u64,
+    eps: f32,
+    _pad: u32 = 0,
+};
+
+const MoeDownFusedPush = extern struct {
+    mid_addr: u64,
+    w_addr: u64,
+    s_addr: u64,
+    b_addr: u64,
+    idx_addr: u64,
+    rw_addr: u64,
+    sh_out_addr: u64,
+    sh_egate_addr: u64,
+    hc_inject_addr: u64,
+    hyper_addr: u64,
+    M: u32,
+    K: u32,
+};
+
+const ShGateUpPush = extern struct {
+    x_addr: u64,
+    gw_addr: u64,
+    gs_addr: u64,
+    gb_addr: u64,
+    uw_addr: u64,
+    us_addr: u64,
+    ub_addr: u64,
+    out_addr: u64,
+    H: u32,
+    K: u32,
 };
 
 const MoeGroupPush = extern struct {
@@ -628,6 +676,7 @@ pub const Pipelines = struct {
     silu_mul: vk_ctx.ComputePipeline,
     argmax: vk_ctx.ComputePipeline,
     hc_fuse: vk_ctx.ComputePipeline,
+    hc_norm_down: vk_ctx.ComputePipeline,
     hc_up_gemm: vk_ctx.ComputePipeline,
     ple_post: vk_ctx.ComputePipeline,
     gdn_conv: vk_ctx.ComputePipeline,
@@ -638,6 +687,8 @@ pub const Pipelines = struct {
     moe_router: vk_ctx.ComputePipeline,
     moe_gate_up: vk_ctx.ComputePipeline,
     moe_down_combine: vk_ctx.ComputePipeline,
+    moe_down_fused: vk_ctx.ComputePipeline,
+    sh_gate_up: vk_ctx.ComputePipeline,
     moe_group: vk_ctx.ComputePipeline,
     moe_gate_up_batched: vk_ctx.ComputePipeline,
     moe_down_batched: vk_ctx.ComputePipeline,
@@ -656,6 +707,7 @@ pub const Pipelines = struct {
             .silu_mul = try ctx.createPipeline(&spv_silu_mul_bf16, @sizeOf(SiluMulPush)),
             .argmax = try ctx.createPipeline(&spv_argmax_softcap, @sizeOf(ArgmaxPush)),
             .hc_fuse = try ctx.createPipeline(&spv_hc_fuse, @sizeOf(HcFusePush)),
+            .hc_norm_down = try ctx.createPipeline(&spv_hc_norm_down, @sizeOf(HcNormDownPush)),
             .hc_up_gemm = try ctx.createPipeline(&spv_hc_up_gemm, @sizeOf(HcUpGemmPush)),
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
             .gdn_conv = try ctx.createPipeline(&spv_gdn_conv, @sizeOf(GdnConvPush)),
@@ -666,6 +718,8 @@ pub const Pipelines = struct {
             .moe_router = try ctx.createPipeline(&spv_moe_router, @sizeOf(MoeRouterPush)),
             .moe_gate_up = try ctx.createPipeline(&spv_moe_gate_up, @sizeOf(MoeGateUpPush)),
             .moe_down_combine = try ctx.createPipeline(&spv_moe_down_combine, @sizeOf(MoeDownCombinePush)),
+            .moe_down_fused = try ctx.createPipeline(&spv_moe_down_fused, @sizeOf(MoeDownFusedPush)),
+            .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
@@ -685,6 +739,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.silu_mul);
         ctx.destroyPipeline(self.argmax);
         ctx.destroyPipeline(self.hc_fuse);
+        ctx.destroyPipeline(self.hc_norm_down);
         ctx.destroyPipeline(self.hc_up_gemm);
         ctx.destroyPipeline(self.ple_post);
         ctx.destroyPipeline(self.gdn_conv);
@@ -695,6 +750,8 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_router);
         ctx.destroyPipeline(self.moe_gate_up);
         ctx.destroyPipeline(self.moe_down_combine);
+        ctx.destroyPipeline(self.moe_down_fused);
+        ctx.destroyPipeline(self.sh_gate_up);
         ctx.destroyPipeline(self.moe_group);
         ctx.destroyPipeline(self.moe_gate_up_batched);
         ctx.destroyPipeline(self.moe_down_batched);
@@ -1188,12 +1245,13 @@ pub const Qwen4Model = struct {
         return self.scratch.addr + off;
     }
 
-    fn dispatchQmm8(
+    fn dispatchQmm8Extra(
         self: *const Qwen4Model,
         b: *vk_ctx.VkCtx.CmdBatch,
         q: QuantLinear,
         x_addr: u64,
         y_addr: u64,
+        extra_addr: u64,
         M: u32,
         K: u32,
         group_size: u32,
@@ -1206,6 +1264,7 @@ pub const Qwen4Model = struct {
             .s_addr = q.s,
             .b_addr = q.b,
             .y_addr = y_addr,
+            .extra_addr = extra_addr,
             .M = M,
             .K = K,
             .group_size = group_size,
@@ -1214,11 +1273,26 @@ pub const Qwen4Model = struct {
         };
         if (S <= 1) {
             b.dispatch(self.pipes.qmm_affine8, &pc, (M + 3) / 4, 1, 1);
-        } else if (S >= 32 and M >= 1024) {
-            b.dispatch(self.pipes.qmm_affine8_gemm, &pc, (M + 63) / 64, (S + 31) / 32, 1);
+        } else if (S >= 32 and M >= 256) {
+            b.dispatch(self.pipes.qmm_affine8_gemm, &pc, (M + 63) / 64, (S + 63) / 64, 1);
         } else {
             b.dispatch(self.pipes.qmm_affine8_s8, &pc, (M + 3) / 4, (S + 7) / 8, 1);
         }
+    }
+
+    fn dispatchQmm8(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        q: QuantLinear,
+        x_addr: u64,
+        y_addr: u64,
+        M: u32,
+        K: u32,
+        group_size: u32,
+        S: u32,
+        out_mode: u32,
+    ) void {
+        self.dispatchQmm8Extra(b, q, x_addr, y_addr, 0, M, K, group_size, S, out_mode);
     }
 
     fn recordRoutedMoe(
@@ -1265,7 +1339,7 @@ pub const Qwen4Model = struct {
                 .K = DIM,
             };
             if (S >= 32) {
-                b.dispatch(self.pipes.moe_gate_up_gemm, &gu_b, (MOE_INTER + 31) / 32, max_tiles, 1);
+                b.dispatch(self.pipes.moe_gate_up_gemm, &gu_b, (MOE_INTER + 63) / 64, max_tiles, 1);
             } else {
                 b.dispatch(self.pipes.moe_gate_up_batched, &gu_b, MOE_INTER / 4, max_tiles, 1);
             }
@@ -1333,30 +1407,27 @@ pub const Qwen4Model = struct {
     }
 
     fn recordHcMixFrom(self: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, hc: HcWeights, hyper_addr: u64, S: u32) void {
-        // 1. Group RMSNorm (4 independent 2048-dim RMSNorms -> hc_normed[S, 8192])
-        const norm_pc = HcFusePush{
-            .a_addr = hyper_addr,
-            .b_addr = hc.hc_norm,
-            .c_addr = self.sAddr(self.sl.hc_normed),
-            .d_addr = 0,
-            .e_addr = 0,
-            .f_addr = 0,
-            .dim = DIM,
-            .lowrank = HC_LOWRANK,
+        // 1. Super-fused Group RMSNorm + down_proj (silu(x/4)) + block_inject (2*sigmoid(x/4)) in ONE dispatch!
+        //    Serves hc_normed[8192] directly from 16 KB shared memory, eliminating 81 barriers/step!
+        const has_inj = (hc.inject.w != 0);
+        const nd_pc = HcNormDownPush{
+            .hyper_addr = hyper_addr,
+            .hc_norm_addr = hc.hc_norm,
+            .hc_normed_addr = self.sAddr(self.sl.hc_normed),
+            .down_w_addr = hc.down.w,
+            .down_s_addr = hc.down.s,
+            .down_b_addr = hc.down.b,
+            .down_out_addr = self.sAddr(self.sl.hc_down_act),
+            .inj_w_addr = hc.inject.w,
+            .inj_s_addr = hc.inject.s,
+            .inj_b_addr = hc.inject.b,
+            .inj_out_addr = self.sAddr(self.sl.hc_inject),
             .eps = RMS_EPS,
-            .mode = 0,
         };
-        b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
+        b.dispatch(self.pipes.hc_norm_down, &nd_pc, if (has_inj) 65 else 64, S, 1);
         b.barrier();
 
-        // 2. Concurrent down_proj (with fused silu(x/4)!) + block_inject (with fused 2*sigmoid(x/4)!)
-        self.dispatchQmm8(b, hc.down, self.sAddr(self.sl.hc_normed), self.sAddr(self.sl.hc_down_act), HC_LOWRANK, HC_DIM, 64, S, 2);
-        if (hc.inject.w != 0) {
-            self.dispatchQmm8(b, hc.inject, self.sAddr(self.sl.hc_normed), self.sAddr(self.sl.hc_inject), HC_COUNT, HC_DIM, 64, S, 3);
-        }
-        b.barrier();
-
-        // 3. Fused up_proj + sigmoid * normed + mean_4 -> mixed[S, 2048] (ZERO 8192-el buffer!)
+        // 2. Fused up_proj + sigmoid * normed + mean_4 -> mixed[S, 2048]
         const up_pc = HcFusePush{
             .a_addr = self.sAddr(self.sl.hc_down_act),
             .b_addr = hc.up.w,
@@ -1725,7 +1796,7 @@ pub const Qwen4Model = struct {
                 self.dispatchQmm8(&b, lw.in_proj_b, self.sAddr(self.sl.mixed), b_addr, GDN_NV, DIM, 64, S, 0);
                 b.barrier();
 
-                // Conv1d (k=4) + SiLU
+                // Fused Conv1d (k=4) + SiLU + L2 normalize Q/K in ONE dispatch (eliminates 30 barriers!)
                 const cv_pc = GdnConvPush{
                     .x_addr = self.sAddr(self.sl.gdn_qkv),
                     .state_addr = gc.conv_addr,
@@ -1736,25 +1807,9 @@ pub const Qwen4Model = struct {
                     .key_dim = GDN_KEY_DIM,
                     .S = S,
                     .eps = RMS_EPS,
-                    .mode = 0,
+                    .mode = 2,
                 };
-                b.dispatch(self.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
-                b.barrier();
-
-                // L2 normalize Q (with *1/sqrt(128)) and K
-                const nqk_pc = GdnConvPush{
-                    .x_addr = qkv_silu_addr,
-                    .state_addr = 0,
-                    .w_addr = 0,
-                    .out_addr = 0,
-                    .hist_addr = 0,
-                    .C = GDN_CONV_DIM,
-                    .key_dim = GDN_KEY_DIM,
-                    .S = S,
-                    .eps = RMS_EPS,
-                    .mode = 1,
-                };
-                b.dispatch(self.pipes.gdn_conv, &nqk_pc, 32, S, 1);
+                b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                 b.barrier();
 
                 // Fused Multi-Token S=1..16 GatedDeltaNet Recurrence (in-register! ZERO 1 GB rollback snapshots!)
@@ -1769,10 +1824,10 @@ pub const Qwen4Model = struct {
                     .S = S,
                     .flags = if (spec_verify) 1 else 3, // bit 0=write_y, bit 1=write_state
                 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
 
-                // RMSNormGated (sigmoid(z)) -> out_proj
+                // RMSNormGated (sigmoid(z)) -> fused out_proj + HC inject directly into hyper!
                 const ng_pc = RmsNormGatedPush{
                     .x_addr = self.sAddr(self.sl.gdn_y),
                     .z_addr = self.sAddr(self.sl.gdn_z),
@@ -1783,7 +1838,7 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                 b.barrier();
 
-                self.dispatchQmm8(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.block_out), DIM, GDN_VAL_DIM, 64, S, 0);
+                self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                 b.barrier();
             } else {
                 const ac = self.attn_caches[lw.attn_idx];
@@ -1826,31 +1881,16 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S, 1);
                 b.barrier();
 
-                self.dispatchQmm8(&b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.block_out), DIM, ATTN_Q_DIM, 64, S, 0);
+                // Fused o_proj + HC inject directly into hyper (eliminates 10 barriers!)
+                self.dispatchQmm8Extra(&b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
                 b.barrier();
             }
-
-            // C. Inject token mixer output into hyper[S, 4, 2048]
-            const inj_pc = HcFusePush{
-                .a_addr = self.sAddr(self.sl.hyper),
-                .b_addr = self.sAddr(self.sl.block_out),
-                .c_addr = self.sAddr(self.sl.hc_inject),
-                .d_addr = 0,
-                .e_addr = 0,
-                .f_addr = 0,
-                .dim = DIM,
-                .lowrank = HC_LOWRANK,
-                .eps = RMS_EPS,
-                .mode = 2,
-            };
-            b.dispatch(self.pipes.hc_fuse, &inj_pc, (DIM + 127) / 128, S, 1);
-            b.barrier();
 
             // D. MLP Hyper-Connection Mix
             self.recordHcMix(&b, lw.mlp_hc, S);
 
-            // E. SparseMoeBlock + Shared Expert CONCURRENTLY!
-            //    Phase 0: Router GEMV + Shared Expert gate_proj + up_proj + shared_expert_gate ALL IN PARALLEL!
+            // E. SparseMoeBlock + Shared Expert CONCURRENTLY (4 barriers total, zero 1-WG stalls!)
+            //    Phase 0: Router GEMV + Fused Shared Expert gate+up+SiLU + shared_expert_gate ALL IN PARALLEL!
             const rp0 = MoeRouterPush{
                 .x_addr = self.sAddr(self.sl.mixed),
                 .w_addr = lw.router_w,
@@ -1862,12 +1902,23 @@ pub const Qwen4Model = struct {
                 .phase = 0,
             };
             b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
-            self.dispatchQmm8(&b, lw.sh_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_gate_out), SHARED_INTER, DIM, 128, S, 0);
-            self.dispatchQmm8(&b, lw.sh_up, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_up_out), SHARED_INTER, DIM, 128, S, 0);
+            const sh_gu = ShGateUpPush{
+                .x_addr = self.sAddr(self.sl.mixed),
+                .gw_addr = lw.sh_gate.w,
+                .gs_addr = lw.sh_gate.s,
+                .gb_addr = lw.sh_gate.b,
+                .uw_addr = lw.sh_up.w,
+                .us_addr = lw.sh_up.s,
+                .ub_addr = lw.sh_up.b,
+                .out_addr = self.sAddr(self.sl.sh_mid),
+                .H = SHARED_INTER,
+                .K = DIM,
+            };
+            b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
             self.dispatchQmm8(&b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
             b.barrier();
 
-            //    Phase 1: Router top-8 softmax + Shared Expert SiLU*Up CONCURRENTLY!
+            //    Phase 1: Router top-8 softmax HIDDEN BEHIND Shared Expert down_proj CONCURRENTLY!
             const rp1 = MoeRouterPush{
                 .x_addr = self.sAddr(self.sl.router_logits),
                 .w_addr = 0,
@@ -1878,35 +1929,45 @@ pub const Qwen4Model = struct {
                 .top_k = TOP_K,
                 .phase = 1,
             };
-            const sm_pc = SiluMulPush{
-                .gate_addr = self.sAddr(self.sl.sh_gate_out),
-                .up_addr = self.sAddr(self.sl.sh_up_out),
-                .out_addr = self.sAddr(self.sl.sh_mid),
-                .N = S * SHARED_INTER,
-            };
             b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
-            b.dispatch(self.pipes.silu_mul, &sm_pc, (S * SHARED_INTER + 255) / 256, 1, 1);
+            self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
-            //    Phase 2 & 3: Routed MoE Gate+Up+SiLU + Down (expert-coalesced for S>=4!) + Shared Expert down_proj
-            self.recordRoutedMoe(&b, lw, self.scratch.addr, self.sl, S, true);
-            b.barrier();
-
-            //    Phase 4: Fused MoE weighted combine + sigmoid(shared_gate)*shared_out + MLP HC Inject!
-            const dn1 = MoeDownCombinePush{
-                .mid_addr = self.sAddr(self.sl.moe_down_tmp),
-                .w_addr = self.sAddr(self.sl.sh_out),
-                .s_addr = self.sAddr(self.sl.sh_egate),
-                .b_addr = self.sAddr(self.sl.hc_inject),
-                .idx_addr = self.sAddr(self.sl.top8_w),
-                .out_addr = self.sAddr(self.sl.hyper),
-                .M = DIM,
-                .K = MOE_INTER,
+            //    Phase 2: Routed MoE Gate+Up+SiLU
+            const gu_pc = MoeGateUpPush{
+                .x_addr = self.sAddr(self.sl.mixed),
+                .gw_addr = lw.sw_gate.w,
+                .gs_addr = lw.sw_gate.s,
+                .gb_addr = lw.sw_gate.b,
+                .uw_addr = lw.sw_up.w,
+                .us_addr = lw.sw_up.s,
+                .ub_addr = lw.sw_up.b,
+                .idx_addr = self.sAddr(self.sl.top8_idx),
+                .out_addr = self.sAddr(self.sl.moe_mid),
+                .H = MOE_INTER,
+                .K = DIM,
                 .top_k = TOP_K,
                 .group_size = 64,
-                .phase = 1,
             };
-            b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+            b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+            b.barrier();
+
+            //    Phase 3: Super-fused MoE down_proj (all 8 experts) + weighted combine + shared_out + HC Inject!
+            const dnf = MoeDownFusedPush{
+                .mid_addr = self.sAddr(self.sl.moe_mid),
+                .w_addr = lw.sw_down.w,
+                .s_addr = lw.sw_down.s,
+                .b_addr = lw.sw_down.b,
+                .idx_addr = self.sAddr(self.sl.top8_idx),
+                .rw_addr = self.sAddr(self.sl.top8_w),
+                .sh_out_addr = self.sAddr(self.sl.sh_out),
+                .sh_egate_addr = self.sAddr(self.sl.sh_egate),
+                .hc_inject_addr = self.sAddr(self.sl.hc_inject),
+                .hyper_addr = self.sAddr(self.sl.hyper),
+                .M = DIM,
+                .K = MOE_INTER,
+            };
+            b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
             b.barrier();
         }
 
@@ -2005,7 +2066,7 @@ pub const Qwen4Model = struct {
                 .S = keep,
                 .flags = 2, // write_state ONLY!
             };
-            b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+            b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
         }
     }
 
@@ -2083,7 +2144,7 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.gdn_conv, &nqk_pc, 32, S, 1);
                 b.barrier();
                 const dl_pc = GdnDeltaPush{ .qkv_addr = self.sAddr(self.sl.gdn_qkv_silu), .a_addr = self.sAddr(self.sl.gdn_a), .b_addr = self.sAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = self.sAddr(self.sl.gdn_y), .S = S, .flags = 3 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = self.sAddr(self.sl.gdn_y), .z_addr = self.sAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.sAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
@@ -2175,11 +2236,50 @@ pub const Qwen4Model = struct {
         b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
         b.barrier();
 
-        self.dispatchQmm8(b, hc.down, base + pl.hc_normed, base + pl.hc_down_act, HC_LOWRANK, HC_DIM, 64, S, 2);
-        if (hc.inject.w != 0) {
-            self.dispatchQmm8(b, hc.inject, base + pl.hc_normed, base + pl.hc_inject, HC_COUNT, HC_DIM, 64, S, 3);
+        if (S >= 32) {
+            // Split-K = 8 on hc.down (M=256, K=8192 -> 4*8*8 = 256 WGs = full 64-core M1 Ultra saturation!)
+            // Partials f32[8, S, 256] (4 MiB) fit safely in unused pl.gdn_qkv (8 MiB)!
+            const sk: u32 = 8;
+            const down_pc = QmmAffine8Push{
+                .x_addr = base + pl.hc_normed,
+                .w_addr = hc.down.w,
+                .s_addr = hc.down.s,
+                .b_addr = hc.down.b,
+                .y_addr = base + pl.hc_down_act,
+                .extra_addr = base + pl.gdn_qkv,
+                .M = HC_LOWRANK,
+                .K = HC_DIM,
+                .group_size = 64,
+                .S = S,
+                .out_mode = 2,
+            };
+            b.dispatch(self.pipes.qmm_affine8_gemm, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
+            if (hc.inject.w != 0) {
+                self.dispatchQmm8(b, hc.inject, base + pl.hc_normed, base + pl.hc_inject, HC_COUNT, HC_DIM, 64, S, 3);
+            }
+            b.barrier();
+
+            const red_pc = HcFusePush{
+                .a_addr = base + pl.gdn_qkv,
+                .b_addr = base + pl.hc_down_act,
+                .c_addr = 0,
+                .d_addr = 0,
+                .e_addr = 0,
+                .f_addr = 0,
+                .dim = S * HC_LOWRANK,
+                .lowrank = sk,
+                .eps = 2.0,
+                .mode = 3,
+            };
+            b.dispatch(self.pipes.hc_fuse, &red_pc, (S * HC_LOWRANK + 127) / 128, 1, 1);
+            b.barrier();
+        } else {
+            self.dispatchQmm8(b, hc.down, base + pl.hc_normed, base + pl.hc_down_act, HC_LOWRANK, HC_DIM, 64, S, 2);
+            if (hc.inject.w != 0) {
+                self.dispatchQmm8(b, hc.inject, base + pl.hc_normed, base + pl.hc_inject, HC_COUNT, HC_DIM, 64, S, 3);
+            }
+            b.barrier();
         }
-        b.barrier();
 
         if (S >= 32) {
             const up_g = HcUpGemmPush{
@@ -2193,7 +2293,7 @@ pub const Qwen4Model = struct {
                 .S = S,
                 .eps = RMS_EPS,
             };
-            b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 31) / 32, 1);
+            b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
         } else {
             const up_pc = HcFusePush{
                 .a_addr = base + pl.hc_down_act,
@@ -2344,23 +2444,28 @@ pub const Qwen4Model = struct {
                     m.dispatchQmm8(b, lw.in_proj_b, base_a + pl_a.mixed, base_a + pl_a.gdn_b, GDN_NV, DIM, 64, S_a, 0);
                     b.barrier();
 
-                    const cv_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base_a + pl_a.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 0 };
-                    b.dispatch(m.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
-                    b.barrier();
-
-                    const nqk_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv_silu, .state_addr = 0, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 1 };
-                    b.dispatch(m.pipes.gdn_conv, &nqk_pc, 32, S_a, 1);
-                    b.barrier();
+                    if (S_a >= 16) {
+                        const cv3_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base_a + pl_a.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 3 };
+                        b.dispatch(m.pipes.gdn_conv, &cv3_pc, (GDN_CONV_DIM + 127) / 128, (S_a + 7) / 8, 1);
+                        b.barrier();
+                        const cv4_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 4 };
+                        b.dispatch(m.pipes.gdn_conv, &cv4_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
+                        // Note: mode=4 writes gc.conv_addr only; gdn_delta reads gdn_qkv_silu -> runs CONCURRENTLY with gdn_delta!
+                    } else {
+                        const cv_pc = GdnConvPush{ .x_addr = base_a + pl_a.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base_a + pl_a.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S_a, .eps = RMS_EPS, .mode = 2 };
+                        b.dispatch(m.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
+                        b.barrier();
+                    }
 
                     const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
-                    b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                    b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                     b.barrier();
 
                     const ng_pc = RmsNormGatedPush{ .x_addr = base_a + pl_a.gdn_y, .z_addr = base_a + pl_a.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base_a + pl_a.gdn_norm_out, .eps = RMS_EPS };
                     b.dispatch(m.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S_a, 1);
                     b.barrier();
 
-                    m.dispatchQmm8(b, lw.out_proj_gdn, base_a + pl_a.gdn_norm_out, base_a + pl_a.block_out, DIM, GDN_VAL_DIM, 64, S_a, 0);
+                    m.dispatchQmm8Extra(b, lw.out_proj_gdn, base_a + pl_a.gdn_norm_out, base_a + pl_a.hyper, base_a + pl_a.hc_inject, DIM, GDN_VAL_DIM, 64, S_a, 4);
                     b.barrier();
                 } else {
                     const ac = m.attn_caches[lw.attn_idx];
@@ -2377,13 +2482,9 @@ pub const Qwen4Model = struct {
                     b.dispatch(m.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S_a, 1);
                     b.barrier();
 
-                    m.dispatchQmm8(b, lw.o_proj, base_a + pl_a.attn_out, base_a + pl_a.block_out, DIM, ATTN_Q_DIM, 64, S_a, 0);
+                    m.dispatchQmm8Extra(b, lw.o_proj, base_a + pl_a.attn_out, base_a + pl_a.hyper, base_a + pl_a.hc_inject, DIM, ATTN_Q_DIM, 64, S_a, 4);
                     b.barrier();
                 }
-
-                const inj_pc = HcFusePush{ .a_addr = base_a + pl_a.hyper, .b_addr = base_a + pl_a.block_out, .c_addr = base_a + pl_a.hc_inject, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = DIM, .lowrank = HC_LOWRANK, .eps = RMS_EPS, .mode = 2 };
-                b.dispatch(m.pipes.hc_fuse, &inj_pc, (DIM + 127) / 128, S_a, 1);
-                b.barrier();
 
                 m.recordHcMixOn(b, lw.mlp_hc, base_a, pl_a, base_a + pl_a.hyper, S_a);
             }
@@ -2436,24 +2537,99 @@ pub const Qwen4Model = struct {
             gpu_attn_ns = nowNs() - t_g0;
         } else {
             // GPU + Dual-ANE Concurrent Offload for S = 512!
+            //   - On all 40 layers: Dual-ANE runs Shared Expert concurrently with GPU Routed MoE!
+            //   - On all 30 GDN layers (when gdn_z bank loaded): Dual-ANE ALSO runs GDN in_proj_z
+            //     concurrently with GPU (in_proj_qkv + a + b + gdn_conv + gdn_delta)!
             const bank = ane_se.?;
             const mixed_host: [*]const u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.mixed))));
             const sh_out_host: [*]u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.sh_out))));
+            const gdn_z_host: [*]u16 = @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.gdn_z))));
 
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
 
-                // Submit A: [prev layer's MoE+Shared combine] + layer l Token Mixer + mlp_hc -> mixed[512, 2048]
-                const ta0 = nowNs();
-                try b.begin();
-                if (l > 0) {
-                    const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
-                    b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                if (bank.has_gdn_z and !lw.is_full_attn) {
+                    const gc = self.gdn_caches[lw.gdn_idx];
+
+                    // Submit A1: [prev MoE combine] + [L0 embed / dflash tap / PLE] + attn_hc -> mixed[512, 2048]
+                    const ta0 = nowNs();
+                    try b.begin();
+                    if (l > 0) {
+                        const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+                        b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                        b.barrier();
+                    }
+                    if (l == 0) {
+                        const emb_pc = EmbedAffine8Push{ .w_addr = self.embed_tokens.w, .s_addr = self.embed_tokens.s, .b_addr = self.embed_tokens.b, .out_bf16 = base + pl.hyper, .tok_ids_addr = base + pl.tok_ids, .tok_id = 0, .dim = DIM, .group_size = 64, .tile_count = HC_COUNT };
+                        b.dispatch(self.pipes.embed_affine8, &emb_pc, S, 1, 1);
+                        b.barrier();
+                    }
+                    if (self.dflash_tap_addr != 0) {
+                        const tap_slot: ?u32 = switch (l) { 20 => 0, 24 => 1, 28 => 2, 32 => 3, 36 => 4, else => null };
+                        if (tap_slot) |slot| {
+                            const tap_pc = DflashTapPush{ .hyper_addr = base + pl.hyper, .tap_addr = self.dflash_tap_addr, .dim = DIM, .num_taps = 5, .tap_slot = slot };
+                            b.dispatch(self.pipes.dflash_tap, &tap_pc, DIM / 256, S, 1);
+                        }
+                    }
+                    if (lw.has_ple) {
+                        self.dispatchQmm8(&b, self.ple.key_proj, base + pl.ple_emb, base + pl.ple_key, HC_DIM, DIM, 64, S, 0);
+                        self.dispatchQmm8(&b, self.ple.value_proj, base + pl.ple_emb, base + pl.ple_val, DIM, DIM, 64, S, 0);
+                        b.barrier();
+                        const pg_pc = PlePostPush{ .a_addr = base + pl.ple_key, .b_addr = base + pl.hyper, .c_addr = base + pl.ple_val, .d_addr = self.ple.norm_key, .e_addr = self.ple.norm_query, .f_addr = self.ple.norm_conv, .g_addr = base + pl.ple_gated, .h_addr = base + pl.ple_conv_in, .dim = DIM, .S = S, .eps = RMS_EPS, .mode = 0 };
+                        b.dispatch(self.pipes.ple_post, &pg_pc, HC_COUNT, S, 1);
+                        b.barrier();
+                        const pc_pc = PlePostPush{ .a_addr = base + pl.ple_conv_in, .b_addr = base + pl.ple_gated, .c_addr = base + pl.hyper, .d_addr = self.ple.conv1d_w, .e_addr = self.sAddr(self.sl.ple_conv_state), .f_addr = 0, .g_addr = 0, .h_addr = 0, .dim = HC_DIM, .S = S, .eps = RMS_EPS, .mode = 1 };
+                        b.dispatch(self.pipes.ple_post, &pc_pc, (HC_DIM + 255) / 256, 1, 1);
+                        b.barrier();
+                    }
+                    self.recordHcMixOn(&b, lw.attn_hc, base, pl, base + pl.hyper, S);
+                    try b.submitAndWait();
+
+                    // Submit A2 (ASYNC): GPU runs in_proj_qkv + a + b + conv(3,4) + delta (NO in_proj_z!)
+                    try b.begin();
+                    self.dispatchQmm8(&b, lw.in_proj_qkv, base + pl.mixed, base + pl.gdn_qkv, GDN_CONV_DIM, DIM, 64, S, 0);
+                    self.dispatchQmm8(&b, lw.in_proj_a, base + pl.mixed, base + pl.gdn_a, GDN_NV, DIM, 64, S, 0);
+                    self.dispatchQmm8(&b, lw.in_proj_b, base + pl.mixed, base + pl.gdn_b, GDN_NV, DIM, 64, S, 0);
                     b.barrier();
+                    const cv3_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base + pl.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 3 };
+                    b.dispatch(self.pipes.gdn_conv, &cv3_pc, (GDN_CONV_DIM + 127) / 128, (S + 7) / 8, 1);
+                    b.barrier();
+                    const cv4_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 4 };
+                    b.dispatch(self.pipes.gdn_conv, &cv4_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
+                    const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
+                    b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    try b.submitAsync();
+
+                    // CONCURRENTLY: Dual-ANE computes GDN in_proj_z -> gdn_z[512, 4096]!
+                    const tz0 = nowNs();
+                    try bank.runGdnZ512(l, mixed_host, gdn_z_host);
+                    ane_ns += nowNs() - tz0;
+
+                    try b.wait();
+
+                    // Submit A3: rmsnorm_gated (using GPU gdn_y + Dual-ANE gdn_z) + out_proj_gdn + mlp_hc
+                    try b.begin();
+                    const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
+                    b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
+                    b.barrier();
+                    self.dispatchQmm8Extra(&b, lw.out_proj_gdn, base + pl.gdn_norm_out, base + pl.hyper, base + pl.hc_inject, DIM, GDN_VAL_DIM, 64, S, 4);
+                    b.barrier();
+                    self.recordHcMixOn(&b, lw.mlp_hc, base, pl, base + pl.hyper, S);
+                    try b.submitAndWait();
+                    gpu_attn_ns += nowNs() - ta0;
+                } else {
+                    // Submit A: [prev layer's MoE+Shared combine] + layer l Token Mixer + mlp_hc -> mixed[512, 2048]
+                    const ta0 = nowNs();
+                    try b.begin();
+                    if (l > 0) {
+                        const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+                        b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                        b.barrier();
+                    }
+                    recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
+                    try b.submitAndWait();
+                    gpu_attn_ns += nowNs() - ta0;
                 }
-                recordTokenMixerAndMlpHc(self, &b, l, base, pl, S);
-                try b.submitAndWait();
-                gpu_attn_ns += nowNs() - ta0;
 
                 // Submit B (ASYNC): Borealis GPU runs Routed MoE + sh_expert_gate (NO GPU shared expert!)
                 const tb0 = nowNs();
@@ -2532,7 +2708,7 @@ pub const Qwen4Model = struct {
         var b = self.ctx.batch();
 
         std.debug.print("\n  [prof] Qwen4 S=512 GPU component breakdown:\n", .{});
-        // 1a. 81x HC down+inject vs 81x HC up_proj
+        // 1a. 80x HC norm vs down vs inject vs up_proj
         {
             const t0 = nowNs();
             try b.begin();
@@ -2541,13 +2717,39 @@ pub const Qwen4Model = struct {
                     const norm_pc = HcFusePush{ .a_addr = base + pl.hyper, .b_addr = hc.hc_norm, .c_addr = base + pl.hc_normed, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = DIM, .lowrank = HC_LOWRANK, .eps = RMS_EPS, .mode = 0 };
                     b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
                     b.barrier();
-                    self.dispatchQmm8(&b, hc.down, base + pl.hc_normed, base + pl.hc_down_act, HC_LOWRANK, HC_DIM, 64, S, 2);
+                }
+            }
+            try b.submitAndWait();
+            std.debug.print("    80x HC group_norm:    {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+        }
+        {
+            const t0 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                for ([_]HcWeights{ self.layers[l].attn_hc, self.layers[l].mlp_hc }) |hc| {
+                    const sk: u32 = 8;
+                    const down_pc = QmmAffine8Push{ .x_addr = base + pl.hc_normed, .w_addr = hc.down.w, .s_addr = hc.down.s, .b_addr = hc.down.b, .y_addr = base + pl.hc_down_act, .extra_addr = base + pl.gdn_qkv, .M = HC_LOWRANK, .K = HC_DIM, .group_size = 64, .S = S, .out_mode = 2 };
+                    b.dispatch(self.pipes.qmm_affine8_gemm, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
+                    b.barrier();
+                    const red_pc = HcFusePush{ .a_addr = base + pl.gdn_qkv, .b_addr = base + pl.hc_down_act, .c_addr = 0, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = S * HC_LOWRANK, .lowrank = sk, .eps = 2.0, .mode = 3 };
+                    b.dispatch(self.pipes.hc_fuse, &red_pc, (S * HC_LOWRANK + 127) / 128, 1, 1);
+                    b.barrier();
+                }
+            }
+            try b.submitAndWait();
+            std.debug.print("    80x HC down_proj(sk8):{d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+        }
+        {
+            const t0 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                for ([_]HcWeights{ self.layers[l].attn_hc, self.layers[l].mlp_hc }) |hc| {
                     self.dispatchQmm8(&b, hc.inject, base + pl.hc_normed, base + pl.hc_inject, HC_COUNT, HC_DIM, 64, S, 3);
                     b.barrier();
                 }
             }
             try b.submitAndWait();
-            std.debug.print("    80x HC norm+down+inj: {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+            std.debug.print("    80x HC inject_proj:   {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
         }
         {
             const t0 = nowNs();
@@ -2555,7 +2757,7 @@ pub const Qwen4Model = struct {
             for (0..NUM_LAYERS) |l| {
                 for ([_]HcWeights{ self.layers[l].attn_hc, self.layers[l].mlp_hc }) |hc| {
                     const up_g = HcUpGemmPush{ .down_act_addr = base + pl.hc_down_act, .up_w_addr = hc.up.w, .up_s_addr = hc.up.s, .up_b_addr = hc.up.b, .normed_addr = base + pl.hc_normed, .mixed_addr = base + pl.mixed, .dim = DIM, .S = S, .eps = RMS_EPS };
-                    b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 31) / 32, 1);
+                    b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
                     b.barrier();
                 }
             }
@@ -2596,21 +2798,32 @@ pub const Qwen4Model = struct {
                 const lw = self.layers[l];
                 if (lw.is_full_attn) continue;
                 const gc = self.gdn_caches[lw.gdn_idx];
-                const cv_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base + pl.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 0 };
-                b.dispatch(self.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
+                const cv3_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = base + pl.gdn_qkv_silu, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 3 };
+                b.dispatch(self.pipes.gdn_conv, &cv3_pc, (GDN_CONV_DIM + 127) / 128, (S + 7) / 8, 1);
                 b.barrier();
-                const nqk_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv_silu, .state_addr = 0, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 1 };
-                b.dispatch(self.pipes.gdn_conv, &nqk_pc, 32, S, 1);
+                const cv4_pc = GdnConvPush{ .x_addr = base + pl.gdn_qkv, .state_addr = gc.conv_addr, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 4 };
+                b.dispatch(self.pipes.gdn_conv, &cv4_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
                 b.barrier();
+            }
+            try b.submitAndWait();
+            std.debug.print("    30x GDN conv+normqk:  {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+        }
+        {
+            const t0 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+                if (lw.is_full_attn) continue;
+                const gc = self.gdn_caches[lw.gdn_idx];
                 const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                 b.barrier();
             }
             try b.submitAndWait();
-            std.debug.print("    30x GDN conv+delta:   {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+            std.debug.print("    30x GDN delta+rmsn:   {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
         }
         {
             const t0 = nowNs();
@@ -2648,7 +2861,7 @@ pub const Qwen4Model = struct {
             try b.submitAndWait();
             std.debug.print("    10x FullAttention:    {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
         }
-        // 4. 40x Routed MoE vs Shared Expert
+        // 4. 40x Routed MoE split (router vs gate_up+down) + Shared Expert
         {
             const t0 = nowNs();
             try b.begin();
@@ -2660,11 +2873,37 @@ pub const Qwen4Model = struct {
                 const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
                 b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
                 b.barrier();
-                self.recordRoutedMoe(&b, lw, base, pl, S, false);
+            }
+            try b.submitAndWait();
+            std.debug.print("    40x MoE router:       {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+        }
+        {
+            const total_pairs = S * TOP_K;
+            const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
+            const t0 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+                const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
+                b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
+                b.barrier();
+                const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM };
+                b.dispatch(self.pipes.moe_gate_up_gemm, &gu_b, (MOE_INTER + 63) / 64, max_tiles, 1);
                 b.barrier();
             }
             try b.submitAndWait();
-            std.debug.print("    40x Routed MoE:       {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+            std.debug.print("    40x MoE grp+gate_up:  {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+
+            const t1 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+                const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER };
+                b.dispatch(self.pipes.moe_down_gemm, &dn_b, (DIM + 63) / 64, max_tiles, 1);
+                b.barrier();
+            }
+            try b.submitAndWait();
+            std.debug.print("    40x MoE down_gemm:    {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t1)) / 1e6});
         }
         {
             const t0 = nowNs();
@@ -2749,19 +2988,16 @@ pub const Qwen4Model = struct {
                         self.dispatchQmm8(&b, lw.in_proj_a, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_a), GDN_NV, DIM, 64, S, 0);
                         self.dispatchQmm8(&b, lw.in_proj_b, self.sAddr(self.sl.mixed), self.sAddr(self.sl.gdn_b), GDN_NV, DIM, 64, S, 0);
                         b.barrier();
-                        const cv_pc = GdnConvPush{ .x_addr = self.sAddr(self.sl.gdn_qkv), .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = self.sAddr(self.sl.gdn_qkv_silu), .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 0 };
-                        b.dispatch(self.pipes.gdn_conv, &cv_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
-                        b.barrier();
-                        const nqk_pc = GdnConvPush{ .x_addr = self.sAddr(self.sl.gdn_qkv_silu), .state_addr = 0, .w_addr = 0, .out_addr = 0, .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 1 };
-                        b.dispatch(self.pipes.gdn_conv, &nqk_pc, 32, S, 1);
+                        const cv_pc = GdnConvPush{ .x_addr = self.sAddr(self.sl.gdn_qkv), .state_addr = gc.conv_addr, .w_addr = lw.gdn_conv_w, .out_addr = self.sAddr(self.sl.gdn_qkv_silu), .hist_addr = 0, .C = GDN_CONV_DIM, .key_dim = GDN_KEY_DIM, .S = S, .eps = RMS_EPS, .mode = 2 };
+                        b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                         b.barrier();
                         const dl_pc = GdnDeltaPush{ .qkv_addr = self.sAddr(self.sl.gdn_qkv_silu), .a_addr = self.sAddr(self.sl.gdn_a), .b_addr = self.sAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = gc.state_addr, .y_addr = self.sAddr(self.sl.gdn_y), .S = S, .flags = 3 };
-                        b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                        b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                         b.barrier();
                         const ng_pc = RmsNormGatedPush{ .x_addr = self.sAddr(self.sl.gdn_y), .z_addr = self.sAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.sAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
                         b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                         b.barrier();
-                        self.dispatchQmm8(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.block_out), DIM, GDN_VAL_DIM, 64, S, 0);
+                        self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.sAddr(self.sl.gdn_norm_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -2807,24 +3043,19 @@ pub const Qwen4Model = struct {
                         const lw = self.layers[l];
                         const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
                         b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
-                        self.dispatchQmm8(&b, lw.sh_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_gate_out), SHARED_INTER, DIM, 128, S, 0);
-                        self.dispatchQmm8(&b, lw.sh_up, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_up_out), SHARED_INTER, DIM, 128, S, 0);
+                        const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
+                        b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
                         self.dispatchQmm8(&b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
                         b.barrier();
                         const rp1 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.sAddr(self.sl.top8_idx), .w_out_addr = self.sAddr(self.sl.top8_w), .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
-                        const sm_pc = SiluMulPush{ .gate_addr = self.sAddr(self.sl.sh_gate_out), .up_addr = self.sAddr(self.sl.sh_up_out), .out_addr = self.sAddr(self.sl.sh_mid), .N = S * SHARED_INTER };
                         b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
-                        b.dispatch(self.pipes.silu_mul, &sm_pc, (S * SHARED_INTER + 255) / 256, 1, 1);
+                        self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
                         b.barrier();
                         const gu_pc = MoeGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
                         b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
-                        self.dispatchQmm8(&b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
                         b.barrier();
-                        const dn0 = MoeDownCombinePush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_down_tmp), .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
-                        b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
-                        b.barrier();
-                        const dn1 = MoeDownCombinePush{ .mid_addr = self.sAddr(self.sl.moe_down_tmp), .w_addr = self.sAddr(self.sl.sh_out), .s_addr = self.sAddr(self.sl.sh_egate), .b_addr = self.sAddr(self.sl.hc_inject), .idx_addr = self.sAddr(self.sl.top8_w), .out_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
-                        b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                        const dnf = MoeDownFusedPush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .rw_addr = self.sAddr(self.sl.top8_w), .sh_out_addr = self.sAddr(self.sl.sh_out), .sh_egate_addr = self.sAddr(self.sl.sh_egate), .hc_inject_addr = self.sAddr(self.sl.hc_inject), .hyper_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
+                        b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
                         b.barrier();
                     }
                     try b.submitAndWait();

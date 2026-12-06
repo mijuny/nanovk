@@ -58,6 +58,7 @@ pub const DeviceInfo = struct {
     has_int8: bool,
     has_storage_16bit: bool,
     has_storage_8bit: bool,
+    has_coop_mat: bool,
 
     pub fn nameSlice(self: *const DeviceInfo) []const u8 {
         return self.name[0..self.name_len];
@@ -134,9 +135,31 @@ pub const VkCtx = struct {
         props2.pNext = &subgroup_props;
         vk.vkGetPhysicalDeviceProperties2(phys, &props2);
 
-        // Query Vulkan 1.1 / 1.2 / 1.3 features
+        // Check if VK_KHR_cooperative_matrix device extension is available
+        var ext_count: u32 = 0;
+        var has_coop_ext = false;
+        if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &ext_count, null) == vk.VK_SUCCESS and ext_count > 0) {
+            var ext_buf: [256]vk.VkExtensionProperties = undefined;
+            var n_ext: u32 = @min(ext_count, 256);
+            if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &n_ext, &ext_buf) == vk.VK_SUCCESS) {
+                const target = "VK_KHR_cooperative_matrix";
+                for (ext_buf[0..n_ext]) |ep| {
+                    const name_slice = std.mem.sliceTo(&ep.extensionName, 0);
+                    if (std.mem.eql(u8, name_slice, target)) {
+                        has_coop_ext = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Query Vulkan 1.1 / 1.2 / 1.3 + CooperativeMatrix features
+        var f_coop = std.mem.zeroes(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
+        f_coop.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
         var f13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
         f13.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        if (has_coop_ext) f13.pNext = &f_coop;
 
         var f12 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan12Features);
         f12.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -175,9 +198,17 @@ pub const VkCtx = struct {
         }
         const qf_idx = queue_family orelse return VkError.NoComputeQueue;
 
-        // Enable exact required Vulkan 1.1 + 1.2 + 1.3 compute/BDA features
+        // Enable exact required Vulkan 1.1 + 1.2 + 1.3 + CooperativeMatrix compute/BDA features
+        const enable_coop = has_coop_ext and f_coop.cooperativeMatrix == vk.VK_TRUE and
+            f12.vulkanMemoryModel == vk.VK_TRUE and f12.vulkanMemoryModelDeviceScope == vk.VK_TRUE;
+
+        var en_coop = std.mem.zeroes(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
+        en_coop.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        en_coop.cooperativeMatrix = if (enable_coop) vk.VK_TRUE else vk.VK_FALSE;
+
         var en13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
         en13.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        if (enable_coop) en13.pNext = &en_coop;
         en13.synchronization2 = f13.synchronization2;
         en13.maintenance4 = f13.maintenance4;
 
@@ -190,6 +221,8 @@ pub const VkCtx = struct {
         en12.shaderInt8 = f12.shaderInt8;
         en12.storageBuffer8BitAccess = f12.storageBuffer8BitAccess;
         en12.uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess;
+        en12.vulkanMemoryModel = f12.vulkanMemoryModel;
+        en12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
 
         var en11 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan11Features);
         en11.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -211,6 +244,7 @@ pub const VkCtx = struct {
             .pQueuePriorities = &q_prio,
         };
 
+        const dev_exts = [_][*:0]const u8{"VK_KHR_cooperative_matrix"};
         const dev_ci = vk.VkDeviceCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .pNext = &en11,
@@ -219,8 +253,8 @@ pub const VkCtx = struct {
             .pQueueCreateInfos = &q_ci,
             .enabledLayerCount = 0,
             .ppEnabledLayerNames = null,
-            .enabledExtensionCount = 0,
-            .ppEnabledExtensionNames = null,
+            .enabledExtensionCount = if (enable_coop) 1 else 0,
+            .ppEnabledExtensionNames = if (enable_coop) &dev_exts else null,
             .pEnabledFeatures = &en_core,
         };
 
@@ -288,6 +322,7 @@ pub const VkCtx = struct {
             .has_int8 = f12.shaderInt8 == vk.VK_TRUE,
             .has_storage_16bit = f11.storageBuffer16BitAccess == vk.VK_TRUE,
             .has_storage_8bit = f12.storageBuffer8BitAccess == vk.VK_TRUE,
+            .has_coop_mat = enable_coop,
         };
         for (props2.properties.deviceName, 0..) |ch, i| {
             info.name[i] = @bitCast(ch);
@@ -629,13 +664,13 @@ pub const VkCtx = struct {
             const mem_barrier = vk.VkMemoryBarrier{
                 .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .pNext = null,
-                .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
             };
             vk.vkCmdPipelineBarrier(
                 self.ctx.cmd_buf,
-                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
-                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
                 1,
                 &mem_barrier,

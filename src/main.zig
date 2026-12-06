@@ -1182,7 +1182,11 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     var ane_bank = try qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib, anec_dir);
     defer ane_bank.deinit();
     const ane_load_s = @as(f64, @floatFromInt(nowNs() - t_ane0)) / 1e9;
-    std.debug.print("Loaded Qwen4 ({d:.2} s) + 40-layer Dual-ANE Shared Expert bank ({d:.2} s, 160 handles)\n", .{ load_s, ane_load_s });
+    if (ane_bank.has_gdn_z) {
+        std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: 40x SE + 30x GDN in_proj_z, 220 handles)\n", .{ load_s, ane_load_s });
+    } else {
+        std.debug.print("Loaded Qwen4 ({d:.2} s) + 40-layer Dual-ANE Shared Expert bank ({d:.2} s, 160 handles)\n", .{ load_s, ane_load_s });
+    }
 
     // Deterministic 512-token prompt (repeating realistic ChatML + code tokens)
     const base_seq = [_]u32{
