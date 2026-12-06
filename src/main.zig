@@ -1204,6 +1204,7 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     std.debug.print("   Dual-ANE hw telemetry/run: accel0=+{d} jobs ({d:.2} ms busy), accel1=+{d} jobs ({d:.2} ms busy)\n", .{
         (st0_b.jobs - st0_a.jobs) / 3, hw0_ms, (st1_b.jobs - st1_a.jobs) / 3, hw1_ms,
     });
+    try model.profilePrefill512();
 }
 
 pub fn main(init: std.process.Init) !void {

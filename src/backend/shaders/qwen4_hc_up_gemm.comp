@@ -1,0 +1,156 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Vectorized Shared-Memory Tiled Qwen4 HC Up-Proj + Sigmoid * Normed + Mean_4!
+// BM=64 (dim), BN=32 (tokens), BK=16 over lowrank=256 (16 K-tiles); 8 FMAs/shared load!
+// Dispatch: (ceil(dim / 64), ceil(S / 32), 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t down_act_addr; // bf16 [S, 256]
+    uint64_t up_w_addr;     // u32  [8192, 64] (affine8 g=64)
+    uint64_t up_s_addr;     // bf16 [8192, 4]
+    uint64_t up_b_addr;     // bf16 [8192, 4]
+    uint64_t normed_addr;   // bf16 [S, 8192]
+    uint64_t mixed_addr;    // bf16 [S, 2048]
+    uint dim;               // 2048
+    uint S;                 // 32..512
+    float eps;
+    uint _pad;
+} p;
+
+shared vec4 sX[32][4];
+shared vec4 sW[64][5];
+
+void main() {
+    uint d0 = gl_WorkGroupID.x * 64u;
+    uint s0 = gl_WorkGroupID.y * 32u;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint w_row_l = tid >> 1u;  // 0..63
+    uint kh = tid & 1u;        // 0..1
+    uint kv_off = kh * 2u;
+
+    uint gd_col = d0 + w_row_l;
+    bool valid_d = (gd_col < p.dim);
+
+    bool do_x = (tid < 64u);
+    uint s_row_l = w_row_l;
+    uint gs_row = s0 + s_row_l;
+    bool valid_s = do_x && (gs_row < p.S);
+
+    uint hc_dim = 4u * p.dim;
+    Uvec4BufRO da_v4 = Uvec4BufRO(p.down_act_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.up_w_addr);
+    U16BufRO s_buf = U16BufRO(p.up_s_addr);
+    U16BufRO b_buf = U16BufRO(p.up_b_addr);
+    U16BufRO norm_buf = U16BufRO(p.normed_addr);
+
+    uint tx = tid & 15u;
+    uint ty = tid >> 4u;
+    uint s_a = ty * 4u;
+    uint m_a0 = tx;
+    uint m_a1 = tx + 16u;
+    uint m_a2 = tx + 32u;
+    uint m_a3 = tx + 48u;
+
+    float m00 = 0.0, m01 = 0.0, m02 = 0.0, m03 = 0.0;
+    float m10 = 0.0, m11 = 0.0, m12 = 0.0, m13 = 0.0;
+    float m20 = 0.0, m21 = 0.0, m22 = 0.0, m23 = 0.0;
+    float m30 = 0.0, m31 = 0.0, m32 = 0.0, m33 = 0.0;
+
+    uint os0 = s0 + s_a;
+    uint od0 = d0 + m_a0;
+    uint od1 = d0 + m_a1;
+    uint od2 = d0 + m_a2;
+    uint od3 = d0 + m_a3;
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint w_row = c * p.dim + gd_col;
+        float u00 = 0.0, u01 = 0.0, u02 = 0.0, u03 = 0.0;
+        float u10 = 0.0, u11 = 0.0, u12 = 0.0, u13 = 0.0;
+        float u20 = 0.0, u21 = 0.0, u22 = 0.0, u23 = 0.0;
+        float u30 = 0.0, u31 = 0.0, u32 = 0.0, u33 = 0.0;
+
+        for (uint vi0 = 0u; vi0 < 32u; vi0 += 2u) {
+            uint vi = vi0 + kh;
+            if (do_x) {
+                if (valid_s) {
+                    uvec4 xv = da_v4.v[gs_row * 32u + vi];
+                    sX[s_row_l][kv_off + 0u] = vec4(
+                        uintBitsToFloat((xv.x & 0xFFFFu) << 16u),
+                        uintBitsToFloat(xv.x & 0xFFFF0000u),
+                        uintBitsToFloat((xv.y & 0xFFFFu) << 16u),
+                        uintBitsToFloat(xv.y & 0xFFFF0000u));
+                    sX[s_row_l][kv_off + 1u] = vec4(
+                        uintBitsToFloat((xv.z & 0xFFFFu) << 16u),
+                        uintBitsToFloat(xv.z & 0xFFFF0000u),
+                        uintBitsToFloat((xv.w & 0xFFFFu) << 16u),
+                        uintBitsToFloat(xv.w & 0xFFFF0000u));
+                } else {
+                    sX[s_row_l][kv_off + 0u] = vec4(0.0);
+                    sX[s_row_l][kv_off + 1u] = vec4(0.0);
+                }
+            }
+            if (valid_d) {
+                uvec2 ww = w_v2.v[w_row * 32u + vi];
+                uint g = vi >> 3u;
+                float sc = bf16_to_f32(s_buf.v[w_row * 4u + g]);
+                float bi = bf16_to_f32(b_buf.v[w_row * 4u + g]);
+                sW[w_row_l][kv_off + 0u] = fma(vec4(
+                    float((ww.x >>  0u) & 0xFFu),
+                    float((ww.x >>  8u) & 0xFFu),
+                    float((ww.x >> 16u) & 0xFFu),
+                    float((ww.x >> 24u) & 0xFFu)), vec4(sc), vec4(bi));
+                sW[w_row_l][kv_off + 1u] = fma(vec4(
+                    float((ww.y >>  0u) & 0xFFu),
+                    float((ww.y >>  8u) & 0xFFu),
+                    float((ww.y >> 16u) & 0xFFu),
+                    float((ww.y >> 24u) & 0xFFu)), vec4(sc), vec4(bi));
+            } else {
+                sW[w_row_l][kv_off + 0u] = vec4(0.0);
+                sW[w_row_l][kv_off + 1u] = vec4(0.0);
+            }
+            barrier();
+
+            for (uint kv = 0u; kv < 4u; ++kv) {
+                vec4 w0 = sW[m_a0][kv];
+                vec4 w1 = sW[m_a1][kv];
+                vec4 w2 = sW[m_a2][kv];
+                vec4 w3 = sW[m_a3][kv];
+
+                vec4 x0 = sX[s_a + 0u][kv];
+                u00 += dot(x0, w0); u01 += dot(x0, w1); u02 += dot(x0, w2); u03 += dot(x0, w3);
+                vec4 x1 = sX[s_a + 1u][kv];
+                u10 += dot(x1, w0); u11 += dot(x1, w1); u12 += dot(x1, w2); u13 += dot(x1, w3);
+                vec4 x2 = sX[s_a + 2u][kv];
+                u20 += dot(x2, w0); u21 += dot(x2, w1); u22 += dot(x2, w2); u23 += dot(x2, w3);
+                vec4 x3 = sX[s_a + 3u][kv];
+                u30 += dot(x3, w0); u31 += dot(x3, w1); u32 += dot(x3, w2); u33 += dot(x3, w3);
+            }
+            barrier();
+        }
+
+        uint c_off = c * p.dim;
+#define ACC_MIX(SI, DI, UV, MV) \
+        if ((SI) < p.S && (DI) < p.dim) { \
+            float ub = bf16_to_f32(f32_to_bf16(UV)); \
+            float sig = 1.0 / (1.0 + exp(-ub)); \
+            float nv = bf16_to_f32(norm_buf.v[(SI) * hc_dim + c_off + (DI)]); \
+            MV = fma(sig, nv, MV); \
+        }
+        ACC_MIX(os0 + 0u, od0, u00, m00) ACC_MIX(os0 + 0u, od1, u01, m01) ACC_MIX(os0 + 0u, od2, u02, m02) ACC_MIX(os0 + 0u, od3, u03, m03)
+        ACC_MIX(os0 + 1u, od0, u10, m10) ACC_MIX(os0 + 1u, od1, u11, m11) ACC_MIX(os0 + 1u, od2, u12, m12) ACC_MIX(os0 + 1u, od3, u13, m13)
+        ACC_MIX(os0 + 2u, od0, u20, m20) ACC_MIX(os0 + 2u, od1, u21, m21) ACC_MIX(os0 + 2u, od2, u22, m22) ACC_MIX(os0 + 2u, od3, u23, m23)
+        ACC_MIX(os0 + 3u, od0, u30, m30) ACC_MIX(os0 + 3u, od1, u31, m31) ACC_MIX(os0 + 3u, od2, u32, m32) ACC_MIX(os0 + 3u, od3, u33, m33)
+#undef ACC_MIX
+    }
+
+    U16BufWO out_buf = U16BufWO(p.mixed_addr);
+#define ST_MIX(SI, DI, MV) if ((SI) < p.S && (DI) < p.dim) out_buf.v[(SI) * p.dim + (DI)] = f32_to_bf16((MV) * 0.25);
+    ST_MIX(os0 + 0u, od0, m00) ST_MIX(os0 + 0u, od1, m01) ST_MIX(os0 + 0u, od2, m02) ST_MIX(os0 + 0u, od3, m03)
+    ST_MIX(os0 + 1u, od0, m10) ST_MIX(os0 + 1u, od1, m11) ST_MIX(os0 + 1u, od2, m12) ST_MIX(os0 + 1u, od3, m13)
+    ST_MIX(os0 + 2u, od0, m20) ST_MIX(os0 + 2u, od1, m21) ST_MIX(os0 + 2u, od2, m22) ST_MIX(os0 + 2u, od3, m23)
+    ST_MIX(os0 + 3u, od0, m30) ST_MIX(os0 + 3u, od1, m31) ST_MIX(os0 + 3u, od2, m32) ST_MIX(os0 + 3u, od3, m33)
+#undef ST_MIX
+}

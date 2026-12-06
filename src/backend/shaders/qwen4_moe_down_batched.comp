@@ -1,0 +1,86 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 Batched Expert-Coalesced MoE Affine4 (g=64) Down Projection!
+// Loads each expert's down_proj weights (1 uvec2 = 16 nibbles/lane, 1 group = lane >> 2) ONCE
+// and loops over up to 32 tokens with ~20 live registers (ZERO spills, ZERO local arrays)!
+// Dispatch: (ceil(M / 4), max_tiles, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;         // bf16 [S * top_k, K] (K = 512)
+    uint64_t w_addr;           // u32 [256, M, K/8]
+    uint64_t s_addr;           // bf16 [256, M, K/64]
+    uint64_t b_addr;           // bf16 [256, M, K/64]
+    uint64_t tile_expert_addr; // u32 [max_tiles]
+    uint64_t tile_count_addr;  // u32 [max_tiles]
+    uint64_t tile_sk_addr;     // u32 [max_tiles * 32]
+    uint64_t num_tiles_addr;   // u32 [1]
+    uint64_t out_addr;         // bf16 [S * top_k, M] (M = 2048)
+    uint M;                    // 2048
+    uint K;                    // 512
+} p;
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= UintBufRO(p.num_tiles_addr).v[0]) return;
+
+    uint m = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (m >= p.M) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint expert = UintBufRO(p.tile_expert_addr).v[tile_id];
+    uint cnt = UintBufRO(p.tile_count_addr).v[tile_id];
+    UintBufRO sk_b = UintBufRO(p.tile_sk_addr);
+    uint sk_base = tile_id * 32u;
+
+    uint wpr = p.K >> 3u;
+    uint gpr = p.K >> 6u;
+    uint row = expert * p.M + m;
+    uint g = lane >> 2u;
+
+    uvec2 pw = Uvec2BufRO(p.w_addr).v[row * 32u + lane];
+    float sc = bf16_to_f32(U16BufRO(p.s_addr).v[row * gpr + g]);
+    float bi = bf16_to_f32(U16BufRO(p.b_addr).v[row * gpr + g]);
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr);
+
+    for (uint ti = 0u; ti < cnt; ++ti) {
+        uint sk = sk_b.v[sk_base + ti];
+        uint xb = sk * wpr + lane * 2u;
+
+        uvec4 xa = x_v4.v[xb + 0u];
+        float f0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+        float f1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+        float f2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+        float f3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+        float f4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+        float f5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+        float f6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+        float f7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+        float xs = (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
+        float dot = f0 * float((pw.x >>  0u) & 0xFu) + f1 * float((pw.x >>  4u) & 0xFu)
+                  + f2 * float((pw.x >>  8u) & 0xFu) + f3 * float((pw.x >> 12u) & 0xFu)
+                  + f4 * float((pw.x >> 16u) & 0xFu) + f5 * float((pw.x >> 20u) & 0xFu)
+                  + f6 * float((pw.x >> 24u) & 0xFu) + f7 * float((pw.x >> 28u) & 0xFu);
+
+        uvec4 xb_v = x_v4.v[xb + 1u];
+        f0 = uintBitsToFloat((xb_v.x & 0xFFFFu) << 16u);
+        f1 = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
+        f2 = uintBitsToFloat((xb_v.y & 0xFFFFu) << 16u);
+        f3 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
+        f4 = uintBitsToFloat((xb_v.z & 0xFFFFu) << 16u);
+        f5 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
+        f6 = uintBitsToFloat((xb_v.w & 0xFFFFu) << 16u);
+        f7 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
+        xs += (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
+        dot += f0 * float((pw.y >>  0u) & 0xFu) + f1 * float((pw.y >>  4u) & 0xFu)
+             + f2 * float((pw.y >>  8u) & 0xFu) + f3 * float((pw.y >> 12u) & 0xFu)
+             + f4 * float((pw.y >> 16u) & 0xFu) + f5 * float((pw.y >> 20u) & 0xFu)
+             + f6 * float((pw.y >> 24u) & 0xFu) + f7 * float((pw.y >> 28u) & 0xFu);
+
+        float sum = subgroupAdd(fma(dot, sc, xs * bi));
+        if (lane == 0u) out_b.v[sk * p.M + m] = f32_to_bf16(sum);
+    }
+}

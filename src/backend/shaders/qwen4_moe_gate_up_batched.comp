@@ -1,0 +1,107 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 Batched Expert-Coalesced MoE Affine4 (g=64) Gate + Up + SiLU*Up!
+// Loads each expert's gate_proj & up_proj weights ONCE per tile (up to 32 tokens!),
+// reads each token's activation x ONCE for BOTH gate & up, ZERO local arrays, ZERO spills!
+// BIT-IDENTICAL to unbatched qwen4_moe_gate_up.comp!
+// Dispatch: (ceil(H / 4), max_tiles, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;           // bf16 [S, K] (K = 2048)
+    uint64_t gw_addr;          // u32 [256, H, K/8]
+    uint64_t gs_addr;          // bf16 [256, H, K/64]
+    uint64_t gb_addr;          // bf16 [256, H, K/64]
+    uint64_t uw_addr;          // u32 [256, H, K/8]
+    uint64_t us_addr;          // bf16 [256, H, K/64]
+    uint64_t ub_addr;          // bf16 [256, H, K/64]
+    uint64_t tile_expert_addr; // u32 [max_tiles]
+    uint64_t tile_count_addr;  // u32 [max_tiles]
+    uint64_t tile_sk_addr;     // u32 [max_tiles * 32]
+    uint64_t num_tiles_addr;   // u32 [1]
+    uint64_t out_addr;         // bf16 [S * top_k, H]
+    uint H;                    // 512
+    uint K;                    // 2048
+} p;
+
+#define ACC_GU8(OFF, GW, UW) { \
+    uvec4 _x = x_v4.v[xg + (OFF)]; \
+    float _f0 = uintBitsToFloat((_x.x & 0xFFFFu) << 16u); \
+    float _f1 = uintBitsToFloat(_x.x & 0xFFFF0000u); \
+    float _f2 = uintBitsToFloat((_x.y & 0xFFFFu) << 16u); \
+    float _f3 = uintBitsToFloat(_x.y & 0xFFFF0000u); \
+    float _f4 = uintBitsToFloat((_x.z & 0xFFFFu) << 16u); \
+    float _f5 = uintBitsToFloat(_x.z & 0xFFFF0000u); \
+    float _f6 = uintBitsToFloat((_x.w & 0xFFFFu) << 16u); \
+    float _f7 = uintBitsToFloat(_x.w & 0xFFFF0000u); \
+    xs += (_f0 + _f1 + _f2 + _f3) + (_f4 + _f5 + _f6 + _f7); \
+    uint _gw = (GW); \
+    dg += _f0 * float((_gw >>  0u) & 0xFu) + _f1 * float((_gw >>  4u) & 0xFu) \
+        + _f2 * float((_gw >>  8u) & 0xFu) + _f3 * float((_gw >> 12u) & 0xFu) \
+        + _f4 * float((_gw >> 16u) & 0xFu) + _f5 * float((_gw >> 20u) & 0xFu) \
+        + _f6 * float((_gw >> 24u) & 0xFu) + _f7 * float((_gw >> 28u) & 0xFu); \
+    uint _uw = (UW); \
+    du += _f0 * float((_uw >>  0u) & 0xFu) + _f1 * float((_uw >>  4u) & 0xFu) \
+        + _f2 * float((_uw >>  8u) & 0xFu) + _f3 * float((_uw >> 12u) & 0xFu) \
+        + _f4 * float((_uw >> 16u) & 0xFu) + _f5 * float((_uw >> 20u) & 0xFu) \
+        + _f6 * float((_uw >> 24u) & 0xFu) + _f7 * float((_uw >> 28u) & 0xFu); \
+}
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= UintBufRO(p.num_tiles_addr).v[0]) return;
+
+    uint j = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (j >= p.H) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint expert = UintBufRO(p.tile_expert_addr).v[tile_id];
+    uint cnt = UintBufRO(p.tile_count_addr).v[tile_id];
+    UintBufRO sk_b = UintBufRO(p.tile_sk_addr);
+    uint sk_base = tile_id * 32u;
+
+    uint wpr = p.K >> 3u;
+    uint gpr = p.K >> 6u;
+    uint row = expert * p.H + j;
+    uint w_v4_base = row * (wpr >> 2u);
+    uint g_base = row * gpr;
+
+    float sc_g = bf16_to_f32(U16BufRO(p.gs_addr).v[g_base + lane]);
+    float bi_g = bf16_to_f32(U16BufRO(p.gb_addr).v[g_base + lane]);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
+    uvec4 gwa = gw_v4.v[w_v4_base + lane * 2u + 0u];
+    uvec4 gwb = gw_v4.v[w_v4_base + lane * 2u + 1u];
+
+    float sc_u = bf16_to_f32(U16BufRO(p.us_addr).v[g_base + lane]);
+    float bi_u = bf16_to_f32(U16BufRO(p.ub_addr).v[g_base + lane]);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
+    uvec4 uwa = uw_v4.v[w_v4_base + lane * 2u + 0u];
+    uvec4 uwb = uw_v4.v[w_v4_base + lane * 2u + 1u];
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr);
+
+    for (uint ti = 0u; ti < cnt; ++ti) {
+        uint sk = sk_b.v[sk_base + ti];
+        uint xg = (sk >> 3u) * wpr + lane * 8u;
+        float dg = 0.0;
+        float du = 0.0;
+        float xs = 0.0;
+        ACC_GU8(0u, gwa.x, uwa.x)
+        ACC_GU8(1u, gwa.y, uwa.y)
+        ACC_GU8(2u, gwa.z, uwa.z)
+        ACC_GU8(3u, gwa.w, uwa.w)
+        ACC_GU8(4u, gwb.x, uwb.x)
+        ACC_GU8(5u, gwb.y, uwb.y)
+        ACC_GU8(6u, gwb.z, uwb.z)
+        ACC_GU8(7u, gwb.w, uwb.w)
+        float g_val = subgroupAdd(fma(dg, sc_g, xs * bi_g));
+        float u_val = subgroupAdd(fma(du, sc_u, xs * bi_u));
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(g_val));
+            float uf = bf16_to_f32(f32_to_bf16(u_val));
+            out_b.v[sk * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+    }
+}

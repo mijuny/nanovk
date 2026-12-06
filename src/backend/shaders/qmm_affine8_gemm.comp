@@ -1,0 +1,154 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Vectorized Shared-Memory Tiled 8-bit Affine GEMM (BM=64, BN=32, BK=16, ZERO local arrays!)
+// Uses 128-bit vec4 shared-memory loads + 4x4 register micro-tile (64 FMAs per 8 shared loads = 8 FMAs/load!)
+// Only 7 KB shared memory -> 4 WGs/core (16 warps/core) on Apple G13D!
+// Dispatch: (ceil(M / 64), ceil(S / 32), 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/4] (4 x uint8 per u32)
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 or f32 [S, M]
+    uint M;
+    uint K;
+    uint group_size;      // 64 or 128
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25))
+} p;
+
+shared vec4 sX[32][4];
+shared vec4 sW[64][5];
+
+void store_val(uint s_idx, uint m_idx, float val) {
+    if (s_idx >= p.S || m_idx >= p.M) return;
+    uint out_idx = s_idx * p.M + m_idx;
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(val);
+    } else if (p.out_mode == 1u) {
+        F32BufWO(p.y_addr).v[out_idx] = val;
+    } else if (p.out_mode == 2u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+    } else {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint s0 = gl_WorkGroupID.y * 32u;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint w_row_l = tid >> 1u;  // 0..63
+    uint kh = tid & 1u;        // 0..1 (8 elements = 2 vec4s per thread)
+    uint kv_off = kh * 2u;
+
+    uint tx = tid & 15u;       // 0..15 (4 rows: tx, tx+16, tx+32, tx+48)
+    uint ty = tid >> 4u;       // 0..7  (4 tokens: ty*4 + 0..3)
+
+    uint v4_per_row = p.K >> 3u;
+    uint g_shift = (p.group_size == 128u) ? 4u : 3u;
+    uint groups_per_row = v4_per_row >> g_shift;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    uint gm_row = m0 + w_row_l;
+    bool valid_m = (gm_row < p.M);
+    uint w_row_base = gm_row * v4_per_row;
+    uint g_row_base = gm_row * groups_per_row;
+
+    bool do_x = (tid < 64u);
+    uint s_row_l = w_row_l;    // 0..31 when tid < 64
+    uint gs_row = s0 + s_row_l;
+    bool valid_s = do_x && (gs_row < p.S);
+    uint x_row_base = gs_row * v4_per_row;
+
+    float c00 = 0.0, c01 = 0.0, c02 = 0.0, c03 = 0.0;
+    float c10 = 0.0, c11 = 0.0, c12 = 0.0, c13 = 0.0;
+    float c20 = 0.0, c21 = 0.0, c22 = 0.0, c23 = 0.0;
+    float c30 = 0.0, c31 = 0.0, c32 = 0.0, c33 = 0.0;
+
+    uint s_a = ty * 4u;
+    uint m_a0 = tx;
+    uint m_a1 = tx + 16u;
+    uint m_a2 = tx + 32u;
+    uint m_a3 = tx + 48u;
+
+    for (uint vi0 = 0u; vi0 < v4_per_row; vi0 += 2u) {
+        uint vi = vi0 + kh;
+        if (do_x) {
+            if (valid_s) {
+                uvec4 xv = x_v4.v[x_row_base + vi];
+                sX[s_row_l][kv_off + 0u] = vec4(
+                    uintBitsToFloat((xv.x & 0xFFFFu) << 16u),
+                    uintBitsToFloat(xv.x & 0xFFFF0000u),
+                    uintBitsToFloat((xv.y & 0xFFFFu) << 16u),
+                    uintBitsToFloat(xv.y & 0xFFFF0000u));
+                sX[s_row_l][kv_off + 1u] = vec4(
+                    uintBitsToFloat((xv.z & 0xFFFFu) << 16u),
+                    uintBitsToFloat(xv.z & 0xFFFF0000u),
+                    uintBitsToFloat((xv.w & 0xFFFFu) << 16u),
+                    uintBitsToFloat(xv.w & 0xFFFF0000u));
+            } else {
+                sX[s_row_l][kv_off + 0u] = vec4(0.0);
+                sX[s_row_l][kv_off + 1u] = vec4(0.0);
+            }
+        }
+
+        if (valid_m) {
+            uvec2 ww = w_v2.v[w_row_base + vi];
+            uint g = vi >> g_shift;
+            float sc = bf16_to_f32(s_buf.v[g_row_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_row_base + g]);
+            sW[w_row_l][kv_off + 0u] = fma(vec4(
+                float((ww.x >>  0u) & 0xFFu),
+                float((ww.x >>  8u) & 0xFFu),
+                float((ww.x >> 16u) & 0xFFu),
+                float((ww.x >> 24u) & 0xFFu)), vec4(sc), vec4(bi));
+            sW[w_row_l][kv_off + 1u] = fma(vec4(
+                float((ww.y >>  0u) & 0xFFu),
+                float((ww.y >>  8u) & 0xFFu),
+                float((ww.y >> 16u) & 0xFFu),
+                float((ww.y >> 24u) & 0xFFu)), vec4(sc), vec4(bi));
+        } else {
+            sW[w_row_l][kv_off + 0u] = vec4(0.0);
+            sW[w_row_l][kv_off + 1u] = vec4(0.0);
+        }
+        barrier();
+
+        for (uint kv = 0u; kv < 4u; ++kv) {
+            vec4 w0 = sW[m_a0][kv];
+            vec4 w1 = sW[m_a1][kv];
+            vec4 w2 = sW[m_a2][kv];
+            vec4 w3 = sW[m_a3][kv];
+
+            vec4 x0 = sX[s_a + 0u][kv];
+            c00 += dot(x0, w0); c01 += dot(x0, w1); c02 += dot(x0, w2); c03 += dot(x0, w3);
+            vec4 x1 = sX[s_a + 1u][kv];
+            c10 += dot(x1, w0); c11 += dot(x1, w1); c12 += dot(x1, w2); c13 += dot(x1, w3);
+            vec4 x2 = sX[s_a + 2u][kv];
+            c20 += dot(x2, w0); c21 += dot(x2, w1); c22 += dot(x2, w2); c23 += dot(x2, w3);
+            vec4 x3 = sX[s_a + 3u][kv];
+            c30 += dot(x3, w0); c31 += dot(x3, w1); c32 += dot(x3, w2); c33 += dot(x3, w3);
+        }
+        barrier();
+    }
+
+    uint os0 = s0 + s_a;
+    uint om0 = m0 + m_a0;
+    uint om1 = m0 + m_a1;
+    uint om2 = m0 + m_a2;
+    uint om3 = m0 + m_a3;
+    store_val(os0 + 0u, om0, c00); store_val(os0 + 0u, om1, c01); store_val(os0 + 0u, om2, c02); store_val(os0 + 0u, om3, c03);
+    store_val(os0 + 1u, om0, c10); store_val(os0 + 1u, om1, c11); store_val(os0 + 1u, om2, c12); store_val(os0 + 1u, om3, c13);
+    store_val(os0 + 2u, om0, c20); store_val(os0 + 2u, om1, c21); store_val(os0 + 2u, om2, c22); store_val(os0 + 2u, om3, c23);
+    store_val(os0 + 3u, om0, c30); store_val(os0 + 3u, om1, c31); store_val(os0 + 3u, om2, c32); store_val(os0 + 3u, om3, c33);
+}

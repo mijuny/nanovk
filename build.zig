@@ -32,9 +32,11 @@ const shaders = [_]struct {
     .{ .name = "spv_mtp_markov", .src = "src/backend/shaders/mtp_markov.comp" },
     .{ .name = "spv_qmm_affine8", .src = "src/backend/shaders/qmm_affine8.comp" },
     .{ .name = "spv_qmm_affine8_s8", .src = "src/backend/shaders/qmm_affine8_s8.comp" },
+    .{ .name = "spv_qmm_affine8_gemm", .src = "src/backend/shaders/qmm_affine8_gemm.comp" },
     .{ .name = "spv_qmm_affine6", .src = "src/backend/shaders/qmm_affine6.comp" },
     .{ .name = "spv_embed_affine8", .src = "src/backend/shaders/embed_affine8.comp" },
     .{ .name = "spv_qwen4_hc_fuse", .src = "src/backend/shaders/qwen4_hc_fuse.comp" },
+    .{ .name = "spv_qwen4_hc_up_gemm", .src = "src/backend/shaders/qwen4_hc_up_gemm.comp" },
     .{ .name = "spv_qwen4_ple_post", .src = "src/backend/shaders/qwen4_ple_post.comp" },
     .{ .name = "spv_qwen4_gdn_conv", .src = "src/backend/shaders/qwen4_gdn_conv.comp" },
     .{ .name = "spv_qwen4_gdn_delta", .src = "src/backend/shaders/qwen4_gdn_delta.comp" },
@@ -44,6 +46,11 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_moe_router", .src = "src/backend/shaders/qwen4_moe_router.comp" },
     .{ .name = "spv_qwen4_moe_gate_up", .src = "src/backend/shaders/qwen4_moe_gate_up.comp" },
     .{ .name = "spv_qwen4_moe_down_combine", .src = "src/backend/shaders/qwen4_moe_down_combine.comp" },
+    .{ .name = "spv_qwen4_moe_group", .src = "src/backend/shaders/qwen4_moe_group.comp" },
+    .{ .name = "spv_qwen4_moe_gate_up_batched", .src = "src/backend/shaders/qwen4_moe_gate_up_batched.comp" },
+    .{ .name = "spv_qwen4_moe_down_batched", .src = "src/backend/shaders/qwen4_moe_down_batched.comp" },
+    .{ .name = "spv_qwen4_moe_gate_up_gemm", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm.comp" },
+    .{ .name = "spv_qwen4_moe_down_gemm", .src = "src/backend/shaders/qwen4_moe_down_gemm.comp" },
     .{ .name = "spv_qwen4_mtp_prep", .src = "src/backend/shaders/qwen4_mtp_prep.comp" },
 };
 
