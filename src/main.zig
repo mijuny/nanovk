@@ -704,7 +704,7 @@ fn cmdQwen4Mtp(
     defer gen_ids.deinit(allocator);
     try gen_ids.append(allocator, anchor);
 
-    const max_draft: u32 = @min(@max(max_draft_arg, 1), qwen4.MAX_BATCH - 1);
+    const max_draft: u32 = if (max_draft_arg == 0) 0 else @min(max_draft_arg, qwen4.MAX_BATCH - 1);
     var all_accepted = false;
     var prev_last_draft: u32 = 0;
 
@@ -719,7 +719,7 @@ fn cmdQwen4Mtp(
 
     var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
 
-    // Fast 1-submit fused verify+draft path for gamma=1 (eliminates 2nd vkQueueSubmit on every accept!)
+    // Fast 1-submit fused verify+draft path for gamma=1, gamma=2, or adaptive+ngram (max_draft==0)!
     if (max_draft == 1 and gen_ids.items.len < max_tokens) {
         const td0 = nowNs();
         var draft_toks: [qwen4.MAX_BATCH]u32 = undefined;
@@ -754,6 +754,210 @@ fn cmdQwen4Mtp(
                     try model.mtpCommitAndDraft(pos0, 2, 1, &.{bonus}, 1, &draft_toks);
                     cur_draft = draft_toks[0];
                     draft_ns_sum += nowNs() - td1;
+                }
+            }
+        }
+    } else if ((max_draft == 2 or max_draft == 0) and gen_ids.items.len < max_tokens) {
+        const adaptive_mode = (max_draft == 0);
+        const init_g: u32 = if (adaptive_mode) 1 else 2;
+        const td0 = nowNs();
+        var draft_toks: [qwen4.MAX_BATCH]u32 = undefined;
+        model.copyTailToMtpIn(0);
+        const p0_init = model.pos;
+        try model.mtpDraftChain(&.{anchor}, init_g, &draft_toks);
+        model.mtp_pos = p0_init;
+        var cur_d0: u32 = draft_toks[0];
+        var cur_d1: u32 = if (init_g >= 2) draft_toks[1] else 0;
+        var cur_gamma: u32 = init_g;
+        var consec_acc: u32 = 0;
+        var ngram_cooldown: u32 = 0;
+        var ngram_miss_streak: u32 = 0;
+        var all_hist: std.ArrayList(u32) = .empty;
+        defer all_hist.deinit(allocator);
+        try all_hist.appendSlice(allocator, prompt_ids.items);
+        draft_ns_sum += nowNs() - td0;
+
+        while (gen_ids.items.len < max_tokens) {
+            const rem: usize = max_tokens - gen_ids.items.len;
+            const pos0 = model.pos;
+
+            // Optional zero-cost 6-Gram Prompt-Lookup Speculative Decoding (adaptive mode == 0, K=4..7, 0.00 ms draft!)
+            var ng_k: usize = 0;
+            var ng_draft: [qwen4.MAX_BATCH]u32 = undefined;
+            if (adaptive_mode and ngram_cooldown == 0 and rem >= 5 and all_hist.items.len >= 10) {
+                const hist = all_hist.items;
+                const L = hist.len;
+                const s0 = hist[L - 5];
+                const s1 = hist[L - 4];
+                const s2 = hist[L - 3];
+                const s3 = hist[L - 2];
+                const s4 = hist[L - 1];
+                const s5 = anchor;
+                const min_i: usize = if (L > 4096) L - 4096 else 0;
+                var idx: usize = L - 9;
+                while (idx > min_i) {
+                    idx -= 1;
+                    if (hist[idx] == s0 and hist[idx + 1] == s1 and hist[idx + 2] == s2 and hist[idx + 3] == s3 and hist[idx + 4] == s4 and hist[idx + 5] == s5) {
+                        const start = idx + 6;
+                        const avail = L - start;
+                        if (avail >= 4) {
+                            ng_k = @min(@as(usize, 7), @min(avail, rem - 1));
+                            for (0..ng_k) |j| ng_draft[j] = hist[start + j];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ngram_cooldown > 0) ngram_cooldown -= 1;
+
+            if (ng_k >= 3) {
+                var batch_toks: [qwen4.MAX_BATCH]u32 = undefined;
+                batch_toks[0] = anchor;
+                for (0..ng_k) |j| batch_toks[1 + j] = ng_draft[j];
+                const tv0 = nowNs();
+                const vr = try model.stepBatch(batch_toks[0 .. ng_k + 1], true, false, true);
+                verify_ns_sum += nowNs() - tv0;
+
+                var n_acc: u32 = 0;
+                while (n_acc < ng_k and vr.next_toks[n_acc] == ng_draft[n_acc]) : (n_acc += 1) {}
+                const keep: u32 = n_acc + 1;
+                const bonus: u32 = vr.next_toks[n_acc];
+                rounds += 1;
+                total_drafted += @intCast(ng_k);
+                total_accepted += n_acc;
+                if (n_acc < 3) {
+                    const shift: u5 = @intCast(@min(ngram_miss_streak, 3));
+                    ngram_cooldown = @as(u32, 8) << shift;
+                    ngram_miss_streak += 1;
+                } else {
+                    ngram_miss_streak = 0;
+                }
+
+                try all_hist.append(allocator, anchor);
+                for (0..n_acc) |j| {
+                    try all_hist.append(allocator, ng_draft[j]);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, ng_draft[j]);
+                }
+                if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+                anchor = bonus;
+
+                if (gen_ids.items.len < max_tokens) {
+                    const td1 = nowNs();
+                    var seed_buf: [qwen4.MAX_BATCH]u32 = undefined;
+                    for (0..n_acc) |j| {
+                        model.copyTrunkHyperToMtpIn(j, j);
+                        seed_buf[j] = ng_draft[j];
+                    }
+                    model.copyTrunkHyperToMtpIn(n_acc, n_acc);
+                    seed_buf[n_acc] = bonus;
+                    model.mtp_pos = pos0;
+                    const next_g: u32 = 1;
+                    try model.mtpCommitAndDraft(pos0, @intCast(ng_k + 1), keep, seed_buf[0..keep], next_g, &draft_toks);
+                    model.mtp_pos = pos0 + keep;
+                    cur_d0 = draft_toks[0];
+                    cur_d1 = if (next_g >= 2) draft_toks[1] else 0;
+                    cur_gamma = next_g;
+                    draft_ns_sum += nowNs() - td1;
+                }
+            } else if (cur_gamma == 1) {
+                // Keep 1-submit fused gamma=1 in adaptive+ngram mode (1-layer MTP gamma=1 dominates gamma=2!)
+                const want_next_g: u32 = 1;
+                const tv0 = nowNs();
+                const vr = try model.stepVerifyAndDraftN(anchor, cur_d0, want_next_g);
+                verify_ns_sum += nowNs() - tv0;
+
+                rounds += 1;
+                total_drafted += 1;
+                if (vr.next_toks[0] == cur_d0) {
+                    total_accepted += 1;
+                    consec_acc += 1;
+                    model.commitFastAccept(pos0, 2);
+                    model.mtp_pos = pos0 + 2;
+                    try all_hist.append(allocator, anchor);
+                    try all_hist.append(allocator, cur_d0);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, cur_d0);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, vr.next_toks[1]);
+                    anchor = vr.next_toks[1];
+                    cur_d0 = vr.spec_next_draft;
+                    if (want_next_g == 2) {
+                        cur_d1 = vr.spec_next_draft2;
+                        cur_gamma = 2;
+                    }
+                } else {
+                    consec_acc = 0;
+                    const bonus = vr.next_toks[0];
+                    model.mtp_pos = pos0;
+                    try all_hist.append(allocator, anchor);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+                    anchor = bonus;
+                    if (gen_ids.items.len < max_tokens) {
+                        const td1 = nowNs();
+                        try model.mtpCommitAndDraft(pos0, 2, 1, &.{bonus}, 1, &draft_toks);
+                        model.mtp_pos = pos0 + 1;
+                        cur_d0 = draft_toks[0];
+                        cur_gamma = 1;
+                        draft_ns_sum += nowNs() - td1;
+                    }
+                }
+            } else {
+                // 1-Submit Fused gamma=2 (S=3 verify + 2-step MTP draft in ONE Vulkan submit!)
+                const tv0 = nowNs();
+                const vr = try model.stepVerifyAndDraft2(anchor, cur_d0, cur_d1, 2);
+                verify_ns_sum += nowNs() - tv0;
+
+                rounds += 1;
+                total_drafted += 2;
+                if (vr.next_toks[0] == cur_d0 and vr.next_toks[1] == cur_d1) {
+                    total_accepted += 2;
+                    consec_acc += 2;
+                    model.commitFastAccept(pos0, 3);
+                    model.mtp_pos = pos0 + 3;
+                    try all_hist.append(allocator, anchor);
+                    try all_hist.append(allocator, cur_d0);
+                    try all_hist.append(allocator, cur_d1);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, cur_d0);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, cur_d1);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, vr.next_toks[2]);
+                    anchor = vr.next_toks[2];
+                    cur_d0 = vr.spec_next_draft;
+                    cur_d1 = vr.spec_next_draft2;
+                } else if (vr.next_toks[0] == cur_d0) {
+                    total_accepted += 1;
+                    consec_acc = if (adaptive_mode) 2 else consec_acc;
+                    const bonus = vr.next_toks[1];
+                    model.mtp_pos = pos0;
+                    try all_hist.append(allocator, anchor);
+                    try all_hist.append(allocator, cur_d0);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, cur_d0);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+                    anchor = bonus;
+                    if (gen_ids.items.len < max_tokens) {
+                        const td1 = nowNs();
+                        const next_g: u32 = if (adaptive_mode) 1 else 2;
+                        try model.mtpCommitAndDraft(pos0, 3, 2, &.{ cur_d0, bonus }, next_g, &draft_toks);
+                        model.mtp_pos = pos0 + 2;
+                        cur_d0 = draft_toks[0];
+                        cur_d1 = if (next_g >= 2) draft_toks[1] else 0;
+                        cur_gamma = next_g;
+                        draft_ns_sum += nowNs() - td1;
+                    }
+                } else {
+                    consec_acc = 0;
+                    const bonus = vr.next_toks[0];
+                    model.mtp_pos = pos0;
+                    try all_hist.append(allocator, anchor);
+                    if (gen_ids.items.len < max_tokens) try gen_ids.append(allocator, bonus);
+                    anchor = bonus;
+                    if (gen_ids.items.len < max_tokens) {
+                        const td1 = nowNs();
+                        const next_g: u32 = if (adaptive_mode) 1 else 2;
+                        try model.mtpCommitAndDraft(pos0, 3, 1, &.{bonus}, next_g, &draft_toks);
+                        model.mtp_pos = pos0 + 1;
+                        cur_d0 = draft_toks[0];
+                        cur_d1 = if (next_g >= 2) draft_toks[1] else 0;
+                        cur_gamma = next_g;
+                        draft_ns_sum += nowNs() - td1;
+                    }
                 }
             }
         }
@@ -1247,8 +1451,8 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     const handles: u32 = 160 +
         @as(u32, if (ane_bank.has_gdn_z) 60 else 0) +
         @as(u32, if (ane_bank.has_gdn_out) 60 else 0) +
-        @as(u32, if (ane_bank.has_gdn_qkv) 60 else 0) +
-        @as(u32, if (ane_bank.has_attn_q) 20 else 0);
+        @as(u32, if (ane_bank.has_gdn_qkv) 30 else 0) +
+        @as(u32, if (ane_bank.has_attn_q) 10 else 0);
     std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: SE=1 gdn_z={d} gdn_out={d} gdn_qkv={d} attn_q={d}, {d} handles)\n", .{
         load_s,
         ane_load_s,

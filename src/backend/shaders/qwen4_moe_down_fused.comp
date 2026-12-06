@@ -52,35 +52,34 @@ void main() {
 
         uint xb = sk * wpr + lane * 2u;
         uvec4 xa = x_v4.v[xb + 0u];
+        float x0 = uintBitsToFloat(xa.x << 16u);
+        float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat(xa.y << 16u);
+        float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat(xa.z << 16u);
+        float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat(xa.w << 16u);
+        float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+        float dot = x0 * float((pw.x >>  0u) & 0xFu) + x1 * float((pw.x >>  4u) & 0xFu)
+                  + x2 * float((pw.x >>  8u) & 0xFu) + x3 * float((pw.x >> 12u) & 0xFu)
+                  + x4 * float((pw.x >> 16u) & 0xFu) + x5 * float((pw.x >> 20u) & 0xFu)
+                  + x6 * float((pw.x >> 24u) & 0xFu) + x7 * float((pw.x >> 28u) & 0xFu);
+        float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+
         uvec4 xb_v = x_v4.v[xb + 1u];
-
-        float x0  = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
-        float x1  = uintBitsToFloat(xa.x & 0xFFFF0000u);
-        float x2  = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
-        float x3  = uintBitsToFloat(xa.y & 0xFFFF0000u);
-        float x4  = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
-        float x5  = uintBitsToFloat(xa.z & 0xFFFF0000u);
-        float x6  = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
-        float x7  = uintBitsToFloat(xa.w & 0xFFFF0000u);
-        float x8  = uintBitsToFloat((xb_v.x & 0xFFFFu) << 16u);
-        float x9  = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
-        float x10 = uintBitsToFloat((xb_v.y & 0xFFFFu) << 16u);
-        float x11 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
-        float x12 = uintBitsToFloat((xb_v.z & 0xFFFFu) << 16u);
-        float x13 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
-        float x14 = uintBitsToFloat((xb_v.w & 0xFFFFu) << 16u);
-        float x15 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
-
-        float dot = x0  * float((pw.x >>  0u) & 0xFu) + x1  * float((pw.x >>  4u) & 0xFu)
-                  + x2  * float((pw.x >>  8u) & 0xFu) + x3  * float((pw.x >> 12u) & 0xFu)
-                  + x4  * float((pw.x >> 16u) & 0xFu) + x5  * float((pw.x >> 20u) & 0xFu)
-                  + x6  * float((pw.x >> 24u) & 0xFu) + x7  * float((pw.x >> 28u) & 0xFu)
-                  + x8  * float((pw.y >>  0u) & 0xFu) + x9  * float((pw.y >>  4u) & 0xFu)
-                  + x10 * float((pw.y >>  8u) & 0xFu) + x11 * float((pw.y >> 12u) & 0xFu)
-                  + x12 * float((pw.y >> 16u) & 0xFu) + x13 * float((pw.y >> 20u) & 0xFu)
-                  + x14 * float((pw.y >> 24u) & 0xFu) + x15 * float((pw.y >> 28u) & 0xFu);
-        float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
-                   + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+        x0 = uintBitsToFloat(xb_v.x << 16u);
+        x1 = uintBitsToFloat(xb_v.x & 0xFFFF0000u);
+        x2 = uintBitsToFloat(xb_v.y << 16u);
+        x3 = uintBitsToFloat(xb_v.y & 0xFFFF0000u);
+        x4 = uintBitsToFloat(xb_v.z << 16u);
+        x5 = uintBitsToFloat(xb_v.z & 0xFFFF0000u);
+        x6 = uintBitsToFloat(xb_v.w << 16u);
+        x7 = uintBitsToFloat(xb_v.w & 0xFFFF0000u);
+        dot = (((((((dot + x0 * float((pw.y >>  0u) & 0xFu)) + x1 * float((pw.y >>  4u) & 0xFu))
+                         + x2 * float((pw.y >>  8u) & 0xFu)) + x3 * float((pw.y >> 12u) & 0xFu))
+                         + x4 * float((pw.y >> 16u) & 0xFu)) + x5 * float((pw.y >> 20u) & 0xFu))
+                         + x6 * float((pw.y >> 24u) & 0xFu)) + x7 * float((pw.y >> 28u) & 0xFu);
+        xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
 
         float val_k = subgroupAdd(fma(dot, sc, xsum * bi));
         if (lane == 0u) {

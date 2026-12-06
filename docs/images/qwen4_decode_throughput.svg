@@ -5,83 +5,85 @@
   .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 400; }
   .axis-label { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; }
   .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
-  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; }
-  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 400; }
+  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
+  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 400; }
   .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 700; }
   .ref { fill: #3fb950; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
   .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1038" height="493" rx="12" ry="12"/>
 <text class="title" x="76" y="38">Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (Linux)</text>
-<text class="subtitle" x="76" y="60">64-core G13D GPU · 64 GB UMA · Mesa Borealis Vulkan BDA · 1-Submit Fused MTP (512/512 bit-exact)</text>
+<text class="subtitle" x="76" y="60">64-core G13D GPU · 64 GB UMA · Mesa Borealis Vulkan BDA · 1-Submit MTP + 6-Gram Prompt-Lookup (512/512 exact)</text>
 <rect x="76.0" y="76" width="12" height="12" rx="3" fill="#6e7681"/>
 <text class="leg" x="94.0" y="86.5">mlx-lm baseline</text>
-<rect x="221.0" y="76" width="12" height="12" rx="3" fill="#388bfd"/>
-<text class="leg" x="239.0" y="86.5">nanovk M2-M7</text>
-<rect x="343.8" y="76" width="12" height="12" rx="3" fill="#3fb950"/>
-<text class="leg" x="361.8" y="86.5">v0.1.1 / M7 (100+ tok/s)</text>
-<rect x="555.4" y="76" width="12" height="12" rx="3" fill="#2ea043"/>
-<text class="leg" x="573.4" y="86.5">v0.2.0 / M8 (1-submit MTP)</text>
+<rect x="218.0" y="76" width="12" height="12" rx="3" fill="#388bfd"/>
+<text class="leg" x="236.0" y="86.5">nanovk M2-M6 / Plain</text>
+<rect x="394.0" y="76" width="12" height="12" rx="3" fill="#2ea043"/>
+<text class="leg" x="412.0" y="86.5">v0.1.1 SSE (100+ tok/s)</text>
+<rect x="582.0" y="76" width="12" height="12" rx="3" fill="#3fb950"/>
+<text class="leg" x="600.0" y="86.5">v0.3.0 MTP (1-submit)</text>
+<rect x="762.0" y="76" width="12" height="12" rx="3" fill="#56d364"/>
+<text class="leg" x="780.0" y="86.5">v0.3.0 Hybrid MTP + 6-Gram</text>
 <line x1="76" y1="416.0" x2="1004" y2="416.0" stroke="#484f58" stroke-width="1"/>
 <text class="tick" x="66" y="420.0" text-anchor="end">0</text>
-<line x1="76" y1="367.7" x2="1004" y2="367.7" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="371.7" text-anchor="end">20</text>
-<line x1="76" y1="319.4" x2="1004" y2="319.4" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="323.4" text-anchor="end">40</text>
-<line x1="76" y1="271.0" x2="1004" y2="271.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="275.0" text-anchor="end">60</text>
-<line x1="76" y1="222.7" x2="1004" y2="222.7" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="226.7" text-anchor="end">80</text>
-<line x1="76" y1="174.4" x2="1004" y2="174.4" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="178.4" text-anchor="end">100</text>
-<line x1="76" y1="126.1" x2="1004" y2="126.1" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="66" y="130.1" text-anchor="end">120</text>
+<line x1="76" y1="368.0" x2="1004" y2="368.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="372.0" text-anchor="end">20</text>
+<line x1="76" y1="320.0" x2="1004" y2="320.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="324.0" text-anchor="end">40</text>
+<line x1="76" y1="272.0" x2="1004" y2="272.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="276.0" text-anchor="end">60</text>
+<line x1="76" y1="224.0" x2="1004" y2="224.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="228.0" text-anchor="end">80</text>
+<line x1="76" y1="176.0" x2="1004" y2="176.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="180.0" text-anchor="end">100</text>
+<line x1="76" y1="128.0" x2="1004" y2="128.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="66" y="132.0" text-anchor="end">120</text>
 <text class="axis-label" x="22" y="265.0" text-anchor="middle" transform="rotate(-90 22 265.0)">Tokens / sec</text>
-<line x1="76" y1="174.4" x2="1004" y2="174.4" stroke="#3fb950" stroke-width="1.5" stroke-dasharray="6 4" opacity="0.85"/>
-<text class="ref" x="84" y="168.4">100 tok/s milestone</text>
-<rect x="92.0" y="372.0" width="52.3" height="44.0" rx="5" ry="5" fill="#6e7681"/>
-<text class="val" x="118.2" y="364.0" text-anchor="middle">18.2</text>
+<line x1="76" y1="176.0" x2="1004" y2="176.0" stroke="#3fb950" stroke-width="1.5" stroke-dasharray="6 4" opacity="0.85"/>
+<text class="ref" x="84" y="170.0">100 tok/s milestone</text>
+<rect x="92.0" y="372.3" width="52.3" height="43.7" rx="5" ry="5" fill="#6e7681"/>
+<text class="val" x="118.2" y="364.3" text-anchor="middle">18.2</text>
 <text class="x1" x="118.2" y="438.0" text-anchor="middle">mlx-lm</text>
 <text class="x2" x="118.2" y="455.0" text-anchor="middle">MTP baseline</text>
-<rect x="176.4" y="268.9" width="52.3" height="147.1" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="202.5" y="260.9" text-anchor="middle">60.9</text>
+<rect x="176.4" y="269.8" width="52.3" height="146.2" rx="5" ry="5" fill="#388bfd"/>
+<text class="val" x="202.5" y="261.8" text-anchor="middle">60.9</text>
 <text class="x1" x="202.5" y="438.0" text-anchor="middle">M2</text>
 <text class="x2" x="202.5" y="455.0" text-anchor="middle">Plain S=1</text>
-<rect x="260.8" y="248.8" width="52.3" height="167.2" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="286.9" y="240.8" text-anchor="middle">69.2</text>
+<rect x="260.8" y="249.9" width="52.3" height="166.1" rx="5" ry="5" fill="#388bfd"/>
+<text class="val" x="286.9" y="241.9" text-anchor="middle">69.2</text>
 <text class="x1" x="286.9" y="438.0" text-anchor="middle">M2</text>
 <text class="x2" x="286.9" y="455.0" text-anchor="middle">MTP g=1</text>
-<rect x="345.1" y="223.7" width="52.3" height="192.3" rx="5" ry="5" fill="#58a6ff"/>
-<text class="val" x="371.3" y="215.7" text-anchor="middle">79.6</text>
-<text class="x1" x="371.3" y="438.0" text-anchor="middle">M7</text>
+<rect x="345.1" y="222.8" width="52.3" height="193.2" rx="5" ry="5" fill="#58a6ff"/>
+<text class="val" x="371.3" y="214.8" text-anchor="middle">80.5</text>
+<text class="x1" x="371.3" y="438.0" text-anchor="middle">v0.3.0</text>
 <text class="x2" x="371.3" y="455.0" text-anchor="middle">Plain S=1</text>
-<rect x="429.5" y="213.8" width="52.3" height="202.2" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="455.6" y="205.8" text-anchor="middle">83.7</text>
+<rect x="429.5" y="215.1" width="52.3" height="200.9" rx="5" ry="5" fill="#388bfd"/>
+<text class="val" x="455.6" y="207.1" text-anchor="middle">83.7</text>
 <text class="x1" x="455.6" y="438.0" text-anchor="middle">M6</text>
 <text class="x2" x="455.6" y="455.0" text-anchor="middle">MTP g=1</text>
-<rect x="513.8" y="190.8" width="52.3" height="225.2" rx="5" ry="5" fill="#58a6ff"/>
-<text class="val" x="540.0" y="182.8" text-anchor="middle">93.2</text>
-<text class="x1" x="540.0" y="438.0" text-anchor="middle">v0.2.0</text>
-<text class="x2" x="540.0" y="455.0" text-anchor="middle">MTP g=2 S=3</text>
-<rect x="598.2" y="167.2" width="52.3" height="248.8" rx="5" ry="5" fill="#3fb950"/>
-<text class="val" x="624.4" y="159.2" text-anchor="middle">103.0</text>
-<text class="x1" x="624.4" y="438.0" text-anchor="middle">v0.1.1 SSE</text>
-<text class="x2" x="624.4" y="455.0" text-anchor="middle">temp=0.6</text>
-<rect x="682.6" y="164.3" width="52.3" height="251.7" rx="5" ry="5" fill="#3fb950"/>
-<text class="val" x="708.7" y="156.3" text-anchor="middle">104.2</text>
-<text class="x1" x="708.7" y="438.0" text-anchor="middle">M7 CLI</text>
-<text class="x2" x="708.7" y="455.0" text-anchor="middle">MTP Think</text>
-<rect x="766.9" y="153.1" width="52.3" height="262.9" rx="5" ry="5" fill="#2ea043"/>
-<text class="val" x="793.1" y="145.1" text-anchor="middle">108.8</text>
-<text class="x1" x="793.1" y="438.0" text-anchor="middle">v0.2.0 SSE</text>
-<text class="x2" x="793.1" y="455.0" text-anchor="middle">Think t=0.6</text>
-<rect x="851.3" y="144.4" width="52.3" height="271.6" rx="5" ry="5" fill="#2ea043"/>
-<text class="val" x="877.5" y="136.4" text-anchor="middle">112.4</text>
-<text class="x1" x="877.5" y="438.0" text-anchor="middle">v0.2.0 SSE</text>
-<text class="x2" x="877.5" y="455.0" text-anchor="middle">Tool t=0.6</text>
-<rect x="935.7" y="143.2" width="52.3" height="272.8" rx="5" ry="5" fill="#238636"/>
-<text class="val" x="961.8" y="135.2" text-anchor="middle">112.9</text>
-<text class="x1" x="961.8" y="438.0" text-anchor="middle">v0.2.0 CLI</text>
-<text class="x2" x="961.8" y="455.0" text-anchor="middle">MTP Think</text>
-<line x1="76" y1="114.0" x2="76" y2="416.0" stroke="#484f58" stroke-width="1.2"/>
+<rect x="513.8" y="168.8" width="52.3" height="247.2" rx="5" ry="5" fill="#2ea043"/>
+<text class="val" x="540.0" y="160.8" text-anchor="middle">103.0</text>
+<text class="x1" x="540.0" y="438.0" text-anchor="middle">v0.1.1 SSE</text>
+<text class="x2" x="540.0" y="455.0" text-anchor="middle">Code t=0.6</text>
+<rect x="598.2" y="161.6" width="52.3" height="254.4" rx="5" ry="5" fill="#3fb950"/>
+<text class="val" x="624.4" y="153.6" text-anchor="middle">106.0</text>
+<text class="x1" x="624.4" y="438.0" text-anchor="middle">v0.3.0 SSE</text>
+<text class="x2" x="624.4" y="455.0" text-anchor="middle">Think t=0.6</text>
+<rect x="682.6" y="159.9" width="52.3" height="256.1" rx="5" ry="5" fill="#3fb950"/>
+<text class="val" x="708.7" y="151.9" text-anchor="middle">106.7</text>
+<text class="x1" x="708.7" y="438.0" text-anchor="middle">v0.3.0 SSE</text>
+<text class="x2" x="708.7" y="455.0" text-anchor="middle">Code t=0.6</text>
+<rect x="766.9" y="147.7" width="52.3" height="268.3" rx="5" ry="5" fill="#56d364"/>
+<text class="val" x="793.1" y="139.7" text-anchor="middle">111.8</text>
+<text class="x1" x="793.1" y="438.0" text-anchor="middle">v0.3.0 CLI</text>
+<text class="x2" x="793.1" y="455.0" text-anchor="middle">MTP+6G Code</text>
+<rect x="851.3" y="141.7" width="52.3" height="274.3" rx="5" ry="5" fill="#56d364"/>
+<text class="val" x="877.5" y="133.7" text-anchor="middle">114.3</text>
+<text class="x1" x="877.5" y="438.0" text-anchor="middle">v0.3.0 SSE</text>
+<text class="x2" x="877.5" y="455.0" text-anchor="middle">Code Edit</text>
+<rect x="935.7" y="132.3" width="52.3" height="283.7" rx="5" ry="5" fill="#56d364"/>
+<text class="val" x="961.8" y="124.3" text-anchor="middle">118.2</text>
+<text class="x1" x="961.8" y="438.0" text-anchor="middle">v0.3.0 SSE</text>
+<text class="x2" x="961.8" y="455.0" text-anchor="middle">File Edit</text>
+<line x1="76" y1="112.0" x2="76" y2="416.0" stroke="#484f58" stroke-width="1.2"/>
 </svg>

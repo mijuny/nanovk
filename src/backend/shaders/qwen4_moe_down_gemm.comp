@@ -26,13 +26,13 @@ layout(push_constant) uniform Params {
     uint K;                    // 512
 } p;
 
-const uint SX_STRIDE = 20u;
+const uint SX_STRIDE = 16u;
 
 shared uint s_sk[16];
-shared float16_t sX[64 * SX_STRIDE]; // [K=64, S=16] row-major (2.56 KB!)
+shared float16_t sX[2][64 * SX_STRIDE]; // Double-buffered [K=64, S=16] power-of-2 (4.0 KB!)
 
 void store_val(uint s_local, uint m_idx, float val, uint cnt) {
-    if (s_local >= cnt || m_idx >= p.M) return;
+    if (s_local >= cnt) return;
     uint sk = s_sk[s_local];
     U16BufWO(p.out_addr).v[sk * p.M + m_idx] = f32_to_bf16(val);
 }
@@ -73,8 +73,6 @@ void main() {
     uint sg_m = sg * 16u;
     uint gm0 = m0 + sg_m + f_row;
     uint gm1 = gm0 + 8u;
-    bool valid_m0 = (gm0 < p.M);
-    bool valid_m1 = (gm1 < p.M);
     uint e_row0 = expert * p.M + gm0;
     uint e_row1 = expert * p.M + gm1;
     uint w_row0 = e_row0 * w_v2_per_row;
@@ -90,15 +88,29 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-#define STEP_K16(KS) { \
+#define LOAD_SX(BUF, GIDX) { \
+        if (valid_s) { \
+            uvec2 xv = x_v2.v[x_row_base + (GIDX) * 16u + x_k16]; \
+            sX[BUF][(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.x << 16u)); \
+            sX[BUF][(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u)); \
+            sX[BUF][(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.y << 16u)); \
+            sX[BUF][(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u)); \
+        } else { \
+            sX[BUF][(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+            sX[BUF][(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(0.0); \
+        } \
+    }
+
+#define STEP_K16(BUF, KS) { \
         uint _vi2 = g * 4u + (KS); \
         uint _ksub = (KS) << 4u; \
-        uvec2 _w0 = valid_m0 ? w_v2.v[w_row0 + _vi2] : uvec2(0u); \
-        uvec2 _w1 = valid_m1 ? w_v2.v[w_row1 + _vi2] : uvec2(0u); \
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0; \
-        coopMatLoad(matB0, sX, _ksub * SX_STRIDE, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA = \
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(float16_t(0.0)); \
+        coopMatLoad(matB0, sX[BUF], _ksub * SX_STRIDE, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+        uvec2 _w0 = w_v2.v[w_row0 + _vi2]; \
+        uvec2 _w1 = w_v2.v[w_row1 + _vi2]; \
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA; \
         matA[0] = fma(float16_t((_w0.x >> sh0) & 0xFu), sc0, bi0); \
         matA[1] = fma(float16_t((_w0.x >> sh1) & 0xFu), sc0, bi0); \
         matA[2] = fma(float16_t((_w0.y >> sh0) & 0xFu), sc0, bi0); \
@@ -110,34 +122,33 @@ void main() {
         acc0 = coopMatMulAdd(matA, matB0, acc0); \
     }
 
+    LOAD_SX(0u, 0u)
+    barrier();
+
     for (uint g = 0u; g < gpr; ++g) {
-        if (valid_s) {
-            uvec2 xv = x_v2.v[x_row_base + g * 16u + x_k16];
-            sX[(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat((xv.x & 0xFFFFu) << 16u));
-            sX[(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u));
-            sX[(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat((xv.y & 0xFFFFu) << 16u));
-            sX[(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u));
-        } else {
-            sX[(x_koff + 0u) * SX_STRIDE + x_row_l] = float16_t(0.0);
-            sX[(x_koff + 1u) * SX_STRIDE + x_row_l] = float16_t(0.0);
-            sX[(x_koff + 2u) * SX_STRIDE + x_row_l] = float16_t(0.0);
-            sX[(x_koff + 3u) * SX_STRIDE + x_row_l] = float16_t(0.0);
+        uint cur = g & 1u;
+        uint nxt = cur ^ 1u;
+
+        float16_t sc0 = float16_t(bf16_to_f32(s_b.v[g_row0 + g]));
+        float16_t bi0 = float16_t(bf16_to_f32(b_b.v[g_row0 + g]));
+        float16_t sc1 = float16_t(bf16_to_f32(s_b.v[g_row1 + g]));
+        float16_t bi1 = float16_t(bf16_to_f32(b_b.v[g_row1 + g]));
+
+        if (g + 1u < gpr) {
+            LOAD_SX(nxt, g + 1u)
         }
-        barrier();
 
-        float16_t sc0 = valid_m0 ? float16_t(bf16_to_f32(s_b.v[g_row0 + g])) : float16_t(0.0);
-        float16_t bi0 = valid_m0 ? float16_t(bf16_to_f32(b_b.v[g_row0 + g])) : float16_t(0.0);
-        float16_t sc1 = valid_m1 ? float16_t(bf16_to_f32(s_b.v[g_row1 + g])) : float16_t(0.0);
-        float16_t bi1 = valid_m1 ? float16_t(bf16_to_f32(b_b.v[g_row1 + g])) : float16_t(0.0);
+        STEP_K16(cur, 0u)
+        STEP_K16(cur, 1u)
+        STEP_K16(cur, 2u)
+        STEP_K16(cur, 3u)
 
-        STEP_K16(0u)
-        STEP_K16(1u)
-        STEP_K16(2u)
-        STEP_K16(3u)
-
-        barrier();
+        if (g + 1u < gpr) {
+            barrier();
+        }
     }
 #undef STEP_K16
+#undef LOAD_SX
 
     store_val(f_col + 0u, gm0, acc0[0], cnt);
     store_val(f_col + 1u, gm0, acc0[1], cnt);

@@ -112,21 +112,21 @@ void main() {
         if (valid_s) {
             uvec4 xa = x_v4.v[x_row_base + vi];
             uvec4 xb = x_v4.v[x_row_base + vi + 1u];
-            sX[(k_off +  0u) * 64u + row_l] = float16_t(uintBitsToFloat((xa.x & 0xFFFFu) << 16u));
+            sX[(k_off +  0u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.x << 16u));
             sX[(k_off +  1u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.x & 0xFFFF0000u));
-            sX[(k_off +  2u) * 64u + row_l] = float16_t(uintBitsToFloat((xa.y & 0xFFFFu) << 16u));
+            sX[(k_off +  2u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.y << 16u));
             sX[(k_off +  3u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.y & 0xFFFF0000u));
-            sX[(k_off +  4u) * 64u + row_l] = float16_t(uintBitsToFloat((xa.z & 0xFFFFu) << 16u));
+            sX[(k_off +  4u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.z << 16u));
             sX[(k_off +  5u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.z & 0xFFFF0000u));
-            sX[(k_off +  6u) * 64u + row_l] = float16_t(uintBitsToFloat((xa.w & 0xFFFFu) << 16u));
+            sX[(k_off +  6u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.w << 16u));
             sX[(k_off +  7u) * 64u + row_l] = float16_t(uintBitsToFloat(xa.w & 0xFFFF0000u));
-            sX[(k_off +  8u) * 64u + row_l] = float16_t(uintBitsToFloat((xb.x & 0xFFFFu) << 16u));
+            sX[(k_off +  8u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.x << 16u));
             sX[(k_off +  9u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.x & 0xFFFF0000u));
-            sX[(k_off + 10u) * 64u + row_l] = float16_t(uintBitsToFloat((xb.y & 0xFFFFu) << 16u));
+            sX[(k_off + 10u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.y << 16u));
             sX[(k_off + 11u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.y & 0xFFFF0000u));
-            sX[(k_off + 12u) * 64u + row_l] = float16_t(uintBitsToFloat((xb.z & 0xFFFFu) << 16u));
+            sX[(k_off + 12u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.z << 16u));
             sX[(k_off + 13u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.z & 0xFFFF0000u));
-            sX[(k_off + 14u) * 64u + row_l] = float16_t(uintBitsToFloat((xb.w & 0xFFFFu) << 16u));
+            sX[(k_off + 14u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.w << 16u));
             sX[(k_off + 15u) * 64u + row_l] = float16_t(uintBitsToFloat(xb.w & 0xFFFF0000u));
         } else {
             for (uint i = 0u; i < 16u; ++i) sX[(k_off + i) * 64u + row_l] = float16_t(0.0);
@@ -134,25 +134,25 @@ void main() {
 
         if (valid_m) {
             uint g = vi0 >> g_shift;
-            float sc = bf16_to_f32(s_buf.v[g_row_base + g]);
-            float bi = bf16_to_f32(b_buf.v[g_row_base + g]);
+            float16_t sc = float16_t(bf16_to_f32(s_buf.v[g_row_base + g]));
+            float16_t bi = float16_t(bf16_to_f32(b_buf.v[g_row_base + g]));
             uvec4 w = w_v4.v[w_row_base + (vi >> 1u)];
-            sW[sw_base +  0u] = float16_t(fma(float((w.x >>  0u) & 0xFFu), sc, bi));
-            sW[sw_base +  1u] = float16_t(fma(float((w.x >>  8u) & 0xFFu), sc, bi));
-            sW[sw_base +  2u] = float16_t(fma(float((w.x >> 16u) & 0xFFu), sc, bi));
-            sW[sw_base +  3u] = float16_t(fma(float((w.x >> 24u) & 0xFFu), sc, bi));
-            sW[sw_base +  4u] = float16_t(fma(float((w.y >>  0u) & 0xFFu), sc, bi));
-            sW[sw_base +  5u] = float16_t(fma(float((w.y >>  8u) & 0xFFu), sc, bi));
-            sW[sw_base +  6u] = float16_t(fma(float((w.y >> 16u) & 0xFFu), sc, bi));
-            sW[sw_base +  7u] = float16_t(fma(float((w.y >> 24u) & 0xFFu), sc, bi));
-            sW[sw_base +  8u] = float16_t(fma(float((w.z >>  0u) & 0xFFu), sc, bi));
-            sW[sw_base +  9u] = float16_t(fma(float((w.z >>  8u) & 0xFFu), sc, bi));
-            sW[sw_base + 10u] = float16_t(fma(float((w.z >> 16u) & 0xFFu), sc, bi));
-            sW[sw_base + 11u] = float16_t(fma(float((w.z >> 24u) & 0xFFu), sc, bi));
-            sW[sw_base + 12u] = float16_t(fma(float((w.w >>  0u) & 0xFFu), sc, bi));
-            sW[sw_base + 13u] = float16_t(fma(float((w.w >>  8u) & 0xFFu), sc, bi));
-            sW[sw_base + 14u] = float16_t(fma(float((w.w >> 16u) & 0xFFu), sc, bi));
-            sW[sw_base + 15u] = float16_t(fma(float((w.w >> 24u) & 0xFFu), sc, bi));
+            sW[sw_base +  0u] = fma(float16_t((w.x >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  1u] = fma(float16_t((w.x >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base +  2u] = fma(float16_t((w.x >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base +  3u] = fma(float16_t((w.x >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base +  4u] = fma(float16_t((w.y >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  5u] = fma(float16_t((w.y >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base +  6u] = fma(float16_t((w.y >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base +  7u] = fma(float16_t((w.y >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base +  8u] = fma(float16_t((w.z >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  9u] = fma(float16_t((w.z >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base + 10u] = fma(float16_t((w.z >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base + 11u] = fma(float16_t((w.z >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base + 12u] = fma(float16_t((w.w >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base + 13u] = fma(float16_t((w.w >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base + 14u] = fma(float16_t((w.w >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base + 15u] = fma(float16_t((w.w >> 24u) & 0xFFu), sc, bi);
         } else {
             for (uint i = 0u; i < 16u; ++i) sW[sw_base + i] = float16_t(0.0);
         }

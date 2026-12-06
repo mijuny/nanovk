@@ -60,13 +60,13 @@ void main() {
         uint u1 = s_w[sg][w_off + b * 3u + 1u];
         uint u2 = s_w[sg][w_off + b * 3u + 2u];
         uvec4 xa = x_v4.v[x_off + b * 2u];
-        float f0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+        float f0 = uintBitsToFloat(xa.x << 16u);
         float f1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
-        float f2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+        float f2 = uintBitsToFloat(xa.y << 16u);
         float f3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
-        float f4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+        float f4 = uintBitsToFloat(xa.z << 16u);
         float f5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
-        float f6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+        float f6 = uintBitsToFloat(xa.w << 16u);
         float f7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
         xsum += (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
         dot += f0 * float((u0 >>  0u) & 0x3Fu)
@@ -79,13 +79,13 @@ void main() {
              + f7 * float((u1 >> 10u) & 0x3Fu);
 
         uvec4 xb = x_v4.v[x_off + b * 2u + 1u];
-        f0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+        f0 = uintBitsToFloat(xb.x << 16u);
         f1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
-        f2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+        f2 = uintBitsToFloat(xb.y << 16u);
         f3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
-        f4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+        f4 = uintBitsToFloat(xb.z << 16u);
         f5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
-        f6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+        f6 = uintBitsToFloat(xb.w << 16u);
         f7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
         xsum += (f0 + f1 + f2 + f3) + (f4 + f5 + f6 + f7);
         dot += f0 * float((u1 >> 16u) & 0x3Fu)

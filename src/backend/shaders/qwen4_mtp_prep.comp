@@ -67,11 +67,16 @@ void main() {
         U16BufWO(p.c_addr).v[i] = U16BufRO(p.a_addr).v[i];
     } else {
         // mode=3: GPU-side speculative MTP token seed builder (1 thread, zero CPU round-trip!)
-        // c_addr[0] = a_addr[1] (draft_tok), c_addr[1] = b_addr[1] (verify greedy v1)
+        // dim=2: c[0] = a[1] (d0), c[1] = b[1] (v1)
+        // dim=3: c[0] = a[1] (d0), c[1] = a[2] (d1), c[2] = b[2] (v2)
         if (tid == 0u) {
             UintBufWO dst = UintBufWO(p.c_addr);
-            dst.v[0] = UintBufRO(p.a_addr).v[1];
-            dst.v[1] = UintBufRO(p.b_addr).v[1];
+            UintBufRO tok_in = UintBufRO(p.a_addr);
+            UintBufRO out_t = UintBufRO(p.b_addr);
+            for (uint k = 0u; k + 1u < p.dim; ++k) {
+                dst.v[k] = tok_in.v[k + 1u];
+            }
+            dst.v[p.dim - 1u] = out_t.v[p.dim - 1u];
         }
     }
 }
