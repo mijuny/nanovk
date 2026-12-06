@@ -25,8 +25,8 @@ void main() {
 
     uint lane = gl_SubgroupInvocationID;
     uint words_per_row = p.K >> 3u;
-    uint groups_per_row = p.K / p.group_size;
-    uint words_per_group = p.group_size >> 3u;
+    uint g_shift = (p.group_size == 128u) ? 4u : ((p.group_size == 64u) ? 3u : 2u);
+    uint groups_per_row = words_per_row >> g_shift;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
     UintBufRO w_buf = UintBufRO(p.w_addr);
@@ -41,19 +41,19 @@ void main() {
     float acc = 0.0;
     for (uint wi = lane; wi < words_per_row; wi += 32u) {
         uint packed = w_buf.v[w_base + wi];
-        uint g = wi / words_per_group;
+        uint g = wi >> g_shift;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);
         float bi = bf16_to_f32(b_buf.v[g_base + g]);
         uvec4 xv = x_v4.v[x_v4_base + wi];
 
-        float x0 = bf16_to_f32(uint16_t(xv.x & 0xFFFFu));
-        float x1 = bf16_to_f32(uint16_t(xv.x >> 16u));
-        float x2 = bf16_to_f32(uint16_t(xv.y & 0xFFFFu));
-        float x3 = bf16_to_f32(uint16_t(xv.y >> 16u));
-        float x4 = bf16_to_f32(uint16_t(xv.z & 0xFFFFu));
-        float x5 = bf16_to_f32(uint16_t(xv.z >> 16u));
-        float x6 = bf16_to_f32(uint16_t(xv.w & 0xFFFFu));
-        float x7 = bf16_to_f32(uint16_t(xv.w >> 16u));
+        float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
 
         float dot = x0 * float((packed >>  0u) & 0xFu)
                   + x1 * float((packed >>  4u) & 0xFu)

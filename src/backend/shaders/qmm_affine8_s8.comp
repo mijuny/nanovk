@@ -82,6 +82,54 @@ void main() {
     uint w_base = row * v4_per_row;
     uint g_base = row * groups_per_row;
 
+    if (s_cnt == 1u) {
+        float a0 = 0.0;
+        for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+            uvec2 ww = w_v2.v[w_base + vi];
+            uint g = vi >> g_shift;
+            float sc = bf16_to_f32(s_buf.v[g_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_base + g]);
+
+            float q0 = float((ww.x >>  0u) & 0xFFu);
+            float q1 = float((ww.x >>  8u) & 0xFFu);
+            float q2 = float((ww.x >> 16u) & 0xFFu);
+            float q3 = float((ww.x >> 24u) & 0xFFu);
+            float q4 = float((ww.y >>  0u) & 0xFFu);
+            float q5 = float((ww.y >>  8u) & 0xFFu);
+            float q6 = float((ww.y >> 16u) & 0xFFu);
+            float q7 = float((ww.y >> 24u) & 0xFFu);
+
+            ACC_ROW8(s0 + 0u, a0)
+        }
+        STORE_ROW8(0u, a0)
+        return;
+    }
+
+    if (s_cnt == 2u) {
+        float a0 = 0.0, a1 = 0.0;
+        for (uint vi = lane; vi < v4_per_row; vi += 32u) {
+            uvec2 ww = w_v2.v[w_base + vi];
+            uint g = vi >> g_shift;
+            float sc = bf16_to_f32(s_buf.v[g_base + g]);
+            float bi = bf16_to_f32(b_buf.v[g_base + g]);
+
+            float q0 = float((ww.x >>  0u) & 0xFFu);
+            float q1 = float((ww.x >>  8u) & 0xFFu);
+            float q2 = float((ww.x >> 16u) & 0xFFu);
+            float q3 = float((ww.x >> 24u) & 0xFFu);
+            float q4 = float((ww.y >>  0u) & 0xFFu);
+            float q5 = float((ww.y >>  8u) & 0xFFu);
+            float q6 = float((ww.y >> 16u) & 0xFFu);
+            float q7 = float((ww.y >> 24u) & 0xFFu);
+
+            ACC_ROW8(s0 + 0u, a0)
+            ACC_ROW8(s0 + 1u, a1)
+        }
+        STORE_ROW8(0u, a0)
+        STORE_ROW8(1u, a1)
+        return;
+    }
+
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
@@ -101,8 +149,8 @@ void main() {
         float q7 = float((ww.y >> 24u) & 0xFFu);
 
         ACC_ROW8(s0 + 0u, a0)
-        if (s_cnt > 1u) { ACC_ROW8(s0 + 1u, a1) }
-        if (s_cnt > 2u) { ACC_ROW8(s0 + 2u, a2) }
+        ACC_ROW8(s0 + 1u, a1)
+        ACC_ROW8(s0 + 2u, a2)
         if (s_cnt > 3u) { ACC_ROW8(s0 + 3u, a3) }
         if (s_cnt > 4u) { ACC_ROW8(s0 + 4u, a4) }
         if (s_cnt > 5u) { ACC_ROW8(s0 + 5u, a5) }
@@ -111,8 +159,8 @@ void main() {
     }
 
     STORE_ROW8(0u, a0)
-    if (s_cnt > 1u) { STORE_ROW8(1u, a1) }
-    if (s_cnt > 2u) { STORE_ROW8(2u, a2) }
+    STORE_ROW8(1u, a1)
+    STORE_ROW8(2u, a2)
     if (s_cnt > 3u) { STORE_ROW8(3u, a3) }
     if (s_cnt > 4u) { STORE_ROW8(4u, a4) }
     if (s_cnt > 5u) { STORE_ROW8(5u, a5) }

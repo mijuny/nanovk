@@ -7,6 +7,9 @@ const inkling2_mtp = @import("models/inkling2_mtp.zig");
 const qwen4 = @import("models/qwen4.zig");
 const qwen4_ane = @import("models/qwen4_ane.zig");
 const qwen4_dflash2 = @import("models/qwen4_dflash2.zig");
+const tok_mod = @import("tokenizer.zig");
+const chat_mod = @import("chat_template.zig");
+const server_mod = @import("server.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -710,20 +713,28 @@ fn cmdQwen4Mtp(
     var verify_ns_sum: u64 = 0;
     var commit_ns_sum: u64 = 0;
 
+    var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
     while (gen_ids.items.len < max_tokens) {
         const rem: u32 = @intCast(max_tokens - gen_ids.items.len);
         const num_draft: u32 = @min(max_draft, if (rem > 1) rem - 1 else 1);
 
-        // A. Single-submit chained MTP drafting!
+        // A. Single-submit fused (prev commitSpec || chained MTP draft)! Hides ~0.60 ms commit behind draft!
         const td0 = nowNs();
         var draft_toks: [qwen4.MAX_BATCH]u32 = undefined;
-        if (!all_accepted) {
+        var seed_buf: [2]u32 = undefined;
+        const seed: []const u32 = if (!all_accepted) blk: {
             model.copyTailToMtpIn(0);
-            const seed = [_]u32{anchor};
-            try model.mtpDraftChain(&seed, num_draft, &draft_toks);
+            seed_buf[0] = anchor;
+            break :blk seed_buf[0..1];
+        } else blk: {
+            seed_buf = .{ prev_last_draft, anchor };
+            break :blk seed_buf[0..2];
+        };
+        if (pending_commit) |pc| {
+            try model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, num_draft, &draft_toks);
+            pending_commit = null;
         } else {
-            const seed = [_]u32{ prev_last_draft, anchor };
-            try model.mtpDraftChain(&seed, num_draft, &draft_toks);
+            try model.mtpDraftChain(seed, num_draft, &draft_toks);
         }
         draft_ns_sum += nowNs() - td0;
 
@@ -743,9 +754,9 @@ fn cmdQwen4Mtp(
         const keep: u32 = n_acc + 1;
         const bonus: u32 = vr.next_toks[n_acc];
 
-        // D. Zero-snapshot GDN+PLE commit + O(1) MTP state update
+        // D. Defer GDN+PLE commit to fuse concurrently into next round's MTP draft; update O(1) MTP hidden state now!
         const tc0 = nowNs();
-        try model.commitSpec(pos0, num_draft + 1, keep);
+        pending_commit = .{ .pos0 = pos0, .S = num_draft + 1, .keep = keep };
         if (n_acc == num_draft) {
             model.copyTrunkHyperToMtpIn(num_draft - 1, 0);
             model.copyTrunkHyperToMtpIn(num_draft, 1);
@@ -767,6 +778,11 @@ fn cmdQwen4Mtp(
         rounds += 1;
         total_drafted += num_draft;
         total_accepted += n_acc;
+    }
+    if (pending_commit) |pc| {
+        const tc0 = nowNs();
+        try model.commitSpec(pc.pos0, pc.S, pc.keep);
+        commit_ns_sum += nowNs() - tc0;
     }
 
     const dec_ns = nowNs() - t_dec0;
@@ -1501,6 +1517,50 @@ pub fn main(init: std.process.Init) !void {
         const p_min: f32 = if (args.len >= 7) try std.fmt.parseFloat(f32, args[6]) else 0.80;
         const max_draft: usize = if (args.len >= 8) try std.fmt.parseInt(usize, args[7], 10) else 4;
         try cmdQwen4Dflash2(allocator, args[2], args[3], args[4], max_tok, p_min, max_draft);
+    } else if (std.mem.eql(u8, cmd, "tok-test")) {
+        if (args.len < 3) return error.MissingArgs;
+        const t0 = nowNs();
+        var tok = try tok_mod.Tokenizer.initFromDir(allocator, args[2]);
+        defer tok.deinit();
+        const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        std.debug.print("Loaded Qwen4 Tiktoken vocab ({d} tokens) in {d:.1} ms\n", .{ tok_mod.VOCAB_SIZE, ms });
+        try tok.runGoldenSelfTest(allocator);
+        try chat_mod.runSelfTest(allocator, &tok);
+    } else if (std.mem.eql(u8, cmd, "serve")) {
+        if (args.len < 3) return error.MissingArgs;
+        var cfg = server_mod.ServeConfig{ .model_dir = args[2] };
+        var i: usize = 3;
+        while (i < args.len) : (i += 1) {
+            const a = args[i];
+            if (std.mem.eql(u8, a, "--host") and i + 1 < args.len) {
+                i += 1;
+                cfg.host = args[i];
+            } else if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
+                i += 1;
+                cfg.port = try std.fmt.parseInt(u16, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--max-ctx") and i + 1 < args.len) {
+                i += 1;
+                cfg.max_ctx = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--temp") and i + 1 < args.len) {
+                i += 1;
+                cfg.default_temp = try std.fmt.parseFloat(f32, args[i]);
+            } else if (std.mem.eql(u8, a, "--top-p") and i + 1 < args.len) {
+                i += 1;
+                cfg.default_top_p = try std.fmt.parseFloat(f32, args[i]);
+            } else if (std.mem.eql(u8, a, "--top-k") and i + 1 < args.len) {
+                i += 1;
+                cfg.default_top_k = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--max-tokens") and i + 1 < args.len) {
+                i += 1;
+                cfg.default_max_tokens = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--anec-dir") and i + 1 < args.len) {
+                i += 1;
+                cfg.anec_dir = args[i];
+            } else if (std.mem.eql(u8, a, "--no-mtp")) {
+                cfg.use_mtp = false;
+            }
+        }
+        try server_mod.runServer(allocator, cfg);
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;

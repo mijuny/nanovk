@@ -110,6 +110,27 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 | **GPU-only `S=512` (M5 `coopmat` + Split-K + parallel GDN)** | **738.86 ms** | **693.0 tok/s** | **3.67x** | **`271`** | — |
 | **GPU + Dual-ANE SE + GDN-Z `S=512` (M5 async overlap)** | **691.11 ms** | **740.8 tok/s** | **3.92x** (**+45%** vs M3c) | **`271`** | `accel0`: +110 jobs (`37.42 ms`), `accel1`: +110 jobs (`37.35 ms`) |
 
+### Milestone 6 — All-Zig OpenAI/SSE Server (`omarchy-nano serve`) + `83.66 tok/s` MTP Decode & `834.7 tok/s` Dual-ANE Prefill
+- **Pure-Zig OpenAI/SSE Server (OpenCode & Pi ready, zero Python runtime):**
+  - [tokenizer.zig](src/tokenizer.zig) + [unicode_tables.zig](src/unicode_tables.zig): Native Zig 0.16 Qwen4 Tiktoken BPE tokenizer (`248,320` vocab loaded in **21.0 ms**, **9/9 exact** encode + roundtrip decode parity vs HuggingFace `Qwen4Tokenizer`, pure-Zig pre-tokenizer regex scanner, anti-injection special-token handling, streaming UTF-8 `StreamDecoder`).
+  - [chat_template.zig](src/chat_template.zig): Exact `Qwen4ChatEncoder` (matching `encoding_qwen4.py`: `enable_thinking` / `reasoning_effort` / `preserve_thinking`, `developer -> system`, tool-result reordering, `# Tools` XML schema injection, tight `<think>...</think>`), token-ID-driven `Qwen4StreamParser`, and schema-coerced XML `<function=...><parameter=...>` tool-call parser (**3/3 exact** self-test + live E2E).
+  - [sampler.zig](src/sampler.zig): O(V) single-pass BF16 top-K / top-P / min-P / temperature / repetition-penalty sampler + exact Leviathan/Chen `sampleResidual` for non-greedy (`temp > 0`) MTP speculative rejection sampling.
+  - [server.zig](src/server.zig): Native POSIX HTTP/1.1 + SSE server (`/health`, `/v1/models`, `/v1/chat/completions`, `/chat/completions`, `/v1/completions`, CORS, `Content-Length` + chunked transfer encoding up to 32 MiB, `: keepalive` during prefill, `reasoning_content`, `tool_calls`, `stream_options.include_usage`, 3-slot 185 MiB monotonic Prefix KV/GDN cache, Dual-ANE `S=512` chunked prefill when `--anec-dir` is given, built-in MTP `gamma=1` with greedy & exact rejection sampling).
+  - **Live E2E Verified (OpenCode & Pi protocol):** Cold server start **~6.0 s** (Qwen4 + MTP + 220 Dual-ANE handles + 248K vocab + background PLE warmup), direct SSE, thinking `reasoning_content` SSE with `temp=0.6` rejection sampling, schema-coerced `tool_calls` SSE, and multi-turn Prefix KV/GDN cache hits (`248/265` cached tokens, **143.4 ms TTFT**).
+- **M6 Silicon Performance Maximization (`83.66 tok/s` MTP, `834.7 tok/s` Prefill, `5.52 s` Cold Load):**
+  - **Direct-Register `frag_rc` Q4 `BK=64` Cooperative-Matrix MoE GEMMs** (`qwen4_moe_gate_up_gemm.comp`, `qwen4_moe_down_gemm.comp`): Eliminated `sWG`/`sWU`/`sW`/`sOut` shared-memory staging completely (4.6 KB smem -> 6 WGs/core on Apple G13D), cutting `40x MoE grp+gate_up` `204.01 -> 148.16 ms` (`-55.9 ms`) and `40x MoE down_gemm` `88.53 -> 70.12 ms` (`-18.4 ms`), plus O(1) 256-bin shared-memory atomic-histogram `qwen4_moe_group.comp`.
+  - **Concurrent `mtpCommitAndDraft` + Decode Fast Paths:** Fused `recordCommitSpec` + `recordMtpStep` into 1 barrier-free submit (`commit: 0.60 -> 0.01 ms/rd`), added super-fused `recordMtpStep`, dedicated `s_cnt == 1/2` branch-free paths in `qmm_affine8_s8` / `qmm_affine6` / `qmm_affine4_s8`, and shift-based zero-`udiv` group indexing in `qmm_affine4*`.
+  - **Background PLE Warmup:** `MADV_HUGEPAGE` + non-blocking `MADV_POPULATE_READ` background thread + atomic `warmed` fast-path skipping 48 `madvise` syscalls/token once resident (cold Qwen4 load **`5.52 s`** vs `15.45 s` synchronous warmup).
+
+| Qwen4-35B-A3B Benchmark (Borealis ICD + Dual-ANE) | M5 Baseline | M6 Final | Delta / Parity |
+|---|---:|---:|---|
+| `S=512` Prefill (GPU-only) | 693.0 tok/s (`738.86 ms`) | **763.3 tok/s** (`670.74 ms`) | **+10.1%**, `next_tok=271` |
+| `S=512` Prefill (GPU + Dual-ANE SE+GDN-Z) | 740.8 tok/s (`691.11 ms`) | **831.0–834.7 tok/s** (`613.4–616.1 ms`) | **+12.7%** (**4.34x** vs `S=16`), `next_tok=271` |
+| Plain `S=1` Decode (512 tok) | 55.9–70.2 tok/s | **67.44–68.78 tok/s** (`14.54–14.83 ms/tok`) | consistent warm PLE |
+| Built-in MTP Decode — Direct Code (512 tok) | 77.70 tok/s (`12.87 ms/tok`) | **83.66 tok/s** (`11.95 ms/tok`, `90.0%` accept) | **+7.7%** (**4.60x** vs `mlx-lm`), **512/512 exact** |
+| Built-in MTP Decode — Thinking (512 tok) | 73.53–74.80 tok/s | **81.02 tok/s** (`12.34 ms/tok`, `83.2%` accept) | **+8.3–10.2%**, **512/512 exact** |
+| Inkling-2-Mini Markov MTP (`gamma=3`, 256 tok) | 51.99 tok/s (quicksort) | **74.57 tok/s** (`88.5%` accept, `verify=43.32 ms/rd`) | **256/256 exact** |
+
 ## Build & Verify
 
 ```bash
@@ -123,6 +144,8 @@ export AGX_SMART_WAITS=1
 ./zig-out/bin/omarchy-nano membw 512 20
 ./zig-out/bin/omarchy-nano ane-info
 ./zig-out/bin/omarchy-nano ane-bench /home/mikko/src/qwen4-ane-work/env_prefill/envpack_guN256/out/program-0.anec 80 1.073741824
+./zig-out/bin/omarchy-nano tok-test /home/mikko/models/qwen4-35b-a3b-oq4e-mtp
+./zig-out/bin/omarchy-nano serve /home/mikko/models/qwen4-35b-a3b-oq4e-mtp --host 127.0.0.1 --port 8098 --anec-dir /home/mikko/src/qwen4-ane-work/se_prefill_s256
 ./zig-out/bin/omarchy-nano qwen4-prefill-bench /home/mikko/models/qwen4-35b-a3b-oq4e-mtp /home/mikko/src/qwen4-ane-work/se_prefill_s256
 ./zig-out/bin/omarchy-nano qwen4-dflash2 /home/mikko/models/qwen4-35b-a3b-oq4e-mtp /home/mikko/models/qwen4-35b-a3b-dflash2 "<ids_csv>" 512 0.85 4
 ~/.venvs/mlx-qwen4/bin/python tests/parity_mlx.py ./zig-out/bin/omarchy-nano

@@ -1,0 +1,1121 @@
+const std = @import("std");
+const vk_ctx = @import("backend/vk_ctx.zig");
+const ane_ctx = @import("backend/ane_ctx.zig");
+const qwen4 = @import("models/qwen4.zig");
+const qwen4_ane = @import("models/qwen4_ane.zig");
+const tok_mod = @import("tokenizer.zig");
+const chat_mod = @import("chat_template.zig");
+const sampler = @import("sampler.zig");
+
+const c = @cImport({
+    @cInclude("arpa/inet.h");
+    @cInclude("errno.h");
+    @cInclude("netinet/in.h");
+    @cInclude("netinet/tcp.h");
+    @cInclude("signal.h");
+    @cInclude("sys/socket.h");
+    @cInclude("time.h");
+    @cInclude("unistd.h");
+});
+
+pub const ServeConfig = struct {
+    model_dir: []const u8,
+    anec_dir: ?[]const u8 = null,
+    host: []const u8 = "0.0.0.0",
+    port: u16 = 8098,
+    max_ctx: u32 = 32768,
+    default_temp: f32 = 0.6,
+    default_top_p: f32 = 0.95,
+    default_top_k: u32 = 20,
+    default_max_tokens: u32 = 8192,
+    use_mtp: bool = true,
+};
+
+fn nowNs() u64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(ts.tv_nsec));
+}
+
+fn unixSec() i64 {
+    return @intCast(c.time(null));
+}
+
+fn writeAll(fd: c_int, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = c.send(fd, data.ptr + off, data.len - off, c.MSG_NOSIGNAL);
+        if (n <= 0) return error.ClientDisconnected;
+        off += @intCast(n);
+    }
+}
+
+fn sendHttpResponse(fd: c_int, status: []const u8, content_type: []const u8, body: []const u8) void {
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\n" ++
+            "Content-Type: {s}\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Access-Control-Allow-Origin: *\r\n" ++
+            "Access-Control-Allow-Methods: *\r\n" ++
+            "Access-Control-Allow-Headers: *\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ status, content_type, body.len },
+    ) catch return;
+    writeAll(fd, hdr) catch return;
+    if (body.len > 0) writeAll(fd, body) catch return;
+}
+
+fn sendJsonError(fd: c_int, allocator: std.mem.Allocator, status: []const u8, msg: []const u8) void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    buf.appendSlice(allocator, "{\"error\":{\"message\":") catch return;
+    chat_mod.appendJsonString(&buf, allocator, msg) catch return;
+    buf.appendSlice(allocator, ",\"type\":\"invalid_request_error\"}}") catch return;
+    sendHttpResponse(fd, status, "application/json", buf.items);
+}
+
+fn sendSseHeaders(fd: c_int) !void {
+    const hdr =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: text/event-stream\r\n" ++
+        "Cache-Control: no-cache\r\n" ++
+        "X-Accel-Buffering: no\r\n" ++
+        "Access-Control-Allow-Origin: *\r\n" ++
+        "Access-Control-Allow-Methods: *\r\n" ++
+        "Access-Control-Allow-Headers: *\r\n" ++
+        "Connection: close\r\n\r\n";
+    try writeAll(fd, hdr);
+}
+
+const HttpRequest = struct {
+    method: []u8,
+    path: []u8,
+    body: []u8,
+
+    fn deinit(self: *HttpRequest, allocator: std.mem.Allocator) void {
+        allocator.free(self.method);
+        allocator.free(self.path);
+        allocator.free(self.body);
+    }
+};
+
+fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse break;
+        const size_line = std.mem.trim(u8, raw[pos..crlf], " \t");
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const chunk_len = std.fmt.parseInt(usize, size_line[0..semi], 16) catch return error.BadChunkedBody;
+        pos = crlf + 2;
+        if (chunk_len == 0) break;
+        if (pos + chunk_len > raw.len) return error.IncompleteChunkedBody;
+        try out.appendSlice(allocator, raw[pos .. pos + chunk_len]);
+        pos += chunk_len;
+        if (pos + 2 <= raw.len and raw[pos] == '\r' and raw[pos + 1] == '\n') pos += 2;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int) !HttpRequest {
+    const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    var tmp: [16384]u8 = undefined;
+    var header_end: ?usize = null;
+    while (header_end == null) {
+        const n = c.read(fd, &tmp, tmp.len);
+        if (n <= 0) return error.ConnectionClosed;
+        try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
+        if (buf.items.len > MAX_REQ_BYTES) return error.RequestTooLarge;
+        if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |pos| {
+            header_end = pos + 4;
+        }
+    }
+
+    const h_end = header_end.?;
+    const hdr_bytes = buf.items[0 .. h_end - 4];
+    const first_crlf = std.mem.indexOf(u8, hdr_bytes, "\r\n") orelse hdr_bytes.len;
+    const req_line = hdr_bytes[0..first_crlf];
+
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method_s = parts.next() orelse return error.MalformedRequest;
+    const raw_target = parts.next() orelse return error.MalformedRequest;
+    const q_pos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
+    const path_s = raw_target[0..q_pos];
+
+    var content_len: ?usize = null;
+    var is_chunked = false;
+    if (first_crlf + 2 < hdr_bytes.len) {
+        var lines = std.mem.splitSequence(u8, hdr_bytes[first_crlf + 2 ..], "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const k = std.mem.trim(u8, line[0..colon], " \t");
+            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                content_len = std.fmt.parseInt(usize, v, 10) catch return error.BadContentLength;
+            } else if (std.ascii.eqlIgnoreCase(k, "transfer-encoding")) {
+                if (std.ascii.indexOfIgnoreCase(v, "chunked") != null) is_chunked = true;
+            }
+        }
+    }
+
+    if (is_chunked) {
+        while (std.mem.indexOf(u8, buf.items[h_end..], "\r\n0\r\n\r\n") == null and
+            !std.mem.startsWith(u8, buf.items[h_end..], "0\r\n\r\n"))
+        {
+            const n = c.read(fd, &tmp, tmp.len);
+            if (n <= 0) break;
+            try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
+            if (buf.items.len > MAX_REQ_BYTES) return error.RequestTooLarge;
+        }
+        const decoded = try decodeChunked(allocator, buf.items[h_end..]);
+        errdefer allocator.free(decoded);
+        return HttpRequest{
+            .method = try allocator.dupe(u8, method_s),
+            .path = try allocator.dupe(u8, path_s),
+            .body = decoded,
+        };
+    } else {
+        const want = content_len orelse 0;
+        if (want > MAX_REQ_BYTES) return error.RequestTooLarge;
+        while (buf.items.len < h_end + want) {
+            const n = c.read(fd, &tmp, tmp.len);
+            if (n <= 0) return error.ConnectionClosed;
+            try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
+        }
+        return HttpRequest{
+            .method = try allocator.dupe(u8, method_s),
+            .path = try allocator.dupe(u8, path_s),
+            .body = try allocator.dupe(u8, buf.items[h_end .. h_end + want]),
+        };
+    }
+}
+
+/// 3-slot monotonic Prefix KV/GDN Checkpoint Cache (~185 MiB total RAM -> <1 ms prefix restore!).
+/// Slot 0: system+tools prefix; Slot 1: previous prompt prefix; Slot 2: previous full turn end.
+const PrefixCache = struct {
+    allocator: std.mem.Allocator,
+    slots: [3]?qwen4.Qwen4Model.PrefixSnapshot = .{ null, null, null },
+
+    fn init(allocator: std.mem.Allocator) PrefixCache {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *PrefixCache) void {
+        for (&self.slots) |*s| {
+            if (s.*) |*snap| {
+                snap.deinit(self.allocator);
+                s.* = null;
+            }
+        }
+    }
+
+    /// Find longest cached prefix strictly shorter than `prompt` (so at least 1 token runs for fresh logits).
+    /// Restores it into `model` and invalidates any deeper checkpoints whose FullAttn/MTP KV range will be overwritten.
+    fn restoreLongestPrefix(self: *PrefixCache, model: *qwen4.Qwen4Model, prompt: []const u32) usize {
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (self.slots, 0..) |slot_opt, idx| {
+            const snap = slot_opt orelse continue;
+            if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
+            if (snap.tokens.len > best_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
+                best_len = snap.tokens.len;
+                best_idx = idx;
+            }
+        }
+
+        if (best_idx) |bi| {
+            const snap = &self.slots[bi].?;
+            model.restorePrefixSnapshot(snap);
+            const restored_pos = snap.pos;
+            // Invalidate any checkpoint deeper than restored_pos (FullAttn/MTP KV beyond restored_pos will be overwritten!)
+            for (&self.slots) |*s| {
+                if (s.*) |*sp| {
+                    if (sp.pos > restored_pos) {
+                        sp.deinit(self.allocator);
+                        s.* = null;
+                    }
+                }
+            }
+            return best_len;
+        }
+
+        // No prefix matched -> full reset & clear all checkpoints
+        model.resetCache();
+        for (&self.slots) |*s| {
+            if (s.*) |*sp| {
+                sp.deinit(self.allocator);
+                s.* = null;
+            }
+        }
+        return 0;
+    }
+
+    fn saveSlot(self: *PrefixCache, slot: usize, model: *const qwen4.Qwen4Model, tokens: []const u32) void {
+        if (tokens.len == 0) return;
+        if (self.slots[slot]) |*old| {
+            // Skip redundant copy if identical prefix already saved
+            if (old.tokens.len == tokens.len and std.mem.eql(u32, old.tokens, tokens)) return;
+            old.deinit(self.allocator);
+            self.slots[slot] = null;
+        }
+        self.slots[slot] = model.capturePrefixSnapshot(self.allocator, tokens) catch null;
+    }
+};
+
+const ServerState = struct {
+    allocator: std.mem.Allocator,
+    cfg: ServeConfig,
+    ctx: vk_ctx.VkCtx,
+    model: qwen4.Qwen4Model,
+    tok: tok_mod.Tokenizer,
+    ane_lib: ?ane_ctx.AneLib = null,
+    ane_bank: ?qwen4_ane.AneSharedExpertBank = null,
+    prefix_cache: PrefixCache,
+    req_counter: u64 = 0,
+    started_at: i64,
+
+    fn deinit(self: *ServerState) void {
+        self.prefix_cache.deinit();
+        if (self.ane_bank) |*b| b.deinit();
+        if (self.ane_lib) |*l| l.close();
+        self.tok.deinit();
+        self.model.deinit();
+        self.ctx.deinit();
+    }
+};
+
+fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+fn getOptString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn getOptFloat(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |n| @floatFromInt(n),
+        else => null,
+    };
+}
+
+fn getOptU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| if (n >= 0) @intCast(@min(n, std.math.maxInt(u32))) else null,
+        .float => |f| if (f >= 0) @intFromFloat(@min(f, @as(f64, std.math.maxInt(u32)))) else null,
+        else => null,
+    };
+}
+
+fn getOptU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| @bitCast(n),
+        else => null,
+    };
+}
+
+fn writeSseDeltaChunk(
+    fd: c_int,
+    allocator: std.mem.Allocator,
+    cmpl_id: []const u8,
+    created: i64,
+    model_name: []const u8,
+    reasoning: ?[]const u8,
+    content: ?[]const u8,
+    tool_call: ?struct { idx: usize, id: []const u8, name: []const u8, args: []const u8 },
+    finish_reason: ?[]const u8,
+) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "data: {\"id\":");
+    try chat_mod.appendJsonString(&out, allocator, cmpl_id);
+    var hdr_buf: [128]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+    try out.appendSlice(allocator, hdr);
+    try chat_mod.appendJsonString(&out, allocator, model_name);
+    try out.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,\"delta\":{");
+
+    var wrote_field = false;
+    if (reasoning != null or content != null or tool_call != null) {
+        try out.appendSlice(allocator, "\"role\":\"assistant\"");
+        wrote_field = true;
+    }
+    if (reasoning) |r| {
+        if (wrote_field) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "\"reasoning_content\":");
+        try chat_mod.appendJsonString(&out, allocator, r);
+        wrote_field = true;
+    }
+    if (content) |ct| {
+        if (wrote_field) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "\"content\":");
+        try chat_mod.appendJsonString(&out, allocator, ct);
+        wrote_field = true;
+    }
+    if (tool_call) |tc| {
+        if (wrote_field) try out.append(allocator, ',');
+        var idx_buf: [64]u8 = undefined;
+        const t_pre = try std.fmt.bufPrint(&idx_buf, "\"tool_calls\":[{{\"index\":{d},\"id\":", .{tc.idx});
+        try out.appendSlice(allocator, t_pre);
+        try chat_mod.appendJsonString(&out, allocator, tc.id);
+        try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+        try chat_mod.appendJsonString(&out, allocator, tc.name);
+        try out.appendSlice(allocator, ",\"arguments\":");
+        try chat_mod.appendJsonString(&out, allocator, tc.args);
+        try out.appendSlice(allocator, "}}]");
+    }
+
+    try out.appendSlice(allocator, "},\"finish_reason\":");
+    if (finish_reason) |fr| {
+        try chat_mod.appendJsonString(&out, allocator, fr);
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
+    try out.appendSlice(allocator, "}]}\n\n");
+    try writeAll(fd, out.items);
+}
+
+fn writeSseUsageChunk(
+    fd: c_int,
+    allocator: std.mem.Allocator,
+    cmpl_id: []const u8,
+    created: i64,
+    model_name: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "data: {\"id\":");
+    try chat_mod.appendJsonString(&out, allocator, cmpl_id);
+    var buf: [256]u8 = undefined;
+    const mid = try std.fmt.bufPrint(&buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+    try out.appendSlice(allocator, mid);
+    try chat_mod.appendJsonString(&out, allocator, model_name);
+    const tail = try std.fmt.bufPrint(
+        &buf,
+        ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\n",
+        .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens },
+    );
+    try out.appendSlice(allocator, tail);
+    try writeAll(fd, out.items);
+}
+
+/// Prefill `tokens[cached_len..]` in S<=512 chunks (using Dual-ANE on full S=512 chunks when loaded!),
+/// sync MTP KV cache via shifted observe, save system-turn checkpoint if applicable, and emit SSE keepalives.
+fn prefillWithCache(
+    st: *ServerState,
+    fd: c_int,
+    stream: bool,
+    prompt: []const u32,
+    cached_len: usize,
+    use_mtp: bool,
+) !struct { logits_from_prefill_buf: bool, greedy_tok: u32 } {
+    const m = &st.model;
+    const total = prompt.len;
+    const ane_ptr: ?*const qwen4_ane.AneSharedExpertBank = if (st.ane_bank) |*b| b else null;
+
+    // Identify end of turn 0 (`<|im_end|>\n` -> 248046, 198) for system+tools prefix caching!
+    var sys_end: usize = 0;
+    for (0..prompt.len) |i| {
+        if (prompt[i] == tok_mod.TOK_IM_END) {
+            sys_end = if (i + 1 < prompt.len and prompt[i + 1] == 198) i + 2 else i + 1;
+            break;
+        }
+    }
+    const want_sys_ckpt = (sys_end >= 64 and sys_end < prompt.len and cached_len < sys_end);
+
+    var off = cached_len;
+    var last_used_prefill_buf = false;
+    var last_greedy: u32 = 0;
+
+    while (off < total) {
+        var target_end = @min(off + 512, total);
+        // Stop cleanly at `sys_end` so we can snapshot the exact system+tools prefix!
+        if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
+            target_end = sys_end;
+        }
+        const chunk = prompt[off..target_end];
+        const is_last = (target_end == total);
+
+        if (chunk.len > qwen4.MAX_BATCH) {
+            const pr = try m.prefillChunk(chunk, is_last, false, ane_ptr);
+            last_used_prefill_buf = true;
+            if (is_last) last_greedy = pr.next_tok;
+
+            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache!
+            if (use_mtp and m.mtp != null) {
+                var sub: usize = 0;
+                while (sub < chunk.len) {
+                    const n: usize = @min(qwen4.MAX_BATCH, chunk.len - sub);
+                    if (off == 0 and sub == 0) {
+                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(j, j);
+                        m.savePrefillTail(n - 1);
+                        if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
+                    } else {
+                        m.copyTailToMtpIn(0);
+                        for (0..n - 1) |j| m.copyPrefillHyperToMtpIn(sub + j, j + 1);
+                        m.savePrefillTail(sub + n - 1);
+                        try m.mtpObserveBatch(chunk[sub .. sub + n]);
+                    }
+                    sub += n;
+                }
+            }
+        } else {
+            const r = try m.stepBatch(chunk, is_last, false, false);
+            last_used_prefill_buf = false;
+            if (is_last) last_greedy = r.next_toks[chunk.len - 1];
+
+            if (use_mtp and m.mtp != null) {
+                const n = chunk.len;
+                if (off == 0) {
+                    for (0..n - 1) |j| m.copyTrunkHyperToMtpIn(j, j);
+                    m.saveTrunkTail(n - 1);
+                    if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
+                } else {
+                    m.copyTailToMtpIn(0);
+                    for (0..n - 1) |j| m.copyTrunkHyperToMtpIn(j, j + 1);
+                    m.saveTrunkTail(n - 1);
+                    try m.mtpObserveBatch(chunk);
+                }
+            }
+        }
+
+        off = target_end;
+
+        if (want_sys_ckpt and off == sys_end) {
+            st.prefix_cache.saveSlot(0, m, prompt[0..sys_end]);
+        }
+
+        if (stream and off < total) {
+            var ka_buf: [64]u8 = undefined;
+            const ka = try std.fmt.bufPrint(&ka_buf, ": keepalive {d}/{d}\n\n", .{ off, total });
+            try writeAll(fd, ka);
+        }
+    }
+
+    // Save end-of-prompt checkpoint in slot 1!
+    st.prefix_cache.saveSlot(1, m, prompt);
+    return .{ .logits_from_prefill_buf = last_used_prefill_buf, .greedy_tok = last_greedy };
+}
+
+fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_completions: bool) void {
+    const allocator = st.allocator;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        sendJsonError(fd, allocator, "400 Bad Request", "Invalid JSON request body");
+        return;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        sendJsonError(fd, allocator, "400 Bad Request", "Request body must be a JSON object");
+        return;
+    }
+    const obj = parsed.value.object;
+
+    const model_name = getOptString(obj, "model") orelse "default_model";
+    const stream = getOptBool(obj, "stream") orelse false;
+    var include_usage = false;
+    if (obj.get("stream_options")) |so| {
+        if (so == .object) include_usage = getOptBool(so.object, "include_usage") orelse false;
+    }
+
+    const max_tokens: u32 = getOptU32(obj, "max_completion_tokens") orelse
+        getOptU32(obj, "max_tokens") orelse st.cfg.default_max_tokens;
+
+    const s_cfg = sampler.SampleConfig{
+        .temperature = getOptFloat(obj, "temperature") orelse st.cfg.default_temp,
+        .top_p = getOptFloat(obj, "top_p") orelse st.cfg.default_top_p,
+        .top_k = getOptU32(obj, "top_k") orelse st.cfg.default_top_k,
+        .min_p = getOptFloat(obj, "min_p") orelse 0.0,
+        .repetition_penalty = getOptFloat(obj, "repetition_penalty") orelse 1.0,
+        .presence_penalty = getOptFloat(obj, "presence_penalty") orelse 0.0,
+        .frequency_penalty = getOptFloat(obj, "frequency_penalty") orelse 0.0,
+    };
+    const seed_val: u64 = getOptU64(obj, "seed") orelse nowNs();
+    var rng = std.Random.Xoshiro256.init(seed_val);
+
+    // Parse optional custom stop strings
+    var stop_strs: std.ArrayList([]const u8) = .empty;
+    defer stop_strs.deinit(allocator);
+    if (obj.get("stop")) |sv| {
+        if (sv == .string and sv.string.len > 0) {
+            stop_strs.append(allocator, sv.string) catch {};
+        } else if (sv == .array) {
+            for (sv.array.items) |it| {
+                if (it == .string and it.string.len > 0) stop_strs.append(allocator, it.string) catch {};
+            }
+        }
+    }
+
+    // Build prompt token IDs
+    var prompt_ids: []u32 = &.{};
+    var starts_in_reasoning = false;
+    const tools_val = obj.get("tools");
+
+    if (is_raw_completions) {
+        const pv = obj.get("prompt") orelse {
+            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'prompt'");
+            return;
+        };
+        if (pv == .string) {
+            prompt_ids = st.tok.encode(allocator, pv.string, true) catch {
+                sendJsonError(fd, allocator, "500 Internal Server Error", "Tokenization failed");
+                return;
+            };
+        } else if (pv == .array) {
+            var list: std.ArrayList(u32) = .empty;
+            defer list.deinit(allocator);
+            for (pv.array.items) |it| {
+                if (it == .integer and it.integer >= 0) {
+                    list.append(allocator, @intCast(it.integer)) catch {};
+                }
+            }
+            prompt_ids = list.toOwnedSlice(allocator) catch return;
+        } else {
+            sendJsonError(fd, allocator, "400 Bad Request", "Invalid 'prompt' type");
+            return;
+        }
+    } else {
+        const msgs_val = obj.get("messages") orelse {
+            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'messages'");
+            return;
+        };
+        var enable_thinking: ?bool = getOptBool(obj, "enable_thinking");
+        var reasoning_effort: ?[]const u8 = getOptString(obj, "reasoning_effort");
+        var preserve_thinking: bool = true;
+        if (obj.get("chat_template_kwargs")) |ctk| {
+            if (ctk == .object) {
+                if (getOptBool(ctk.object, "enable_thinking")) |b| enable_thinking = b;
+                if (getOptString(ctk.object, "reasoning_effort")) |s| reasoning_effort = s;
+                if (getOptBool(ctk.object, "preserve_thinking")) |b| preserve_thinking = b;
+            }
+        }
+        const rendered = chat_mod.renderChatPrompt(
+            allocator,
+            &st.tok,
+            msgs_val,
+            tools_val,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+            true,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Chat template error: {s}", .{@errorName(err)}) catch "Invalid chat messages";
+            sendJsonError(fd, allocator, "400 Bad Request", emsg);
+            return;
+        };
+        prompt_ids = rendered.ids;
+        starts_in_reasoning = rendered.starts_in_reasoning;
+    }
+    defer allocator.free(prompt_ids);
+
+    if (prompt_ids.len == 0) {
+        sendJsonError(fd, allocator, "400 Bad Request", "Empty prompt");
+        return;
+    }
+    if (prompt_ids.len + 4 >= st.model.max_ctx) {
+        sendJsonError(fd, allocator, "400 Bad Request", "Prompt exceeds max_ctx");
+        return;
+    }
+
+    st.req_counter += 1;
+    const created = unixSec();
+    var id_buf: [48]u8 = undefined;
+    const cmpl_id = std.fmt.bufPrint(&id_buf, "chatcmpl-nano-{d}-{x}", .{ st.req_counter, @as(u32, @truncate(nowNs())) }) catch "chatcmpl-nano";
+
+    if (stream) {
+        sendSseHeaders(fd) catch return;
+    }
+
+    // 1. Prefix KV/GDN cache lookup + chunked prefill
+    const t_pre0 = nowNs();
+    const cached_tokens = st.prefix_cache.restoreLongestPrefix(&st.model, prompt_ids);
+    const use_mtp = st.cfg.use_mtp and st.model.mtp != null and !s_cfg.hasPenalties();
+    const pre_res = prefillWithCache(st, fd, stream, prompt_ids, cached_tokens, use_mtp) catch |err| {
+        std.debug.print("[req] prefill error: {s}\n", .{@errorName(err)});
+        return;
+    };
+    const prefill_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    // Track seen token counts (for optional repetition/presence/frequency penalties)
+    var seen_counts: std.AutoHashMapUnmanaged(u32, u32) = .{};
+    defer seen_counts.deinit(allocator);
+    if (s_cfg.hasPenalties()) {
+        for (prompt_ids) |tid| {
+            const gop = seen_counts.getOrPut(allocator, tid) catch break;
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+    }
+
+    // Sample first generated token from prefill logits
+    const first_logits = if (pre_res.logits_from_prefill_buf)
+        st.model.getPrefillLogitsBf16()
+    else
+        st.model.getLogitsBf16((prompt_ids.len - cached_tokens - 1) % qwen4.MAX_BATCH);
+
+    var cur_tok: u32 = if (s_cfg.isGreedy())
+        pre_res.greedy_tok
+    else
+        sampler.sampleBf16(first_logits, s_cfg, &rng, &seen_counts);
+
+    // Output tracking (for non-streaming assembly AND turn-end prefix checkpointing)
+    var all_tokens: std.ArrayList(u32) = .empty;
+    defer all_tokens.deinit(allocator);
+    all_tokens.appendSlice(allocator, prompt_ids) catch {};
+
+    var full_reasoning: std.ArrayList(u8) = .empty;
+    defer full_reasoning.deinit(allocator);
+    var full_content: std.ArrayList(u8) = .empty;
+    defer full_content.deinit(allocator);
+
+    const EmittedTc = struct { id: []u8, name: []u8, args: []u8 };
+    var full_tcs: std.ArrayList(EmittedTc) = .empty;
+    defer {
+        for (full_tcs.items) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.args);
+        }
+        full_tcs.deinit(allocator);
+    }
+
+    var parser = chat_mod.Qwen4StreamParser.init(allocator, &st.tok, if (is_raw_completions) null else tools_val, starts_in_reasoning);
+    defer parser.deinit();
+
+    // Helper to process one emitted token ID through parser + SSE/buffer + stop string check
+    var completion_tokens: u32 = 0;
+    var stopped = false;
+    var finish_reason: []const u8 = "length";
+    var tc_seq: usize = 0;
+
+    const emitToken = struct {
+        fn run(
+            tok_id: u32,
+            st_in: *ServerState,
+            fd_in: c_int,
+            is_stream: bool,
+            is_raw: bool,
+            cmpl_id_in: []const u8,
+            created_in: i64,
+            model_name_in: []const u8,
+            p_in: *chat_mod.Qwen4StreamParser,
+            f_reas: *std.ArrayList(u8),
+            f_cont: *std.ArrayList(u8),
+            f_tcs: *std.ArrayList(EmittedTc),
+            tc_seq_in: *usize,
+            stops: []const []const u8,
+            seen: *std.AutoHashMapUnmanaged(u32, u32),
+            has_pen: bool,
+            comp_cnt: *u32,
+            stopped_in: *bool,
+            fin_in: *[]const u8,
+        ) !void {
+            comp_cnt.* += 1;
+            if (has_pen) {
+                const gop = try seen.getOrPut(st_in.allocator, tok_id);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+            }
+            if (is_raw) {
+                if (tok_id == tok_mod.TOK_IM_END or tok_id == tok_mod.TOK_ENDOFTEXT) {
+                    stopped_in.* = true;
+                    fin_in.* = "stop";
+                    return;
+                }
+                const piece = st_in.tok.tokenBytes(tok_id);
+                try f_cont.appendSlice(st_in.allocator, piece);
+                if (is_stream) {
+                    try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, piece, null, null);
+                }
+                return;
+            }
+
+            const ev = try p_in.feed(tok_id);
+            switch (ev) {
+                .none => {},
+                .stop_eos => {
+                    stopped_in.* = true;
+                    fin_in.* = if (p_in.emitted_tool_calls > 0) "tool_calls" else "stop";
+                },
+                .reasoning_delta => |txt| {
+                    try f_reas.appendSlice(st_in.allocator, txt);
+                    if (is_stream) {
+                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, txt, null, null, null);
+                    }
+                },
+                .content_delta => |txt| {
+                    try f_cont.appendSlice(st_in.allocator, txt);
+                    // Check custom stop strings on accumulated content
+                    for (stops) |ss| {
+                        if (std.mem.endsWith(u8, f_cont.items, ss)) {
+                            stopped_in.* = true;
+                            fin_in.* = "stop";
+                            return;
+                        }
+                    }
+                    if (is_stream) {
+                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, txt, null, null);
+                    }
+                },
+                .tool_call => |tc_const| {
+                    var tc = tc_const;
+                    defer tc.deinit(st_in.allocator);
+                    const idx = tc_seq_in.*;
+                    tc_seq_in.* += 1;
+                    var cid_buf: [48]u8 = undefined;
+                    const cid = try std.fmt.bufPrint(&cid_buf, "call_{x}_{d}", .{ @as(u32, @truncate(nowNs())), idx });
+                    if (is_stream) {
+                        try writeSseDeltaChunk(fd_in, st_in.allocator, cmpl_id_in, created_in, model_name_in, null, null, .{
+                            .idx = idx,
+                            .id = cid,
+                            .name = tc.name,
+                            .args = tc.arguments_json,
+                        }, null);
+                    } else {
+                        try f_tcs.append(st_in.allocator, .{
+                            .id = try st_in.allocator.dupe(u8, cid),
+                            .name = try st_in.allocator.dupe(u8, tc.name),
+                            .args = try st_in.allocator.dupe(u8, tc.arguments_json),
+                        });
+                    }
+                },
+            }
+        }
+    }.run;
+
+    const t_gen0 = nowNs();
+    var mtp_rounds: u32 = 0;
+    var mtp_accepted: u32 = 0;
+
+    // Emit the first token sampled from prefill
+    if (max_tokens > 0) {
+        emitToken(cur_tok, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+            stopped = true;
+        };
+    } else {
+        stopped = true;
+    }
+
+    // 2. Decode loop: built-in MTP gamma=1 (both greedy AND exact rejection sampling!) or plain S=1
+    //    Fuses previous round's GDN commitSpec CONCURRENTLY into next round's mtpDraft (1 submit, 0.0 ms commit tax!).
+    var pending_prev_draft: ?u32 = null;
+    var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
+    while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
+        if (use_mtp) {
+            mtp_rounds += 1;
+            var seed_buf: [2]u32 = undefined;
+            const seed: []const u32 = if (pending_prev_draft) |pd| blk: {
+                st.model.copyTailToMtpIn(0);
+                st.model.copyTrunkHyperToMtpIn(1, 1);
+                seed_buf = .{ pd, cur_tok };
+                break :blk seed_buf[0..2];
+            } else blk: {
+                st.model.copyTailToMtpIn(0);
+                seed_buf[0] = cur_tok;
+                break :blk seed_buf[0..1];
+            };
+
+            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+            if (pending_commit) |pc| {
+                st.model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, 1, &draft_arr) catch break;
+                pending_commit = null;
+            } else {
+                st.model.mtpDraftChain(seed, 1, &draft_arr) catch break;
+            }
+
+            var draft_tok: u32 = draft_arr[0];
+            var q_dist: sampler.FilteredDist = .{};
+            if (!s_cfg.isGreedy()) {
+                q_dist = sampler.buildFilteredDist(st.model.getLogitsBf16(0), s_cfg, null);
+                draft_tok = q_dist.sample(&rng);
+            }
+
+            const pos0 = st.model.pos;
+            const verify_in = [_]u32{ cur_tok, draft_tok };
+            const vr = st.model.stepBatch(&verify_in, true, false, true) catch break;
+
+            var accepted = false;
+            var tok1: u32 = 0;
+            var tok2: u32 = 0;
+
+            if (s_cfg.isGreedy()) {
+                tok1 = vr.next_toks[0];
+                if (tok1 == draft_tok) {
+                    accepted = true;
+                    tok2 = vr.next_toks[1];
+                }
+            } else {
+                const p0 = sampler.buildFilteredDist(st.model.getLogitsBf16(0), s_cfg, null);
+                const p_d = p0.probOf(draft_tok);
+                const q_d = q_dist.probOf(draft_tok);
+                if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
+                    accepted = true;
+                    tok1 = draft_tok;
+                    tok2 = sampler.sampleBf16(st.model.getLogitsBf16(1), s_cfg, &rng, null);
+                } else {
+                    accepted = false;
+                    tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
+                }
+            }
+
+            const keep: u32 = if (accepted) 2 else 1;
+            pending_commit = .{ .pos0 = pos0, .S = 2, .keep = keep };
+
+            if (accepted) {
+                mtp_accepted += 1;
+                all_tokens.append(allocator, cur_tok) catch {};
+                all_tokens.append(allocator, tok1) catch {};
+                st.model.saveTrunkTail(0);
+                pending_prev_draft = tok1;
+
+                emitToken(tok1, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    stopped = true;
+                };
+                if (!stopped and completion_tokens < max_tokens) {
+                    emitToken(tok2, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                }
+                cur_tok = tok2;
+            } else {
+                all_tokens.append(allocator, cur_tok) catch {};
+                st.model.mtp_pos = pos0;
+                st.model.saveTrunkTail(0);
+                pending_prev_draft = null;
+
+                emitToken(tok1, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    stopped = true;
+                };
+                cur_tok = tok1;
+            }
+        } else {
+            // Plain S=1 decode
+            const step_in = [_]u32{cur_tok};
+            const r = st.model.stepBatch(&step_in, true, false, false) catch break;
+            all_tokens.append(allocator, cur_tok) catch {};
+
+            const next_tok: u32 = if (s_cfg.isGreedy())
+                r.next_toks[0]
+            else
+                sampler.sampleBf16(st.model.getLogitsBf16(0), s_cfg, &rng, &seen_counts);
+
+            emitToken(next_tok, st, fd, stream, is_raw_completions, cmpl_id, created, model_name, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                stopped = true;
+            };
+            cur_tok = next_tok;
+        }
+    }
+
+    // Flush final deferred MTP commit so GDN/PLE/KV state is 100% committed for PrefixCache!
+    if (pending_commit) |pc| {
+        st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+    }
+
+    // Save end-of-turn prefix checkpoint in slot 2 if generation completed cleanly
+    if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
+        st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
+    }
+
+    const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
+    const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
+    const acc_pct = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
+    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%) | finish={s}\n", .{
+        st.req_counter,
+        prompt_ids.len,
+        cached_tokens,
+        prefill_ms,
+        completion_tokens,
+        gen_tok_s,
+        acc_pct,
+        finish_reason,
+    });
+
+    if (stream) {
+        writeSseDeltaChunk(fd, allocator, cmpl_id, created, model_name, null, null, null, finish_reason) catch return;
+        if (include_usage) {
+            writeSseUsageChunk(fd, allocator, cmpl_id, created, model_name, prompt_ids.len, completion_tokens, cached_tokens) catch return;
+        }
+        writeAll(fd, "data: [DONE]\n\n") catch return;
+    } else {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        out.appendSlice(allocator, "{\"id\":") catch return;
+        chat_mod.appendJsonString(&out, allocator, cmpl_id) catch return;
+        var b: [256]u8 = undefined;
+        const obj_str = if (is_raw_completions) "text_completion" else "chat.completion";
+        const mid = std.fmt.bufPrint(&b, ",\"object\":\"{s}\",\"created\":{d},\"model\":", .{ obj_str, created }) catch return;
+        out.appendSlice(allocator, mid) catch return;
+        chat_mod.appendJsonString(&out, allocator, model_name) catch return;
+        out.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,") catch return;
+
+        if (is_raw_completions) {
+            out.appendSlice(allocator, "\"text\":") catch return;
+            chat_mod.appendJsonString(&out, allocator, full_content.items) catch return;
+            out.appendSlice(allocator, ",\"finish_reason\":") catch return;
+            chat_mod.appendJsonString(&out, allocator, finish_reason) catch return;
+        } else {
+            out.appendSlice(allocator, "\"message\":{\"role\":\"assistant\",\"content\":") catch return;
+            if (full_content.items.len == 0 and full_tcs.items.len > 0) {
+                out.appendSlice(allocator, "null") catch return;
+            } else {
+                chat_mod.appendJsonString(&out, allocator, full_content.items) catch return;
+            }
+            if (full_reasoning.items.len > 0) {
+                out.appendSlice(allocator, ",\"reasoning_content\":") catch return;
+                chat_mod.appendJsonString(&out, allocator, full_reasoning.items) catch return;
+            }
+            if (full_tcs.items.len > 0) {
+                out.appendSlice(allocator, ",\"tool_calls\":[") catch return;
+                for (full_tcs.items, 0..) |tc, ti| {
+                    if (ti > 0) out.append(allocator, ',') catch return;
+                    out.appendSlice(allocator, "{\"id\":") catch return;
+                    chat_mod.appendJsonString(&out, allocator, tc.id) catch return;
+                    out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":") catch return;
+                    chat_mod.appendJsonString(&out, allocator, tc.name) catch return;
+                    out.appendSlice(allocator, ",\"arguments\":") catch return;
+                    chat_mod.appendJsonString(&out, allocator, tc.args) catch return;
+                    out.appendSlice(allocator, "}}") catch return;
+                }
+                out.append(allocator, ']') catch return;
+            }
+            out.appendSlice(allocator, "},\"finish_reason\":") catch return;
+            chat_mod.appendJsonString(&out, allocator, finish_reason) catch return;
+        }
+
+        const tail = std.fmt.bufPrint(
+            &b,
+            "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
+            .{ prompt_ids.len, completion_tokens, prompt_ids.len + completion_tokens, cached_tokens },
+        ) catch return;
+        out.appendSlice(allocator, tail) catch return;
+        sendHttpResponse(fd, "200 OK", "application/json", out.items);
+    }
+}
+
+pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
+    const t0 = nowNs();
+    var ctx = try vk_ctx.VkCtx.init();
+    errdefer ctx.deinit();
+
+    var tok = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
+    errdefer tok.deinit();
+
+    var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp);
+    errdefer model.deinit();
+
+    var ane_lib: ?ane_ctx.AneLib = null;
+    var ane_bank: ?qwen4_ane.AneSharedExpertBank = null;
+    if (cfg.anec_dir) |adir| {
+        if (ane_ctx.AneLib.open()) |lib| {
+            ane_lib = lib;
+            if (qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib.?, adir)) |bank| {
+                ane_bank = bank;
+            } else |err| {
+                std.debug.print("Warning: Dual-ANE bank load failed ({s}); continuing GPU-only\n", .{@errorName(err)});
+            }
+        } else |_| {
+            std.debug.print("Warning: libane.so not found; continuing GPU-only\n", .{});
+        }
+    }
+
+    var state = ServerState{
+        .allocator = allocator,
+        .cfg = cfg,
+        .ctx = ctx,
+        .model = model,
+        .tok = tok,
+        .ane_lib = ane_lib,
+        .ane_bank = ane_bank,
+        .prefix_cache = PrefixCache.init(allocator),
+        .started_at = unixSec(),
+    };
+    defer state.deinit();
+    state.model.startPleBackgroundWarmup();
+
+    const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
+    std.debug.print("omarchy-nano server ready in {d:.2} s (max_ctx={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+        load_s,
+        cfg.max_ctx,
+        state.model.mtp != null,
+        state.ane_bank != null,
+        if (state.ane_bank) |b| b.has_gdn_z else false,
+    });
+
+    const listen_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (listen_fd < 0) return error.SocketFailed;
+    defer _ = c.close(listen_fd);
+
+    var one: c_int = 1;
+    _ = c.setsockopt(listen_fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
+
+    var addr = std.mem.zeroes(c.struct_sockaddr_in);
+    addr.sin_family = c.AF_INET;
+    addr.sin_port = c.htons(cfg.port);
+    const host_z = try allocator.dupeZ(u8, cfg.host);
+    defer allocator.free(host_z);
+    if (c.inet_pton(c.AF_INET, host_z.ptr, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = c.INADDR_ANY;
+    }
+
+    if (c.bind(listen_fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) < 0) {
+        return error.BindFailed;
+    }
+    if (c.listen(listen_fd, 64) < 0) return error.ListenFailed;
+
+    std.debug.print("Listening on http://{s}:{d}/v1 (OpenAI-compatible SSE + Tool Calls + Prefix KV Cache)\n", .{ cfg.host, cfg.port });
+
+    while (true) {
+        var cli_addr: c.struct_sockaddr_in = undefined;
+        var cli_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+        const client_fd = c.accept(listen_fd, @ptrCast(&cli_addr), &cli_len);
+        if (client_fd < 0) continue;
+        defer _ = c.close(client_fd);
+
+        var nodelay: c_int = 1;
+        _ = c.setsockopt(client_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &nodelay, @sizeOf(c_int));
+
+        var req = readHttpRequest(allocator, client_fd) catch continue;
+        defer req.deinit(allocator);
+
+        if (std.mem.eql(u8, req.method, "OPTIONS")) {
+            sendHttpResponse(client_fd, "204 No Content", "text/plain", "");
+        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
+            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"status\":\"ok\"}");
+        } else if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
+            var mbuf: std.ArrayList(u8) = .empty;
+            defer mbuf.deinit(allocator);
+            var ts_b: [64]u8 = undefined;
+            const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
+            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, ts_s) catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"omarchy-nano\"},{\"id\":") catch continue;
+            chat_mod.appendJsonString(&mbuf, allocator, cfg.model_dir) catch continue;
+            mbuf.appendSlice(allocator, ",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, ts_s) catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"omarchy-nano\"}]}") catch continue;
+            sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items);
+        } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
+            handleChatCompletions(&state, client_fd, req.body, false);
+        } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
+            handleChatCompletions(&state, client_fd, req.body, true);
+        } else {
+            sendJsonError(client_fd, allocator, "404 Not Found", "Unknown endpoint");
+        }
+    }
+}

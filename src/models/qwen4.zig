@@ -464,6 +464,29 @@ const PleMmapTable = struct {
     sizes: [PLE_HEADS]i64,
     offsets: [PLE_HEADS]i64,
     weight_scale: f32,
+    warmed: std.atomic.Value(bool),
+    stop_warm: std.atomic.Value(bool),
+    warm_thread: ?std.Thread,
+
+    fn warmWorker(self: *PleMmapTable) void {
+        // Linux MADV_POPULATE_READ = 22 (populates page cache & installs PTEs without fault storms)
+        const MADV_POPULATE_READ: c_int = 22;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        for (self.mapped_files.items) |sf| {
+            var off: usize = 0;
+            while (off < sf.mapped.len) : (off += CHUNK) {
+                if (self.stop_warm.load(.acquire)) return;
+                const len = @min(CHUNK, sf.mapped.len - off);
+                _ = c_posix.madvise(@constCast(@ptrCast(sf.mapped.ptr + off)), len, MADV_POPULATE_READ);
+            }
+        }
+        self.warmed.store(true, .release);
+    }
+
+    fn startBackgroundWarmup(self: *PleMmapTable) void {
+        if (self.warm_thread != null or self.warmed.load(.acquire)) return;
+        self.warm_thread = std.Thread.spawn(.{}, warmWorker, .{self}) catch null;
+    }
 
     fn init(allocator: std.mem.Allocator, model_dir: []const u8, store: *const weights.WeightStore) !PleMmapTable {
         const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
@@ -501,6 +524,8 @@ const PleMmapTable = struct {
             defer allocator.free(full);
             const sf = try safetensors.SafetensorsFile.open(allocator, full);
             _ = c_posix.madvise(@constCast(@ptrCast(sf.mapped.ptr)), sf.mapped.len, c_posix.MADV_RANDOM);
+            const MADV_HUGEPAGE: c_int = 14;
+            _ = c_posix.madvise(@constCast(@ptrCast(sf.mapped.ptr)), sf.mapped.len, MADV_HUGEPAGE);
             try mapped_files.append(allocator, sf);
             const sf_ref = &mapped_files.items[mapped_files.items.len - 1];
 
@@ -556,10 +581,15 @@ const PleMmapTable = struct {
             .sizes = sizes,
             .offsets = offsets,
             .weight_scale = bf16ToF32(ws_ptr.*),
+            .warmed = std.atomic.Value(bool).init(false),
+            .stop_warm = std.atomic.Value(bool).init(false),
+            .warm_thread = null,
         };
     }
 
     fn deinit(self: *PleMmapTable) void {
+        self.stop_warm.store(true, .release);
+        if (self.warm_thread) |th| th.join();
         for (self.mapped_files.items) |*f| f.deinit();
         self.mapped_files.deinit(self.allocator);
     }
@@ -588,7 +618,8 @@ const PleMmapTable = struct {
         var coords_sid: [MAX_BATCH][PLE_HEADS]u16 = undefined;
         var coords_rin: [MAX_BATCH][PLE_HEADS]u32 = undefined;
 
-        // Pass 1: compute hashes & submit ALL NVMe reads concurrently via MADV_WILLNEED!
+        const is_warm = self.warmed.load(.acquire);
+        // Pass 1: compute hashes & submit NVMe reads concurrently via MADV_WILLNEED (skipped once warmed!)
         for (0..S) |t| {
             const t0: i64 = @intCast(tok_hist[2 + t]);
             const t1: i64 = @intCast(tok_hist[1 + t]);
@@ -608,13 +639,15 @@ const PleMmapTable = struct {
                 coords_sid[t][h] = @intCast(sid);
                 coords_rin[t][h] = @intCast(r_in);
 
-                const sh = self.shards[sid];
-                const wa = @intFromPtr(sh.w_ptr + r_in * 16) & page_mask;
-                const sa = @intFromPtr(sh.s_ptr + r_in * 4) & page_mask;
-                const ba = @intFromPtr(sh.b_ptr + r_in * 4) & page_mask;
-                _ = c_posix.madvise(@ptrFromInt(wa), page_sz, c_posix.MADV_WILLNEED);
-                _ = c_posix.madvise(@ptrFromInt(sa), page_sz, c_posix.MADV_WILLNEED);
-                _ = c_posix.madvise(@ptrFromInt(ba), page_sz, c_posix.MADV_WILLNEED);
+                if (!is_warm) {
+                    const sh = self.shards[sid];
+                    const wa = @intFromPtr(sh.w_ptr + r_in * 16) & page_mask;
+                    const sa = @intFromPtr(sh.s_ptr + r_in * 4) & page_mask;
+                    const ba = @intFromPtr(sh.b_ptr + r_in * 4) & page_mask;
+                    _ = c_posix.madvise(@ptrFromInt(wa), page_sz, c_posix.MADV_WILLNEED);
+                    _ = c_posix.madvise(@ptrFromInt(sa), page_sz, c_posix.MADV_WILLNEED);
+                    _ = c_posix.madvise(@ptrFromInt(ba), page_sz, c_posix.MADV_WILLNEED);
+                }
             }
         }
 
@@ -1526,38 +1559,29 @@ pub const Qwen4Model = struct {
         b.dispatch(self.pipes.attn_sdpa, &sdpa_pc, ATTN_NH, S, 1);
         b.barrier();
 
-        self.dispatchQmm8(b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.block_out), DIM, ATTN_Q_DIM, 64, S, 0);
-        b.barrier();
-
-        const inj_pc = HcFusePush{ .a_addr = self.sAddr(self.sl.hyper), .b_addr = self.sAddr(self.sl.block_out), .c_addr = self.sAddr(self.sl.hc_inject), .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = DIM, .lowrank = HC_LOWRANK, .eps = RMS_EPS, .mode = 2 };
-        b.dispatch(self.pipes.hc_fuse, &inj_pc, (DIM + 127) / 128, S, 1);
+        // Super-fused o_proj + HC inject directly into hyper (eliminates 1 barrier + block_out R/W!)
+        self.dispatchQmm8Extra(b, lw.o_proj, self.sAddr(self.sl.attn_out), self.sAddr(self.sl.hyper), self.sAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
         b.barrier();
 
         self.recordHcMix(b, lw.mlp_hc, S);
         const rp0 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.sAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
         b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
-        self.dispatchQmm8(b, lw.sh_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_gate_out), SHARED_INTER, DIM, 128, S, 0);
-        self.dispatchQmm8(b, lw.sh_up, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_up_out), SHARED_INTER, DIM, 128, S, 0);
+        const sh_gu = ShGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.sAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
+        b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
         self.dispatchQmm8(b, lw.sh_expert_gate, self.sAddr(self.sl.mixed), self.sAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
         b.barrier();
 
         const rp1 = MoeRouterPush{ .x_addr = self.sAddr(self.sl.router_logits), .w_addr = 0, .idx_out_addr = self.sAddr(self.sl.top8_idx), .w_out_addr = self.sAddr(self.sl.top8_w), .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
-        const sm_pc = SiluMulPush{ .gate_addr = self.sAddr(self.sl.sh_gate_out), .up_addr = self.sAddr(self.sl.sh_up_out), .out_addr = self.sAddr(self.sl.sh_mid), .N = S * SHARED_INTER };
         b.dispatch(self.pipes.moe_router, &rp1, 1, S, 1);
-        b.dispatch(self.pipes.silu_mul, &sm_pc, (S * SHARED_INTER + 255) / 256, 1, 1);
+        self.dispatchQmm8(b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
         b.barrier();
 
         const gu_pc = MoeGateUpPush{ .x_addr = self.sAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
         b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
-        self.dispatchQmm8(b, lw.sh_down, self.sAddr(self.sl.sh_mid), self.sAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
         b.barrier();
 
-        const dn0 = MoeDownCombinePush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .out_addr = self.sAddr(self.sl.moe_down_tmp), .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
-        b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
-        b.barrier();
-
-        const dn1 = MoeDownCombinePush{ .mid_addr = self.sAddr(self.sl.moe_down_tmp), .w_addr = self.sAddr(self.sl.sh_out), .s_addr = self.sAddr(self.sl.sh_egate), .b_addr = self.sAddr(self.sl.hc_inject), .idx_addr = self.sAddr(self.sl.top8_w), .out_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
-        b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+        const dnf = MoeDownFusedPush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.sAddr(self.sl.top8_idx), .rw_addr = self.sAddr(self.sl.top8_w), .sh_out_addr = self.sAddr(self.sl.sh_out), .sh_egate_addr = self.sAddr(self.sl.sh_egate), .hc_inject_addr = self.sAddr(self.sl.hc_inject), .hyper_addr = self.sAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
+        b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
         b.barrier();
 
         // 6. Save last token's multi-stream -> mtp_own_hidden for chaining next draft step!
@@ -1618,6 +1642,84 @@ pub const Qwen4Model = struct {
         @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], self.scratch.mapped[src_off .. src_off + bytes]);
     }
 
+    pub fn copyPrefillHyperToMtpIn(self: *Qwen4Model, prefill_slot: usize, mtp_slot: usize) void {
+        const ps = self.prefill_scratch orelse return;
+        const bytes: usize = HC_DIM * 2;
+        const src_off: usize = @as(usize, @intCast(self.psl.hyper)) + prefill_slot * bytes;
+        const dst_off: usize = @as(usize, @intCast(self.sl.mtp_hidden_in)) + mtp_slot * bytes;
+        @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[src_off .. src_off + bytes]);
+    }
+
+    pub fn savePrefillTail(self: *Qwen4Model, prefill_slot: usize) void {
+        const ps = self.prefill_scratch orelse return;
+        const bytes: usize = HC_DIM * 2;
+        const src_off: usize = @as(usize, @intCast(self.psl.hyper)) + prefill_slot * bytes;
+        const dst_off: usize = @intCast(self.sl.mtp_prev_tail);
+        @memcpy(self.scratch.mapped[dst_off .. dst_off + bytes], ps.mapped[src_off .. src_off + bytes]);
+    }
+
+    pub fn getLogitsBf16(self: *const Qwen4Model, slot: usize) []const u16 {
+        const off: usize = @as(usize, @intCast(self.sl.logits_bf16)) + slot * VOCAB * 2;
+        const ptr: [*]const u16 = @ptrCast(@alignCast(self.scratch.mapped + off));
+        return ptr[0..VOCAB];
+    }
+
+    pub fn getPrefillLogitsBf16(self: *const Qwen4Model) []const u16 {
+        const ps = self.prefill_scratch.?;
+        const off: usize = @intCast(self.psl.logits_bf16);
+        const ptr: [*]const u16 = @ptrCast(@alignCast(ps.mapped + off));
+        return ptr[0..VOCAB];
+    }
+
+    pub const PrefixSnapshot = struct {
+        tokens: []u32,
+        gdn_state: []u8,
+        gdn_conv: []u8,
+        ple_conv: []u8,
+        mtp_prev_tail: [HC_DIM * 2]u8,
+        ple_prev_toks: [2]u32,
+        pos: u32,
+        mtp_pos: u32,
+
+        pub fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator) void {
+            allocator.free(self.tokens);
+            allocator.free(self.gdn_state);
+            allocator.free(self.gdn_conv);
+            allocator.free(self.ple_conv);
+        }
+    };
+
+    pub fn capturePrefixSnapshot(self: *const Qwen4Model, allocator: std.mem.Allocator, tokens: []const u32) !PrefixSnapshot {
+        const ple_sz: usize = 9 * HC_DIM * 2;
+        const ple_off: usize = @intCast(self.sl.ple_conv_state);
+        const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+        var snap = PrefixSnapshot{
+            .tokens = try allocator.dupe(u32, tokens),
+            .gdn_state = try allocator.dupe(u8, self.gdn_state_slab.slice()),
+            .gdn_conv = try allocator.dupe(u8, self.gdn_conv_slab.slice()),
+            .ple_conv = try allocator.dupe(u8, self.scratch.mapped[ple_off .. ple_off + ple_sz]),
+            .mtp_prev_tail = undefined,
+            .ple_prev_toks = self.ple_prev_toks,
+            .pos = self.pos,
+            .mtp_pos = self.mtp_pos,
+        };
+        @memcpy(&snap.mtp_prev_tail, self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2]);
+        return snap;
+    }
+
+    pub fn restorePrefixSnapshot(self: *Qwen4Model, snap: *const PrefixSnapshot) void {
+        const ple_sz: usize = 9 * HC_DIM * 2;
+        const ple_off: usize = @intCast(self.sl.ple_conv_state);
+        const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+        @memcpy(self.gdn_state_slab.slice(), snap.gdn_state);
+        @memcpy(self.gdn_conv_slab.slice(), snap.gdn_conv);
+        @memcpy(self.scratch.mapped[ple_off .. ple_off + ple_sz], snap.ple_conv);
+        @memcpy(self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2], &snap.mtp_prev_tail);
+        self.ple_prev_toks = snap.ple_prev_toks;
+        self.pos = snap.pos;
+        self.mtp_pos = snap.mtp_pos;
+    }
+
     /// Observe `tokens[0..S]` paired with `mtp_hidden_in[0..S]` (prefill catchup, no logits).
     pub fn mtpObserveBatch(self: *Qwen4Model, tokens: []const u32) !void {
         const mtp = self.mtp orelse return error.MtpNotLoaded;
@@ -1636,6 +1738,53 @@ pub const Qwen4Model = struct {
     /// Chain ALL `num_draft` MTP draft steps in ONE SINGLE Vulkan submit (ZERO CPU-GPU round-trips between draft tokens!).
     /// `seed_tokens` (len 1 normally: `[anchor]`, or len 2 on all-accept: `[prev_last_draft, anchor]`)
     /// is paired with `mtp_hidden_in[0..seed_tokens.len]`.
+    pub fn startPleBackgroundWarmup(self: *Qwen4Model) void {
+        self.ple_table.startBackgroundWarmup();
+    }
+
+    /// Fused Commit + MTP Draft in ONE SINGLE Vulkan submit (ZERO barrier between them!):
+    /// Runs `recordCommitSpec(pos0, verify_S, keep)` (30 trunk GDN states) CONCURRENTLY with `recordMtpStep`!
+    /// Completely hides the ~0.60 ms/rd commit behind the ~2.2 ms MTP draft!
+    pub fn mtpCommitAndDraft(
+        self: *Qwen4Model,
+        commit_pos0: u32,
+        commit_S: u32,
+        commit_keep: u32,
+        seed_tokens: []const u32,
+        num_draft: u32,
+        out_draft: *[MAX_BATCH]u32,
+    ) !void {
+        const mtp = self.mtp orelse return error.MtpNotLoaded;
+        std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= 2);
+        std.debug.assert(num_draft >= 1 and num_draft < MAX_BATCH);
+
+        const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
+        for (seed_tokens, 0..) |t, i| tok_dst[i] = t;
+
+        var b = self.ctx.batch();
+        try b.begin();
+
+        // 1. Trunk GDN commit (reads gc.spec_* -> writes gc.state_addr; 100% disjoint from MTP!)
+        self.recordCommitSpec(&b, commit_pos0, commit_S, commit_keep);
+
+        // 2. Concurrent MTP draft chain (no barrier needed before MTP!)
+        var cur_pos = self.mtp_pos;
+        const seed_len: u32 = @intCast(seed_tokens.len);
+        self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), seed_len, cur_pos, self.sAddr(self.sl.mtp_draft_toks), true);
+        cur_pos += seed_len;
+        for (1..num_draft) |k| {
+            const prev_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k - 1) * 4;
+            const next_tok_addr = self.sAddr(self.sl.mtp_draft_toks) + @as(u64, k) * 4;
+            self.recordMtpStep(&b, mtp, prev_tok_addr, self.sAddr(self.sl.mtp_own_hidden), 1, cur_pos, next_tok_addr, true);
+            cur_pos += 1;
+        }
+        try b.submitAndWait();
+        self.mtp_pos = cur_pos;
+
+        const d_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.mtp_draft_toks))));
+        for (0..num_draft) |k| out_draft[k] = d_ptr[k];
+    }
+
     pub fn mtpDraftChain(self: *Qwen4Model, seed_tokens: []const u32, num_draft: u32, out_draft: *[MAX_BATCH]u32) !void {
         const mtp = self.mtp orelse return error.MtpNotLoaded;
         std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= 2);

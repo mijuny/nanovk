@@ -2,9 +2,9 @@
 #include "common_bda.glsl"
 
 // Pure-BDA Qwen4 1-WG Expert Coalescer (256 experts, packs up to TILE_T=32 tokens per expert work-tile!)
-// ZERO atomics, ZERO local arrays! Loads top8_idx[S*8] into shared memory, counts & prefix-sums in O(1),
-// emits flat (expert_id, count, sk0..sk31) tiles for qwen4_moe_gate_up_batched & qwen4_moe_down_batched!
-// Dispatch: (1, 1, 1) with local_size_x = 256 (1 thread per expert e = 0..255).
+// O(total_pairs / 256) shared-memory atomic histogram + subgroup prefix-sum + parallel atomic scatter (~3 KB smem).
+// Emits flat (expert_id, count, sk0..sk31) tiles for qwen4_moe_gate_up_batched/gemm & qwen4_moe_down_batched/gemm!
+// Dispatch: (1, 1, 1) with local_size_x = 256 (1 thread per expert bin e = 0..255).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
@@ -13,26 +13,34 @@ layout(push_constant) uniform Params {
     uint64_t tile_count_addr;  // u32 [max_tiles]
     uint64_t tile_sk_addr;     // u32 [max_tiles * 32]
     uint64_t num_tiles_addr;   // u32 [1]
-    uint total_pairs;          // S * 8 (<= 4096)
+    uint total_pairs;          // S * 8
     uint max_tiles;            // <= 384
 } p;
 
-shared uint s_idx[4096];
+shared uint s_cnt[256];
+shared uint s_tile_base[256];
+shared uint s_cur[256];
 shared uint sg_tot[8];
 
 void main() {
-    uint e = gl_LocalInvocationID.x; // 0..255
+    uint tid = gl_LocalInvocationID.x; // 0..255
     UintBufRO idx_b = UintBufRO(p.idx_addr);
 
-    for (uint i = e; i < p.total_pairs; i += 256u) {
-        s_idx[i] = idx_b.v[i];
+    s_cnt[tid] = 0u;
+    s_cur[tid] = 0u;
+    barrier();
+
+    // Pass 1: Parallel 256-bin shared-memory atomic histogram
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx_b.v[i];
+        if (e < 256u) {
+            atomicAdd(s_cnt[e], 1u);
+        }
     }
     barrier();
 
-    uint cnt = 0u;
-    for (uint i = 0u; i < p.total_pairs; ++i) {
-        if (s_idx[i] == e) cnt += 1u;
-    }
+    // Exact prefix sum of tile counts across 256 experts
+    uint cnt = s_cnt[tid];
     uint my_tiles = (cnt + 31u) >> 5u;
 
     uint sg_exc = subgroupExclusiveAdd(my_tiles);
@@ -43,34 +51,34 @@ void main() {
     uint sg_off = 0u;
     for (uint s = 0u; s < gl_SubgroupID; ++s) sg_off += sg_tot[s];
     uint t_base = sg_off + sg_exc;
+    s_tile_base[tid] = t_base;
 
-    if (e == 255u) {
+    if (tid == 255u) {
         uint total_t = t_base + my_tiles;
         UintBufWO(p.num_tiles_addr).v[0] = min(total_t, p.max_tiles);
     }
 
-    if (cnt == 0u) return;
-
     UintBufWO te_b = UintBufWO(p.tile_expert_addr);
     UintBufWO tc_b = UintBufWO(p.tile_count_addr);
-    UintBufWO tsk_b = UintBufWO(p.tile_sk_addr);
-
     for (uint t = 0u; t < my_tiles; ++t) {
         uint tidx = t_base + t;
         if (tidx < p.max_tiles) {
-            te_b.v[tidx] = e;
+            te_b.v[tidx] = tid;
             tc_b.v[tidx] = min(32u, cnt - t * 32u);
         }
     }
+    barrier();
 
-    uint k = 0u;
-    for (uint i = 0u; i < p.total_pairs; ++i) {
-        if (s_idx[i] == e) {
-            uint tidx = t_base + (k >> 5u);
-            if (tidx < p.max_tiles) {
-                tsk_b.v[tidx * 32u + (k & 31u)] = i;
+    // Pass 2: Parallel atomic scatter into flat (tile_id * 32 + slot) table
+    UintBufWO tsk_b = UintBufWO(p.tile_sk_addr);
+    for (uint i = tid; i < p.total_pairs; i += 256u) {
+        uint e = idx_b.v[i];
+        if (e < 256u) {
+            uint pos = atomicAdd(s_cur[e], 1u);
+            uint t_id = s_tile_base[e] + (pos >> 5u);
+            if (t_id < p.max_tiles) {
+                tsk_b.v[t_id * 32u + (pos & 31u)] = i;
             }
-            k += 1u;
         }
     }
 }
