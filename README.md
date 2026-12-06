@@ -5,7 +5,7 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 ## Verified Results on `hehku` (Apple M1 Ultra `G13D C0`, 64 GB)
 
 ### Milestone 0 — Pure-BDA Vulkan Compute & Parity Gate
-- **Binary:** Single Zig 0.16 binary with 41 GLSL 460 + BDA compute shaders compiled via `glslc --target-env=vulkan1.3 -O` and embedded via `@embedFile`.
+- **Binary:** Single Zig 0.16 binary with 54 GLSL 460 + BDA compute shaders compiled via `glslc --target-env=vulkan1.3 -O` and embedded via `@embedFile`.
 - **Zero descriptor sets:** All kernels pass 64-bit GPU pointers directly via `VK_KHR_buffer_device_address` push constants, eliminating Vulkan's 2 GiB `maxStorageBufferRange` cap and per-step descriptor churn.
 - **Sustained DRAM Bandwidth (`512 MiB x 20`, exceeding M1 Ultra SLC):** **719.1 GB/s peak / 709.0 GB/s mean** (89.9% of M1 Ultra's 800 GB/s theoretical ceiling).
 - **Kernel Parity vs `omarchy-mlx` (`f3849004`):** `rms_norm` (`max_abs=0.000000`), `qmm_affine4` g=32 & g=64 (`max_abs=0.000000`, `cos=1.00000000`), `qmm_nvfp4` g=16 (`max_abs=0.007812`, `cos=0.99999589`).
@@ -54,8 +54,36 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
 | Prefill Mode (512 tokens, 40 layers) | Total Time | Throughput | Speedup vs `S=16` | Next Token | Dual-ANE Hardware Telemetry |
 |---|---:|---:|---:|---:|---|
 | GPU-only `S=16 x 32` | 2656.11 ms | 192.8 tok/s | 1.00x | `271` | — |
-| GPU-only `S=512` (1 submit) | 2151.64 ms | 238.0 tok/s | 1.23x | `271` | — |
-| **GPU + Dual-ANE SE `S=512` (async overlap)** | **1828.31 ms** | **280.0 tok/s** | **1.45x** (**+17.6%** vs GPU `S=512`) | **`271`** | `accel0`: +80 jobs (15.49 ms busy), `accel1`: +80 jobs (15.43 ms busy) |
+| GPU-only `S=512` (M3b baseline) | 2151.64 ms | 238.0 tok/s | 1.23x | `271` | — |
+| GPU + Dual-ANE SE `S=512` (M3b baseline) | 1828.31 ms | 280.0 tok/s | 1.45x | `271` | `accel0`: +80 jobs (15.49 ms busy), `accel1`: +80 jobs (15.43 ms busy) |
+| GPU-only `S=512` (M3c vectorized tiled GEMMs + MoE coalescing) | 1078.13 ms | 474.9 tok/s | 2.46x | `271` | — |
+| **GPU + Dual-ANE SE `S=512` (M3c async overlap)** | **1003.69 ms** | **510.1 tok/s** | **2.65x** (**+82%** vs M3b) | **`271`** | `accel0`: +80 jobs (15.98 ms busy), `accel1`: +80 jobs (15.41 ms busy) |
+
+### Milestone 3c — Vectorized Tiled Prefill GEMMs & Batched MoE Expert Coalescing
+- **Shaders:** `qmm_affine8_gemm.comp` (`BM=64, BN=32, BK=16`, 128-bit `vec4` shared-memory loads, 8 FMAs/load, 7 KB smem), `qwen4_hc_up_gemm.comp` (fused tiled HC `up_proj + sigmoid*normed + mean_4`), `qwen4_moe_group.comp` (1-WG 256-expert `TILE_T=32` coalescer, zero atomics), `qwen4_moe_gate_up_gemm.comp` & `qwen4_moe_down_gemm.comp` (vectorized tiled affine4 MoE GEMMs).
+- **S=512 GPU component speedups (M3b -> M3c):**
+  - `80x HC up_proj+mix`: `186.81 -> 53.28 ms` (**3.51x**)
+  - `30x GDN out_proj`: `125.57 -> 60.41 ms` (**2.08x**)
+  - `30x GDN in_proj_qkv`: `232.83 -> 113.42 ms` (**2.05x**)
+  - `30x GDN in_proj_z`: `116.18 -> 61.09 ms` (**1.90x**)
+  - `40x Routed MoE`: `806.68 -> 444.53 ms` (**1.82x**)
+  - `10x FullAttention`: `142.30 -> 78.57 ms` (**1.81x**)
+
+### Milestone 4 — Qwen4-35B-A3B DFlash2 Parallel Block-8 Drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+- **Architecture:** [qwen4_dflash2.zig](src/models/qwen4_dflash2.zig) + 5 pure-BDA shaders (`qwen4_dflash_tap`, `dflash2_conv`, `dflash2_rope_kv`, `dflash2_sdpa`, `dflash2_topk16`) + lean `qmm_affine6` (lifting plain Qwen4 decode to **62.48 tok/s**).
+  - Taps `mean_4(hyper)` at layers `[20, 24, 28, 32, 36]`, projects via `fc + hidden_norm`, injects target K/V into 5 sliding-window (`W=2048`) causal draft layers with dynamic `k=2, g=16` convolutions (`side=0/1`), shares Qwen4's affine8 `embed_tokens` and affine6 `lm_head`, and runs a 2-pass exact GPU top-16 + CPU low-rank (`rank=256`) bigram selector walk over zero-copy mmap'd `predecessor/successor_codebook` (**511.2 MiB** Vulkan weights, **20.0 MiB** KV, **254 MiB** mmap codebooks, `0.10 ms/rd` CPU walk).
+  - Fuses target `commitSpec` + DFlash2 KV `inject` + DFlash2 block-8 `draft` into a single Vulkan submit (`7.40 ms/rd`), with adaptive `p_min` confidence truncation (`speculative.cpp` softmax criterion) so the 256-expert MoE target only verifies high-confidence draft tokens.
+- **Verified Parity on `hehku`:**
+  - 5-layer DFlash2 forward pass vs exact MLX reference: **cos = 0.999933** (selector gate **cos = 0.999952**, **7/7** exact top-1 matches).
+  - End-to-end 512-token greedy parity vs plain `qwen4-gen`: **512/512 exact** across all `p_min` settings (`0.00, 0.50, 0.75, 0.80, 0.85`).
+
+| Qwen4-35B-A3B Decode Mode (512 tokens, Borealis ICD) | Throughput | Accept Rate | Avg Emit | Avg Verify `S` | Parity vs Plain |
+|---|---:|---:|---:|---:|---|
+| Plain `S=1` (`qwen4-gen`, lean `qmm_affine6`) | 62.48 tok/s | — | 1.00 tok/rd | 1.00 | baseline |
+| DFlash2 fixed `S=8` (`p_min=0.00`, thinking) | 46.28 tok/s | 29.2% | 3.04 tok/rd | 8.00 | **512/512** |
+| DFlash2 adaptive (`p_min=0.80, max_d=4`, thinking) | **65.46 tok/s** | 74.1% | 2.37 tok/rd | 2.84 | **512/512** |
+| **DFlash2 adaptive (`p_min=0.85, max_d=4`, direct code)** | **68.49 tok/s** | **80.1%** | 2.44 tok/rd | 2.80 | **512/512** |
+| Built-in MTP (`gamma=1`, single-submit) | **68.14–69.23 tok/s** | **85.8%** | 1.86 tok/rd | 2.00 | **512/512** |
 
 ## Build & Verify
 
@@ -71,6 +99,7 @@ export AGX_SMART_WAITS=1
 ./zig-out/bin/omarchy-nano ane-info
 ./zig-out/bin/omarchy-nano ane-bench /home/mikko/src/qwen4-ane-work/env_prefill/envpack_guN256/out/program-0.anec 80 1.073741824
 ./zig-out/bin/omarchy-nano qwen4-prefill-bench /home/mikko/models/qwen4-35b-a3b-oq4e-mtp /home/mikko/src/qwen4-ane-work/se_prefill_s256
+./zig-out/bin/omarchy-nano qwen4-dflash2 /home/mikko/models/qwen4-35b-a3b-oq4e-mtp /home/mikko/models/qwen4-35b-a3b-dflash2 "<ids_csv>" 512 0.85 4
 ~/.venvs/mlx-qwen4/bin/python tests/parity_mlx.py ./zig-out/bin/omarchy-nano
 ~/.venvs/mlx-qwen4/bin/python tests/verify_inkling2_mlx.py
 ./zig-out/bin/omarchy-nano qwen4-batch-test /home/mikko/models/qwen4-35b-a3b-oq4e-mtp

@@ -35,6 +35,7 @@ const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*
 const spv_moe_gate_up_gemm align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm").*;
 const spv_moe_down_gemm align(4) = @embedFile("spv_qwen4_moe_down_gemm").*;
 const spv_mtp_prep align(4) = @embedFile("spv_qwen4_mtp_prep").*;
+const spv_dflash_tap align(4) = @embedFile("spv_qwen4_dflash_tap").*;
 
 pub const DIM: u32 = 2048;
 pub const HC_COUNT: u32 = 4;
@@ -317,6 +318,15 @@ const MtpPrepPush = extern struct {
     dim: u32,
     eps: f32,
     mode: u32,
+    _pad: u32 = 0,
+};
+
+const DflashTapPush = extern struct {
+    hyper_addr: u64,
+    tap_addr: u64,
+    dim: u32,
+    num_taps: u32,
+    tap_slot: u32,
     _pad: u32 = 0,
 };
 
@@ -634,6 +644,7 @@ pub const Pipelines = struct {
     moe_gate_up_gemm: vk_ctx.ComputePipeline,
     moe_down_gemm: vk_ctx.ComputePipeline,
     mtp_prep: vk_ctx.ComputePipeline,
+    dflash_tap: vk_ctx.ComputePipeline,
 
     fn init(ctx: *const vk_ctx.VkCtx) !Pipelines {
         return .{
@@ -661,6 +672,7 @@ pub const Pipelines = struct {
             .moe_gate_up_gemm = try ctx.createPipeline(&spv_moe_gate_up_gemm, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_gemm = try ctx.createPipeline(&spv_moe_down_gemm, @sizeOf(MoeDownBatchedPush)),
             .mtp_prep = try ctx.createPipeline(&spv_mtp_prep, @sizeOf(MtpPrepPush)),
+            .dflash_tap = try ctx.createPipeline(&spv_dflash_tap, @sizeOf(DflashTapPush)),
         };
     }
 
@@ -689,6 +701,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_gate_up_gemm);
         ctx.destroyPipeline(self.moe_down_gemm);
         ctx.destroyPipeline(self.mtp_prep);
+        ctx.destroyPipeline(self.dflash_tap);
     }
 };
 
@@ -876,6 +889,7 @@ pub const Qwen4Model = struct {
     ple_tok_hist: [2 + MAX_BATCH]u32,
     max_ctx: u32,
     pos: u32,
+    dflash_tap_addr: u64 = 0,
 
     fn loadQuant(store: *const weights.WeightStore, comptime fmt: []const u8, args: anytype) !QuantLinear {
         var b1: [256]u8 = undefined;
@@ -1216,7 +1230,7 @@ pub const Qwen4Model = struct {
         S: u32,
         run_sh_down: bool,
     ) void {
-        if (S >= 4) {
+        if (S >= 32) {
             const total_pairs = S * TOP_K;
             const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
             const grp_pc = MoeGroupPush{
@@ -1631,6 +1645,28 @@ pub const Qwen4Model = struct {
         for (0..NUM_LAYERS) |l| {
             const lw = self.layers[l];
 
+            // Optional DFlash2 target hidden-state tap (mean_4 of hyper at start of layers 19,23,27,31,35)
+            if (self.dflash_tap_addr != 0) {
+                const tap_slot: ?u32 = switch (l) {
+                    20 => 0,
+                    24 => 1,
+                    28 => 2,
+                    32 => 3,
+                    36 => 4,
+                    else => null,
+                };
+                if (tap_slot) |slot| {
+                    const tap_pc = DflashTapPush{
+                        .hyper_addr = self.sAddr(self.sl.hyper),
+                        .tap_addr = self.dflash_tap_addr,
+                        .dim = DIM,
+                        .num_taps = 5,
+                        .tap_slot = slot,
+                    };
+                    b.dispatch(self.pipes.dflash_tap, &tap_pc, DIM / 256, S, 1);
+                }
+            }
+
             // Layer 1 PLE injection (runs ONCE per step!)
             if (lw.has_ple) {
                 self.dispatchQmm8(&b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.sAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
@@ -1927,7 +1963,7 @@ pub const Qwen4Model = struct {
     /// Commits exact `keep` (`1 <= keep <= S`) accepted tokens after a `spec_verify = true` batch!
     /// Advances all 30 GDN states by exact `keep` tokens in ONE ~1.5 ms GPU submit (ZERO 1 GB snapshots!),
     /// and rewinds PLE n-gram tokens + PLE conv state + all 30 GDN conv states on UMA in <0.1 ms!
-    pub fn commitSpec(self: *Qwen4Model, pos0: u32, S: u32, keep: u32) !void {
+    pub fn recordCommitSpec(self: *Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, pos0: u32, S: u32, keep: u32) void {
         self.pos = pos0 + keep;
 
         // 1. Rewind PLE prev tokens & conv states if keep < S
@@ -1953,9 +1989,7 @@ pub const Qwen4Model = struct {
             }
         }
 
-        // 2. Advance all 30 GDN states by exact `keep` tokens in ONE single GPU submit!
-        var b = self.ctx.batch();
-        try b.begin();
+        // 2. Advance all 30 GDN states by exact `keep` tokens
         for (0..NUM_LAYERS) |l| {
             const lw = self.layers[l];
             if (lw.is_full_attn) continue;
@@ -1973,6 +2007,12 @@ pub const Qwen4Model = struct {
             };
             b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 4, GDN_NV, 1);
         }
+    }
+
+    pub fn commitSpec(self: *Qwen4Model, pos0: u32, S: u32, keep: u32) !void {
+        var b = self.ctx.batch();
+        try b.begin();
+        self.recordCommitSpec(&b, pos0, S, keep);
         try b.submitAndWait();
     }
 
@@ -2235,6 +2275,26 @@ pub const Qwen4Model = struct {
                     };
                     b.dispatch(m.pipes.embed_affine8, &emb_pc, S_a, 1, 1);
                     b.barrier();
+                }
+                if (m.dflash_tap_addr != 0) {
+                    const tap_slot: ?u32 = switch (l) {
+                        20 => 0,
+                        24 => 1,
+                        28 => 2,
+                        32 => 3,
+                        36 => 4,
+                        else => null,
+                    };
+                    if (tap_slot) |slot| {
+                        const tap_pc = DflashTapPush{
+                            .hyper_addr = base_a + pl_a.hyper,
+                            .tap_addr = m.dflash_tap_addr,
+                            .dim = DIM,
+                            .num_taps = 5,
+                            .tap_slot = slot,
+                        };
+                        b.dispatch(m.pipes.dflash_tap, &tap_pc, DIM / 256, S_a, 1);
+                    }
                 }
                 if (lw.has_ple) {
                     m.dispatchQmm8(b, m.ple.key_proj, base_a + pl_a.ple_emb, base_a + pl_a.ple_key, HC_DIM, DIM, 64, S_a, 0);

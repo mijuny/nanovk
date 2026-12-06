@@ -1,0 +1,111 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Exact 2-Pass Top-16 Extractor over bf16 [rows, vocab] (ZERO local arrays, 64 B smem!)
+// Pass 0 (phase=0): dispatch (128, rows, 1), local_size_x = 256 -> each WG scans <= 2048 logits, emits top-16 -> 2048 partials/row.
+// Pass 1 (phase=1): dispatch (1,   rows, 1), local_size_x = 256 -> merges 2048 partials -> exact global top-16/row!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t logits_addr;   // bf16 [rows, vocab] (phase 0)
+    uint64_t in_ids_addr;   // u32  [rows, 2048]  (phase 1)
+    uint64_t in_vals_addr;  // f32  [rows, 2048]  (phase 1)
+    uint64_t out_ids_addr;  // u32  [rows, 2048] (phase 0) or [rows, 16] (phase 1)
+    uint64_t out_vals_addr; // f32  [rows, 2048] (phase 0) or [rows, 16] (phase 1)
+    uint vocab;             // 248320
+    uint phase;             // 0 or 1
+} p;
+
+shared float sg_v[8];
+shared uint  sg_i[8];
+shared float wg_best_v;
+shared uint  wg_best_i;
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    float v0 = -1e30, v1 = -1e30, v2 = -1e30, v3 = -1e30;
+    float v4 = -1e30, v5 = -1e30, v6 = -1e30, v7 = -1e30;
+    uint  i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu, i3 = 0xFFFFFFFFu;
+    uint  i4 = 0xFFFFFFFFu, i5 = 0xFFFFFFFFu, i6 = 0xFFFFFFFFu, i7 = 0xFFFFFFFFu;
+
+    if (p.phase == 0u) {
+        U16BufRO lb = U16BufRO(p.logits_addr);
+        uint r_base = row * p.vocab;
+        uint chunk_base = wg * 2048u;
+        uint k;
+        k = chunk_base + tid +    0u; if (k < p.vocab) { v0 = bf16_to_f32(lb.v[r_base + k]); i0 = k; }
+        k = chunk_base + tid +  256u; if (k < p.vocab) { v1 = bf16_to_f32(lb.v[r_base + k]); i1 = k; }
+        k = chunk_base + tid +  512u; if (k < p.vocab) { v2 = bf16_to_f32(lb.v[r_base + k]); i2 = k; }
+        k = chunk_base + tid +  768u; if (k < p.vocab) { v3 = bf16_to_f32(lb.v[r_base + k]); i3 = k; }
+        k = chunk_base + tid + 1024u; if (k < p.vocab) { v4 = bf16_to_f32(lb.v[r_base + k]); i4 = k; }
+        k = chunk_base + tid + 1280u; if (k < p.vocab) { v5 = bf16_to_f32(lb.v[r_base + k]); i5 = k; }
+        k = chunk_base + tid + 1536u; if (k < p.vocab) { v6 = bf16_to_f32(lb.v[r_base + k]); i6 = k; }
+        k = chunk_base + tid + 1792u; if (k < p.vocab) { v7 = bf16_to_f32(lb.v[r_base + k]); i7 = k; }
+    } else {
+        UintBufRO ib = UintBufRO(p.in_ids_addr);
+        F32BufRO vb = F32BufRO(p.in_vals_addr);
+        uint r_base = row * 2048u;
+        i0 = ib.v[r_base + tid +    0u]; v0 = vb.v[r_base + tid +    0u];
+        i1 = ib.v[r_base + tid +  256u]; v1 = vb.v[r_base + tid +  256u];
+        i2 = ib.v[r_base + tid +  512u]; v2 = vb.v[r_base + tid +  512u];
+        i3 = ib.v[r_base + tid +  768u]; v3 = vb.v[r_base + tid +  768u];
+        i4 = ib.v[r_base + tid + 1024u]; v4 = vb.v[r_base + tid + 1024u];
+        i5 = ib.v[r_base + tid + 1280u]; v5 = vb.v[r_base + tid + 1280u];
+        i6 = ib.v[r_base + tid + 1536u]; v6 = vb.v[r_base + tid + 1536u];
+        i7 = ib.v[r_base + tid + 1792u]; v7 = vb.v[r_base + tid + 1792u];
+    }
+
+    UintBufWO oid = UintBufWO(p.out_ids_addr);
+    F32BufWO  oval = F32BufWO(p.out_vals_addr);
+    uint out_base = (p.phase == 0u) ? (row * 2048u + wg * 16u) : (row * 16u);
+
+    for (uint k = 0u; k < 16u; ++k) {
+        // Thread-local best across 8 slots
+        float bv = v0; uint bi = i0;
+        if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+        if (v3 > bv || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; }
+        if (v4 > bv || (v4 == bv && i4 < bi)) { bv = v4; bi = i4; }
+        if (v5 > bv || (v5 == bv && i5 < bi)) { bv = v5; bi = i5; }
+        if (v6 > bv || (v6 == bv && i6 < bi)) { bv = v6; bi = i6; }
+        if (v7 > bv || (v7 == bv && i7 < bi)) { bv = v7; bi = i7; }
+
+        // Subgroup max + deterministic min-id tie-break
+        float smax = subgroupMax(bv);
+        uint cand_i = (bv == smax) ? bi : 0xFFFFFFFFu;
+        uint smin_i = subgroupMin(cand_i);
+        if (subgroupElect()) {
+            sg_v[gl_SubgroupID] = smax;
+            sg_i[gl_SubgroupID] = smin_i;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float gv = sg_v[0]; uint gi = sg_i[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+                    gv = sg_v[s];
+                    gi = sg_i[s];
+                }
+            }
+            wg_best_v = gv;
+            wg_best_i = gi;
+            oid.v[out_base + k] = gi;
+            oval.v[out_base + k] = gv;
+        }
+        barrier();
+
+        uint win = wg_best_i;
+        if (i0 == win) { v0 = -1e30; i0 = 0xFFFFFFFFu; }
+        if (i1 == win) { v1 = -1e30; i1 = 0xFFFFFFFFu; }
+        if (i2 == win) { v2 = -1e30; i2 = 0xFFFFFFFFu; }
+        if (i3 == win) { v3 = -1e30; i3 = 0xFFFFFFFFu; }
+        if (i4 == win) { v4 = -1e30; i4 = 0xFFFFFFFFu; }
+        if (i5 == win) { v5 = -1e30; i5 = 0xFFFFFFFFu; }
+        if (i6 == win) { v6 = -1e30; i6 = 0xFFFFFFFFu; }
+        if (i7 == win) { v7 = -1e30; i7 = 0xFFFFFFFFu; }
+    }
+}

@@ -1,0 +1,88 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA DFlash2 Q/K RMSNorm + Full NeoX RoPE (hd=128, theta=1e7) + V Store!
+// mode == 0 (context inject): dispatch (nkv, S, 1) -> norms/RoPEs K & copies V into persistent KV cache [nkv, kv_cap, hd] at pos0+s!
+// mode == 1 (noise block):    dispatch (nh + nkv, S, 1) -> norms/RoPEs Q -> q_out[S, nh, hd], K -> k_out[nkv, S, hd], V -> v_out[nkv, S, hd]!
+// local_size_x = 64 (each thread handles 1 NeoX pair (i, i + 64) for hd = 128!).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_in_addr;   // bf16 [S, nh * 128] (unused in mode 0)
+    uint64_t k_in_addr;   // bf16 [S, nkv * 128]
+    uint64_t v_in_addr;   // bf16 [S, nkv * 128]
+    uint64_t q_norm_addr; // bf16 [128]
+    uint64_t k_norm_addr; // bf16 [128]
+    uint64_t q_out_addr;  // bf16 [S, nh * 128]
+    uint64_t k_out_addr;  // bf16 [nkv, kv_stride] (kv_stride = kv_cap*128 in mode 0, S*128 in mode 1)
+    uint64_t v_out_addr;  // bf16 [nkv, kv_stride]
+    uint pos0;
+    uint kv_stride;       // in elements (e.g. max_ctx * 128 for mode 0, 8 * 128 for mode 1)
+    uint nh;              // 16
+    uint nkv;             // 2
+    float rope_theta;     // 10000000.0
+    float eps;            // 1e-6
+    uint mode;            // 0 = inject ctx KV, 1 = noise block QKV
+    uint _pad;
+} p;
+
+shared float sg_sq[2];
+
+void main() {
+    uint wid = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint i = gl_LocalInvocationID.x; // 0..63
+    uint pos = p.pos0 + s;
+
+    bool is_q = (p.mode == 1u) && (wid < p.nh);
+    uint h = is_q ? wid : (p.mode == 1u ? (wid - p.nh) : wid);
+
+    float x0, x1;
+    uint in_base;
+    if (is_q) {
+        in_base = s * (p.nh * 128u) + h * 128u;
+        U16BufRO qb = U16BufRO(p.q_in_addr);
+        x0 = bf16_to_f32(qb.v[in_base + i]);
+        x1 = bf16_to_f32(qb.v[in_base + i + 64u]);
+    } else {
+        in_base = s * (p.nkv * 128u) + h * 128u;
+        U16BufRO kb = U16BufRO(p.k_in_addr);
+        x0 = bf16_to_f32(kb.v[in_base + i]);
+        x1 = bf16_to_f32(kb.v[in_base + i + 64u]);
+    }
+
+    // Per-head RMSNorm across 128 elements (2 subgroups of 32 threads)
+    float sq = subgroupAdd(x0 * x0 + x1 * x1);
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sq;
+    barrier();
+    float inv_rms = inversesqrt((sg_sq[0] + sg_sq[1]) * (1.0 / 128.0) + p.eps);
+
+    U16BufRO nw = U16BufRO(is_q ? p.q_norm_addr : p.k_norm_addr);
+    x0 = (x0 * inv_rms) * bf16_to_f32(nw.v[i]);
+    x1 = (x1 * inv_rms) * bf16_to_f32(nw.v[i + 64u]);
+
+    // Full NeoX RoPE (hd = 128, pairs (i, i + 64))
+    float freq = exp(-log(p.rope_theta) * (float(2u * i) * (1.0 / 128.0)));
+    float ang = float(pos) * freq;
+    float cs = cos(ang);
+    float sn = sin(ang);
+    float r0 = fma(x0, cs, -x1 * sn);
+    float r1 = fma(x1, cs,  x0 * sn);
+
+    if (is_q) {
+        U16BufWO qo = U16BufWO(p.q_out_addr);
+        qo.v[in_base + i]       = f32_to_bf16(r0);
+        qo.v[in_base + i + 64u] = f32_to_bf16(r1);
+    } else {
+        uint dst_pos = (p.mode == 0u) ? pos : s;
+        uint kv_off = h * p.kv_stride + dst_pos * 128u;
+        U16BufWO ko = U16BufWO(p.k_out_addr);
+        ko.v[kv_off + i]       = f32_to_bf16(r0);
+        ko.v[kv_off + i + 64u] = f32_to_bf16(r1);
+
+        U16BufRO vb = U16BufRO(p.v_in_addr);
+        U16BufWO vo = U16BufWO(p.v_out_addr);
+        vo.v[kv_off + i]       = vb.v[in_base + i];
+        vo.v[kv_off + i + 64u] = vb.v[in_base + i + 64u];
+    }
+}

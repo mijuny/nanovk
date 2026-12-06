@@ -52,6 +52,11 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_moe_gate_up_gemm", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm.comp" },
     .{ .name = "spv_qwen4_moe_down_gemm", .src = "src/backend/shaders/qwen4_moe_down_gemm.comp" },
     .{ .name = "spv_qwen4_mtp_prep", .src = "src/backend/shaders/qwen4_mtp_prep.comp" },
+    .{ .name = "spv_qwen4_dflash_tap", .src = "src/backend/shaders/qwen4_dflash_tap.comp" },
+    .{ .name = "spv_dflash2_conv", .src = "src/backend/shaders/dflash2_conv.comp" },
+    .{ .name = "spv_dflash2_rope_kv", .src = "src/backend/shaders/dflash2_rope_kv.comp" },
+    .{ .name = "spv_dflash2_sdpa", .src = "src/backend/shaders/dflash2_sdpa.comp" },
+    .{ .name = "spv_dflash2_topk16", .src = "src/backend/shaders/dflash2_topk16.comp" },
 };
 
 pub fn build(b: *std.Build) void {

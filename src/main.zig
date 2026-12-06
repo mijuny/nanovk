@@ -6,6 +6,7 @@ const inkling2 = @import("models/inkling2.zig");
 const inkling2_mtp = @import("models/inkling2_mtp.zig");
 const qwen4 = @import("models/qwen4.zig");
 const qwen4_ane = @import("models/qwen4_ane.zig");
+const qwen4_dflash2 = @import("models/qwen4_dflash2.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -1041,6 +1042,131 @@ fn cmdAneBench(allocator: std.mem.Allocator, anec_path: []const u8, iters: u32, 
     });
 }
 
+fn cmdQwen4Dflash2(allocator: std.mem.Allocator, model_dir: []const u8, dflash2_dir: []const u8, ids_csv: []const u8, max_tok: u32, p_min: f32, max_draft: usize) !void {
+    const t_load0 = nowNs();
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
+    defer model.deinit();
+
+    var drafter = try qwen4_dflash2.DFlash2Drafter.load(allocator, &ctx, dflash2_dir, 4096);
+    defer drafter.deinit();
+    model.dflash_tap_addr = drafter.tapAddr();
+    const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
+
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(allocator);
+    var it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (it.next()) |tok_str| {
+        if (tok_str.len == 0) continue;
+        try prompt.append(allocator, try std.fmt.parseInt(u32, tok_str, 10));
+    }
+    if (prompt.items.len == 0) return error.EmptyPrompt;
+
+    // 1. Prompt prefill + DFlash2 context KV injection
+    const t_pf0 = nowNs();
+    var next_tok: u32 = 0;
+    var off: usize = 0;
+    while (off < prompt.items.len) {
+        const chunk_len: usize = @min(qwen4.MAX_BATCH, prompt.items.len - off);
+        const pos0 = model.pos;
+        const is_last = (off + chunk_len == prompt.items.len);
+        const r = try model.stepBatch(prompt.items[off .. off + chunk_len], is_last, false, false);
+        try drafter.inject(pos0, @intCast(chunk_len));
+        if (is_last) next_tok = r.next_toks[chunk_len - 1];
+        off += chunk_len;
+    }
+    const pf_ms = @as(f64, @floatFromInt(nowNs() - t_pf0)) / 1e6;
+
+    var gen: std.ArrayList(u32) = .empty;
+    defer gen.deinit(allocator);
+    try gen.append(allocator, next_tok);
+
+    const t_gen0 = nowNs();
+    var rounds: u64 = 0;
+    var total_drafted: u64 = 0;
+    var total_accepted: u64 = 0;
+    var verify_ns: u64 = 0;
+    var draft_ns: u64 = 0;
+    var sel_ns: u64 = 0;
+
+    // Initial block-8 draft from first generated token
+    const td0 = nowNs();
+    var sel = try drafter.draft(&model, next_tok, model.pos, p_min, max_draft);
+    draft_ns += nowNs() - td0;
+
+    var cur_tok: u32 = next_tok;
+    while (gen.items.len < max_tok) {
+        const pos0 = model.pos;
+        const n_dft = sel.len;
+        const S_ver: usize = 1 + n_dft;
+        var verify_in: [qwen4_dflash2.BLOCK_SIZE]u32 = undefined;
+        verify_in[0] = cur_tok;
+        for (0..n_dft) |i| verify_in[1 + i] = sel.toks[i];
+
+        const tv0 = nowNs();
+        const vr = try model.stepBatch(verify_in[0..S_ver], true, false, true);
+        verify_ns += nowNs() - tv0;
+
+        rounds += 1;
+        total_drafted += n_dft;
+
+        var acc: usize = 0;
+        while (acc < n_dft and vr.next_toks[acc] == sel.toks[acc]) : (acc += 1) {
+            if (gen.items.len < max_tok) try gen.append(allocator, sel.toks[acc]);
+        }
+        total_accepted += acc;
+
+        const bonus_tok = vr.next_toks[acc];
+        if (gen.items.len < max_tok) try gen.append(allocator, bonus_tok);
+        const keep: u32 = @intCast(acc + 1);
+
+        if (gen.items.len < max_tok) {
+            // Fused single-submit: target commitSpec + DFlash2 KV inject + DFlash2 block-8 draft!
+            const tcd0 = nowNs();
+            var b = ctx.batch();
+            try b.begin();
+            model.recordCommitSpec(&b, pos0, @intCast(S_ver), keep);
+            drafter.recordInject(&b, pos0, keep);
+            b.barrier();
+            drafter.recordDraft(&b, &model, bonus_tok, pos0 + keep, max_draft);
+            try b.submitAndWait();
+            const tcd1 = nowNs();
+            sel = drafter.selectDraftTokens(bonus_tok, p_min, max_draft);
+            const tcd2 = nowNs();
+            draft_ns += tcd1 - tcd0;
+            sel_ns += tcd2 - tcd1;
+        }
+        cur_tok = bonus_tok;
+    }
+
+    const gen_s = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e9;
+    const decode_toks = if (gen.items.len > 1) gen.items.len - 1 else 0;
+    const tps = @as(f64, @floatFromInt(decode_toks)) / gen_s;
+    const acc_rate = if (total_drafted > 0) 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(total_drafted)) else 0.0;
+    const tok_per_rd = if (rounds > 0) @as(f64, @floatFromInt(decode_toks)) / @as(f64, @floatFromInt(rounds)) else 0.0;
+    const avg_s = if (rounds > 0) @as(f64, @floatFromInt(total_drafted + rounds)) / @as(f64, @floatFromInt(rounds)) else 0.0;
+
+    std.debug.print("Qwen4-35B-A3B DFlash2 (block=8, p_min={d:.2}, max_d={d}): load={d:.2}s | prefill({d} tok)={d:.1}ms | decode({d} tok)={d:.2}s ({d:.2} tok/s)\n", .{
+        p_min, max_draft, load_s, prompt.items.len, pf_ms, decode_toks, gen_s, tps,
+    });
+    std.debug.print("  rounds={d} | avg_S={d:.2} | accepted={d}/{d} ({d:.1}%, {d:.2} tok/rd) | verify={d:.2}ms/rd | commit+inj+draft={d:.2}ms/rd | sel={d:.3}ms/rd\n", .{
+        rounds,
+        avg_s,
+        total_accepted,
+        total_drafted,
+        acc_rate,
+        tok_per_rd,
+        if (rounds > 0) @as(f64, @floatFromInt(verify_ns)) / 1e6 / @as(f64, @floatFromInt(rounds)) else 0.0,
+        if (rounds > 0) @as(f64, @floatFromInt(draft_ns)) / 1e6 / @as(f64, @floatFromInt(rounds)) else 0.0,
+        if (rounds > 0) @as(f64, @floatFromInt(sel_ns)) / 1e6 / @as(f64, @floatFromInt(rounds)) else 0.0,
+    });
+    std.debug.print("Generated IDs:", .{});
+    for (gen.items) |id| std.debug.print(" {d}", .{id});
+    std.debug.print("\n", .{});
+}
+
 fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, anec_dir: []const u8) !void {
     var ctx = try vk_ctx.VkCtx.init();
     defer ctx.deinit();
@@ -1365,6 +1491,12 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "qwen4-prefill-bench")) {
         if (args.len < 4) return error.MissingArgs;
         try cmdQwen4PrefillBench(allocator, args[2], args[3]);
+    } else if (std.mem.eql(u8, cmd, "qwen4-dflash2")) {
+        if (args.len < 6) return error.MissingArgs;
+        const max_tok = try std.fmt.parseInt(u32, args[5], 10);
+        const p_min: f32 = if (args.len >= 7) try std.fmt.parseFloat(f32, args[6]) else 0.80;
+        const max_draft: usize = if (args.len >= 8) try std.fmt.parseInt(usize, args[7], 10) else 4;
+        try cmdQwen4Dflash2(allocator, args[2], args[3], args[4], max_tok, p_min, max_draft);
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;

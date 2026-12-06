@@ -1,0 +1,49 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA DFlash2 Dynamic Causal Block Conv (kernel_size=2, group_size=16, side=0/1)
+// Optionally fuses residual add (when res_addr != 0, used for side=1 post-op!).
+// Dispatch: (ceil(dim / 256), S, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;     // bf16 [S, dim]
+    uint64_t dyn_addr;   // bf16 [S, 2, 2, n_groups] (row-major: s*512 + side*256 + tap*128 + grp)
+    uint64_t base_addr;  // bf16 [2, 2, dim]         (row-major: side*4096 + tap*2048 + d)
+    uint64_t res_addr;   // optional bf16 [S, dim] residual to add, or 0
+    uint64_t out_addr;   // bf16 [S, dim]
+    uint dim;            // 2048
+    uint n_groups;       // 128 (dim / 16)
+    uint side;           // 0 = pre-op, 1 = post-op
+    uint _pad;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (d >= p.dim) return;
+
+    uint grp = d >> 4u; // group_size = 16
+    U16BufRO xb = U16BufRO(p.x_addr);
+    U16BufRO db = U16BufRO(p.dyn_addr);
+    U16BufRO bb = U16BufRO(p.base_addr);
+
+    uint dyn_base = s * (4u * p.n_groups) + p.side * (2u * p.n_groups);
+    uint ker_base = p.side * (2u * p.dim);
+
+    float w0 = bf16_to_f32(bb.v[ker_base + d]) + bf16_to_f32(db.v[dyn_base + grp]);
+    float x0 = bf16_to_f32(xb.v[s * p.dim + d]);
+    float acc = w0 * x0;
+
+    if (s > 0u) {
+        float w1 = bf16_to_f32(bb.v[ker_base + p.dim + d]) + bf16_to_f32(db.v[dyn_base + p.n_groups + grp]);
+        float x1 = bf16_to_f32(xb.v[(s - 1u) * p.dim + d]);
+        acc = fma(w1, x1, acc);
+    }
+
+    if (p.res_addr != 0ul) {
+        acc += bf16_to_f32(U16BufRO(p.res_addr).v[s * p.dim + d]);
+    }
+
+    U16BufWO(p.out_addr).v[s * p.dim + d] = f32_to_bf16(acc);
+}

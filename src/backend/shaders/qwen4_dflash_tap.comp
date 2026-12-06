@@ -1,0 +1,32 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 DFlash2 Target Feature Tap:
+// Captures mean_4(hyper[s, 0..3, d]) into tap_buf[s, slot * dim + d] (bf16 [S, 5 * 2048])!
+// Dispatch: (ceil(dim / 256), S, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t hyper_addr; // bf16 [S, 4 * dim]
+    uint64_t tap_addr;   // bf16 [S, num_taps * dim]
+    uint dim;            // 2048
+    uint num_taps;       // 5
+    uint tap_slot;       // 0..4
+    uint _pad;
+} p;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (d >= p.dim) return;
+
+    U16BufRO h = U16BufRO(p.hyper_addr);
+    uint hb = s * (4u * p.dim) + d;
+    float v0 = bf16_to_f32(h.v[hb + 0u * p.dim]);
+    float v1 = bf16_to_f32(h.v[hb + 1u * p.dim]);
+    float v2 = bf16_to_f32(h.v[hb + 2u * p.dim]);
+    float v3 = bf16_to_f32(h.v[hb + 3u * p.dim]);
+    float mean_v = 0.25 * ((v0 + v1) + (v2 + v3));
+
+    U16BufWO(p.tap_addr).v[s * (p.num_taps * p.dim) + p.tap_slot * p.dim + d] = f32_to_bf16(mean_v);
+}

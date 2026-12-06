@@ -1,0 +1,103 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA DFlash2 Non-Causal Sliding-Window GQA SDPA (nh=16, nkv=2, hd=128, block_size=8)!
+// Attends over [ctx_kv[win_start .. ctx_len-1], noise_kv[0 .. S-1]] (non-causal within noise block!).
+// 1 subgroup (32 lanes) per (head, token), 4 dims per lane in scalar registers, ZERO shared memory, ZERO local arrays!
+// Dispatch: (nh, S, 1), local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, nh * 128]
+    uint64_t ctx_k_addr;     // bf16 [nkv, ctx_kv_stride]
+    uint64_t ctx_v_addr;     // bf16 [nkv, ctx_kv_stride]
+    uint64_t blk_k_addr;     // bf16 [nkv, S * 128]
+    uint64_t blk_v_addr;     // bf16 [nkv, S * 128]
+    uint64_t out_addr;       // bf16 [S, nh * 128]
+    uint ctx_len;            // number of persistent context KV tokens (pos0)
+    uint ctx_kv_stride;      // max_ctx * 128
+    uint S;                  // block_size (8)
+    uint nh;                 // 16
+    uint nkv;                // 2
+    uint window;             // 2048
+    float scale;             // 1 / sqrt(128)
+    uint _pad;
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    if (h >= p.nh || s >= p.S) return;
+
+    uint kv_h = h / (p.nh / p.nkv);
+    uint q_base = s * (p.nh * 128u) + h * 128u;
+    U16BufRO qb = U16BufRO(p.q_addr);
+    float q0 = bf16_to_f32(qb.v[q_base + lane +  0u]);
+    float q1 = bf16_to_f32(qb.v[q_base + lane + 32u]);
+    float q2 = bf16_to_f32(qb.v[q_base + lane + 64u]);
+    float q3 = bf16_to_f32(qb.v[q_base + lane + 96u]);
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+
+    // 1. Attend to persistent context KV within sliding window [win_start .. ctx_len - 1]
+    uint q_pos = p.ctx_len + s;
+    uint win_start = (q_pos >= p.window) ? (q_pos - p.window + 1u) : 0u;
+    if (win_start > p.ctx_len) win_start = p.ctx_len;
+
+    U16BufRO ckb = U16BufRO(p.ctx_k_addr);
+    U16BufRO cvb = U16BufRO(p.ctx_v_addr);
+    uint ck_head = kv_h * p.ctx_kv_stride;
+
+    for (uint kpos = win_start; kpos < p.ctx_len; ++kpos) {
+        uint kb = ck_head + kpos * 128u;
+        float k0 = bf16_to_f32(ckb.v[kb + lane +  0u]);
+        float k1 = bf16_to_f32(ckb.v[kb + lane + 32u]);
+        float k2 = bf16_to_f32(ckb.v[kb + lane + 64u]);
+        float k3 = bf16_to_f32(ckb.v[kb + lane + 96u]);
+        float sc = subgroupAdd(fma(q0, k0, fma(q1, k1, fma(q2, k2, q3 * k3)))) * p.scale;
+
+        float m_new = max(m_max, sc);
+        float alpha = exp(m_max - m_new);
+        float w = exp(sc - m_new);
+        l_sum = fma(l_sum, alpha, w);
+        o0 = fma(o0, alpha, w * bf16_to_f32(cvb.v[kb + lane +  0u]));
+        o1 = fma(o1, alpha, w * bf16_to_f32(cvb.v[kb + lane + 32u]));
+        o2 = fma(o2, alpha, w * bf16_to_f32(cvb.v[kb + lane + 64u]));
+        o3 = fma(o3, alpha, w * bf16_to_f32(cvb.v[kb + lane + 96u]));
+        m_max = m_new;
+    }
+
+    // 2. Attend causally to noise-block KV tokens [0 .. s] (config.json is_causal=true!)
+    U16BufRO bkb = U16BufRO(p.blk_k_addr);
+    U16BufRO bvb = U16BufRO(p.blk_v_addr);
+    uint bk_head = kv_h * (p.S * 128u);
+
+    for (uint bi = 0u; bi <= s; ++bi) {
+        uint kb = bk_head + bi * 128u;
+        float k0 = bf16_to_f32(bkb.v[kb + lane +  0u]);
+        float k1 = bf16_to_f32(bkb.v[kb + lane + 32u]);
+        float k2 = bf16_to_f32(bkb.v[kb + lane + 64u]);
+        float k3 = bf16_to_f32(bkb.v[kb + lane + 96u]);
+        float sc = subgroupAdd(fma(q0, k0, fma(q1, k1, fma(q2, k2, q3 * k3)))) * p.scale;
+
+        float m_new = max(m_max, sc);
+        float alpha = exp(m_max - m_new);
+        float w = exp(sc - m_new);
+        l_sum = fma(l_sum, alpha, w);
+        o0 = fma(o0, alpha, w * bf16_to_f32(bvb.v[kb + lane +  0u]));
+        o1 = fma(o1, alpha, w * bf16_to_f32(bvb.v[kb + lane + 32u]));
+        o2 = fma(o2, alpha, w * bf16_to_f32(bvb.v[kb + lane + 64u]));
+        o3 = fma(o3, alpha, w * bf16_to_f32(bvb.v[kb + lane + 96u]));
+        m_max = m_new;
+    }
+
+    float inv_l = 1.0 / l_sum;
+    U16BufWO ob = U16BufWO(p.out_addr);
+    ob.v[q_base + lane +  0u] = f32_to_bf16(o0 * inv_l);
+    ob.v[q_base + lane + 32u] = f32_to_bf16(o1 * inv_l);
+    ob.v[q_base + lane + 64u] = f32_to_bf16(o2 * inv_l);
+    ob.v[q_base + lane + 96u] = f32_to_bf16(o3 * inv_l);
+}
