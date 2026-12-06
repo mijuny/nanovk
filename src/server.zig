@@ -341,7 +341,7 @@ const SseWriter = struct {
         const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
         try pre.appendSlice(allocator, hdr);
         try chat_mod.appendJsonString(&pre, allocator, model_name);
-        try pre.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,\"delta\":{");
+        try pre.appendSlice(allocator, ",\"system_fingerprint\":\"nanovk\",\"choices\":[{\"index\":0,\"delta\":{");
         var buf: std.ArrayList(u8) = .empty;
         try buf.ensureTotalCapacity(allocator, 2048);
         return .{
@@ -452,7 +452,7 @@ fn writeSseUsageChunk(
     try chat_mod.appendJsonString(&out, allocator, model_name);
     const tail = try std.fmt.bufPrint(
         &buf,
-        ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\n",
+        ",\"system_fingerprint\":\"nanovk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\n",
         .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens },
     );
     try out.appendSlice(allocator, tail);
@@ -1030,7 +1030,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         const mid = std.fmt.bufPrint(&b, ",\"object\":\"{s}\",\"created\":{d},\"model\":", .{ obj_str, created }) catch return;
         out.appendSlice(allocator, mid) catch return;
         chat_mod.appendJsonString(&out, allocator, model_name) catch return;
-        out.appendSlice(allocator, ",\"system_fingerprint\":\"omarchy-nano\",\"choices\":[{\"index\":0,") catch return;
+        out.appendSlice(allocator, ",\"system_fingerprint\":\"nanovk\",\"choices\":[{\"index\":0,") catch return;
 
         if (is_raw_completions) {
             out.appendSlice(allocator, "\"text\":") catch return;
@@ -1117,7 +1117,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     state.model.startPleBackgroundWarmup();
 
     const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
-    std.debug.print("omarchy-nano server ready in {d:.2} s (max_ctx={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
         load_s,
         cfg.max_ctx,
         state.model.mtp != null,
@@ -1172,11 +1172,11 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
             mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
             mbuf.appendSlice(allocator, ts_s) catch continue;
-            mbuf.appendSlice(allocator, ",\"owned_by\":\"omarchy-nano\"},{\"id\":") catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
             chat_mod.appendJsonString(&mbuf, allocator, cfg.model_dir) catch continue;
             mbuf.appendSlice(allocator, ",\"object\":\"model\",\"created\":") catch continue;
             mbuf.appendSlice(allocator, ts_s) catch continue;
-            mbuf.appendSlice(allocator, ",\"owned_by\":\"omarchy-nano\"}]}") catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"}]}") catch continue;
             sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items);
         } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
             handleChatCompletions(&state, client_fd, req.body, false);

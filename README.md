@@ -1,8 +1,8 @@
-# omarchy-nano
+# nanovk
 
 **Zero-dependency Zig 0.16 + Vulkan BDA (`VK_KHR_buffer_device_address`) + Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/SSE server built from scratch for Apple Silicon on Linux.**
 
-`omarchy-nano` compiles into a single self-contained native binary with **64 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), concurrent Dual-ANE (`accel0` + `accel1`) prefill offload, and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, GPU top-K candidate compaction, and exact speculative rejection sampling) with zero Python runtime dependencies.
+`nanovk` compiles into a single self-contained native binary with **64 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), concurrent Dual-ANE (`accel0` + `accel1`) prefill offload, and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, GPU top-K candidate compaction, and exact speculative rejection sampling) with zero Python runtime dependencies.
 
 ---
 
@@ -10,7 +10,7 @@
 
 All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP decode (`GEN == MTP`).
 
-| Model & Workload | `omarchy-nano` v0.1.1 | Baseline Comparison | Speedup | Parity / Accuracy |
+| Model & Workload | `nanovk` v0.1.1 | Baseline Comparison | Speedup | Parity / Accuracy |
 |---|---:|---|---:|---|
 | **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Thinking, 512 tok) | **104.17 tok/s** (`9.60 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.73x** | 512/512 exact (`88.2%` accept) |
 | **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Direct Code, 512 tok) | **103.90 tok/s** (`9.62 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.72x** | 512/512 exact (`88.2%` accept) |
@@ -70,7 +70,7 @@ flowchart LR
 
 ### O(1) Zero-Cost Ping-Pong GDN Speculative Commit (M7)
 
-Instead of snapshotting 60 MiB–1 GiB of GatedDeltaNet recurrent states every speculative round or re-running 30 `gdn_delta` dispatches on every accepted draft, `omarchy-nano` allocates a double-buffered GDN state slab (`2 x 60 MiB`). During `S=2` verification, `qwen4_gdn_delta.comp` reads the active state half and writes the post-`S` state into the alternate half:
+Instead of snapshotting 60 MiB–1 GiB of GatedDeltaNet recurrent states every speculative round or re-running 30 `gdn_delta` dispatches on every accepted draft, `nanovk` allocates a double-buffered GDN state slab (`2 x 60 MiB`). During `S=2` verification, `qwen4_gdn_delta.comp` reads the active state half and writes the post-`S` state into the alternate half:
 
 ```mermaid
 sequenceDiagram
@@ -153,7 +153,7 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
   - Optional Dual-ANE prefill offload (`--anec-dir`) for all 40 Shared Expert layers + 30 GDN `in_proj_z` projections.
 - **Inkling-2-Mini (`inkling-2-mini-mlx-4bit`):**
   - 24 physical layers (3x looped 12-layer core = 48 visits/token), 128 routed experts top-8 (NVFP4 layers 0–22 + MXFP8 layer 23), sliding + full relative attention with sinks, depth attention residuals, message gates, static + dynamic short convolutions, and 8-token Markov MTP head.
-- **Native OpenAI/SSE Server (`omarchy-nano serve`):**
+- **Native OpenAI/SSE Server (`nanovk serve`):**
   - Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /chat/completions`, `POST /v1/completions`.
   - Full OpenCode & Pi protocol support: `reasoning_content` (`enable_thinking` / `reasoning_effort` / `preserve_thinking`), schema-coerced XML `tool_calls`, `stream_options.include_usage`, `: keepalive` SSE heartbeats during prefill, CORS, chunked transfer encoding up to 32 MiB, and a 3-slot monotonic Prefix KV/GDN cache.
 
@@ -212,7 +212,7 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 zig build -Doptimize=ReleaseFast
 ```
 
-All 64 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/omarchy-nano`.
+All 64 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/nanovk`.
 
 ---
 
@@ -231,7 +231,7 @@ export ANE_LIBANE=/path/to/libane.so
 ### Run the OpenAI-Compatible Server
 
 ```bash
-./zig-out/bin/omarchy-nano serve /path/to/qwen4-35b-a3b-oq4e-mtp \
+./zig-out/bin/nanovk serve /path/to/qwen4-35b-a3b-oq4e-mtp \
   --host 127.0.0.1 \
   --port 8098 \
   --max-ctx 32768 \
@@ -266,26 +266,26 @@ python3 scripts/compile_qwen4_ane_gdn_z.py /path/to/qwen4-35b-a3b-oq4e-mtp /path
 
 ```bash
 # Hardware & memory bandwidth check
-./zig-out/bin/omarchy-nano info
-./zig-out/bin/omarchy-nano membw 512 20
-./zig-out/bin/omarchy-nano ane-info
+./zig-out/bin/nanovk info
+./zig-out/bin/nanovk membw 512 20
+./zig-out/bin/nanovk ane-info
 
 # Tokenizer & ChatML/XML self-tests (9/9 + 3/3)
-./zig-out/bin/omarchy-nano tok-test /path/to/qwen4-35b-a3b-oq4e-mtp
+./zig-out/bin/nanovk tok-test /path/to/qwen4-35b-a3b-oq4e-mtp
 
 # Qwen4 batched parity (16/16 S=8, 13/13 commitSpec) & per-component kernel timings
-./zig-out/bin/omarchy-nano qwen4-batch-test /path/to/qwen4-35b-a3b-oq4e-mtp
+./zig-out/bin/nanovk qwen4-batch-test /path/to/qwen4-35b-a3b-oq4e-mtp
 
 # Qwen4 512-token GPU-only vs Dual-ANE prefill benchmark
-./zig-out/bin/omarchy-nano qwen4-prefill-bench /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
+./zig-out/bin/nanovk qwen4-prefill-bench /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
 
-# Qwen4 512-token plain vs built-in MTP benchmark (OMARCHY_WAIT_PLE=1 matches warm server state)
-OMARCHY_WAIT_PLE=1 ./zig-out/bin/omarchy-nano qwen4-gen /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512
-OMARCHY_WAIT_PLE=1 ./zig-out/bin/omarchy-nano qwen4-mtp /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512 1
+# Qwen4 512-token plain vs built-in MTP benchmark (NANOVK_WAIT_PLE=1 matches warm server state)
+NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-gen /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512
+NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-mtp /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512 1
 
 # Inkling-2-Mini plain vs 8-token Markov MTP
-./zig-out/bin/omarchy-nano inkling-gen /path/to/inkling-2-mini-mlx-4bit "<token_ids_csv>" 256
-./zig-out/bin/omarchy-nano inkling-mtp /path/to/inkling-2-mini-mlx-4bit "<token_ids_csv>" 256 4
+./zig-out/bin/nanovk inkling-gen /path/to/inkling-2-mini-mlx-4bit "<token_ids_csv>" 256
+./zig-out/bin/nanovk inkling-mtp /path/to/inkling-2-mini-mlx-4bit "<token_ids_csv>" 256 4
 ```
 
 ---
@@ -300,7 +300,7 @@ OMARCHY_WAIT_PLE=1 ./zig-out/bin/omarchy-nano qwen4-mtp /path/to/qwen4-35b-a3b-o
 | **M3a–c** | `0849353`..`1932325` | Dual-ANE `libane.so` wrapper, concurrent GPU flood validation, Dual-ANE SE prefill + tiled GEMMs (510.1 tok/s) |
 | **M4** | `1786dc6` | Qwen4 DFlash2 parallel block-8 drafter with adaptive `p_min` truncation (512/512 parity, 68.49 tok/s) |
 | **M5** | `6a67f64` | Decode super-fusion (77.70 tok/s MTP) + hardware `VK_KHR_cooperative_matrix` + Dual-ANE SE+GDN-Z (740.8 tok/s) |
-| **M6** | `3ff0ac7` | All-Zig OpenAI/SSE server (`omarchy-nano serve`), `frag_rc` Q4 `BK=64` MoE, 83.66 tok/s MTP & 834.7 tok/s prefill |
+| **M6** | `3ff0ac7` | All-Zig OpenAI/SSE server (`nanovk serve`), `frag_rc` Q4 `BK=64` MoE, 83.66 tok/s MTP & 834.7 tok/s prefill |
 | **M7 (`v0.1.0`)** | `b7badac` | **104.17 tok/s** MTP (**79.60 tok/s** plain `S=1`), O(1) ping-pong GDN commit, 128-bit kernels, FlashAttn-2 & indirect MoE (**862.0 tok/s** prefill) |
 | **`v0.1.1`** | latest | GPU candidate compaction (`qwen4_cand_compact.comp`), lazy `resetCache()`, batched SSE + post-`[DONE]` snapshots -> **102.95 tok/s** live `temp=0.6` SSE (`0.325 s` TTFT) |
 

@@ -82,9 +82,9 @@ pub const VkCtx = struct {
         const app_info = vk.VkApplicationInfo{
             .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pNext = null,
-            .pApplicationName = "omarchy-nano",
+            .pApplicationName = "nanovk",
             .applicationVersion = vk.VK_MAKE_VERSION(0, 1, 0),
-            .pEngineName = "omarchy-nano",
+            .pEngineName = "nanovk",
             .engineVersion = vk.VK_MAKE_VERSION(0, 1, 0),
             .apiVersion = vk.VK_API_VERSION_1_3,
         };

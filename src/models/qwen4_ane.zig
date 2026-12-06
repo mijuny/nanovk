@@ -192,10 +192,10 @@ pub const AneSharedExpertBank = struct {
 
         // Auto-probe sibling Dual-ANE prefill banks!
         // Always probe 30-layer GDN in_proj_z (0.44 s total load, 220 handles, 100% hidden behind GPU GDN).
-        // Extra S=128 split banks (gdn_out/gdn_qkv/attn_q, +140 handles) are opt-in via OMARCHY_ANE_EXTRA=1.
+        // Extra S=128 split banks (gdn_out/gdn_qkv/attn_q, +140 handles) are opt-in via NANOVK_ANE_EXTRA=1.
         if (std.fs.path.dirname(anec_dir)) |parent| {
             bank.has_gdn_z = probeBank(allocator, lib, parent, "gdn_z_prefill_s256", "gdn_z", false, 30, &bank.gdn_z);
-            const use_extra = std.c.getenv("OMARCHY_ANE_EXTRA") != null;
+            const use_extra = std.c.getenv("NANOVK_ANE_EXTRA") != null;
             if (use_extra) {
                 bank.has_gdn_out = probeBank(allocator, lib, parent, "gdn_out_prefill_s128", "gdn_out", false, 30, &bank.gdn_out);
                 bank.has_gdn_qkv = probeBank(allocator, lib, parent, "gdn_qkv_prefill_s128", "gdn_qkv", false, 30, &bank.gdn_qkv);

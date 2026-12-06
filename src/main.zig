@@ -105,7 +105,7 @@ fn cmdInfo() !void {
     defer ctx.deinit();
     const inf = ctx.info;
     std.debug.print(
-        \\omarchy-nano Vulkan BDA Device Info
+        \\nanovk Vulkan BDA Device Info
         \\  device                  : {s}
         \\  driverVersion           : {d}
         \\  maxStorageBufferRange   : {d} bytes ({d:.2} GiB)
@@ -191,7 +191,7 @@ fn cmdMembw(mb: u64, iters: u32) !void {
             gpu_gbps,
         });
     }
-    std.debug.print("omarchy-nano BDA membw ({s}, {d} MiB x {d}): peak={d:.1} GB/s, mean={d:.1} GB/s\n", .{
+    std.debug.print("nanovk BDA membw ({s}, {d} MiB x {d}): peak={d:.1} GB/s, mean={d:.1} GB/s\n", .{
         ctx.info.nameSlice(),
         mb,
         iters,
@@ -574,7 +574,7 @@ fn cmdQwen4Gen(
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
     model.startPleBackgroundWarmup();
-    if (std.c.getenv("OMARCHY_WAIT_PLE") != null) model.waitPleWarmup();
+    if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
     std.debug.print("Load time: {d:.2} s\n", .{load_s});
 
@@ -663,7 +663,7 @@ fn cmdQwen4Mtp(
     var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, model_dir, 4096, true);
     defer model.deinit();
     model.startPleBackgroundWarmup();
-    if (std.c.getenv("OMARCHY_WAIT_PLE") != null) model.waitPleWarmup();
+    if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
     std.debug.print("Load time (trunk + MTP): {d:.2} s\n", .{load_s});
 
@@ -828,7 +828,7 @@ fn cmdQwen4Mtp(
 fn cmdAneInfo() !void {
     var lib = try ane_ctx.AneLib.open();
     defer lib.close();
-    std.debug.print("omarchy-nano Dual-ANE Device Info (libane.so):\n", .{});
+    std.debug.print("nanovk Dual-ANE Device Info (libane.so):\n", .{});
     var found: u32 = 0;
     for (0..2) |id| {
         if (lib.probeDevice(@intCast(id))) |info| {
@@ -850,7 +850,7 @@ fn cmdAneBench(allocator: std.mem.Allocator, anec_path: []const u8, iters: u32, 
     var lib = try ane_ctx.AneLib.open();
     defer lib.close();
 
-    std.debug.print("=== omarchy-nano Dual-ANE + Borealis GPU Contention Benchmark ===\n", .{});
+    std.debug.print("=== nanovk Dual-ANE + Borealis GPU Contention Benchmark ===\n", .{});
     std.debug.print("Program: {s} | iters={d} | GFLOPs/call={d:.4}\n", .{ anec_path, iters, gflops_per_call });
 
     var p0 = try ane_ctx.AneProg.load(allocator, &lib, anec_path, 0);
@@ -1375,7 +1375,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2) {
         std.debug.print(
-            \\usage: omarchy-nano <command> [args]
+            \\usage: nanovk <command> [args]
             \\commands:
             \\  info                                               Print Borealis Vulkan BDA device capabilities
             \\  membw [mb=256] [iters=20]                          Run pure-BDA memory bandwidth benchmark

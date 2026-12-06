@@ -19,7 +19,7 @@
 <rect x="76.0" y="76" width="12" height="12" rx="3" fill="#6e7681"/>
 <text class="leg" x="94.0" y="86.5">mlx-lm baseline</text>
 <rect x="233.0" y="76" width="12" height="12" rx="3" fill="#388bfd"/>
-<text class="leg" x="251.0" y="86.5">omarchy-nano M2-M7</text>
+<text class="leg" x="251.0" y="86.5">nanovk M2-M7</text>
 <rect x="412.2" y="76" width="12" height="12" rx="3" fill="#3fb950"/>
 <text class="leg" x="430.2" y="86.5">100+ tok/s (v0.1.1 SSE &amp; M7 CLI)</text>
 <line x1="76" y1="416.0" x2="944" y2="416.0" stroke="#484f58" stroke-width="1"/>

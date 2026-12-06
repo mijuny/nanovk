@@ -1,7 +1,7 @@
 .{
-    .name = .omarchy_nano,
+    .name = .nanovk,
     .version = "0.1.1",
     .minimum_zig_version = "0.16.0",
     .paths = .{""},
-    .fingerprint = 0x9eefd03ad93aa2b2,
+    .fingerprint = 0x1c19fbf907eb0eb6,
 }

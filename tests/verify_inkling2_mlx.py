@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end Inkling 2 Mini parity & speed test: omarchy-nano (Zig + Vulkan BDA) vs omarchy-mlx."""
+"""End-to-end Inkling 2 Mini parity & speed test: nanovk (Zig + Vulkan BDA) vs omarchy-mlx."""
 
 import os
 import subprocess
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 MODEL_DIR = "/home/mikko/models/inkling-2-mini-mlx-4bit"
-EXE = "/home/mikko/src/omarchy-nano/zig-out/bin/omarchy-nano"
+EXE = "/home/mikko/src/nanovk/zig-out/bin/nanovk"
 
 
 def main() -> int:
@@ -33,9 +33,9 @@ def main() -> int:
     env["AGX_HOIST_ADDR"] = "1"
     env["AGX_SMART_WAITS"] = "1"
 
-    with tempfile.TemporaryDirectory(prefix="omarchy_nano_ink_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nanovk_ink_") as tmp:
         logits_path = Path(tmp) / "nano_logits.bin"
-        print("\n=== 1. Running omarchy-nano (Zig + Borealis Vulkan BDA) ===")
+        print("\n=== 1. Running nanovk (Zig + Borealis Vulkan BDA) ===")
         proc = subprocess.run(
             [EXE, "inkling-gen", MODEL_DIR, ids_csv, "64", str(logits_path)],
             env=env,
@@ -44,7 +44,7 @@ def main() -> int:
         )
         print(proc.stderr)
         if proc.returncode != 0:
-            print("omarchy-nano FAILED:", proc.returncode)
+            print("nanovk FAILED:", proc.returncode)
             return proc.returncode
 
         nano_ids = []
@@ -52,10 +52,10 @@ def main() -> int:
             if line.startswith("Generated IDs:"):
                 nano_ids = [int(x) for x in line.split(":", 1)[1].strip().split()]
         nano_logits = np.frombuffer(logits_path.read_bytes(), dtype=np.float32)
-        print("omarchy-nano decoded text:")
+        print("nanovk decoded text:")
         print(tok.decode(nano_ids))
 
-        # Run MLX reference AFTER omarchy-nano has exited (64 GB RAM rule!)
+        # Run MLX reference AFTER nanovk has exited (64 GB RAM rule!)
         print("\n=== 2. Running omarchy-mlx Reference (same prompt, greedy) ===")
         import mlx.core as mx
         from mlx_lm import load

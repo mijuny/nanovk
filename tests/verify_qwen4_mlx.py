@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Verify omarchy-nano Qwen4-35B-A3B end-to-end logits & 64-token greedy parity vs mlx-lm."""
+"""Verify nanovk Qwen4-35B-A3B end-to-end logits & 64-token greedy parity vs mlx-lm."""
 import os, subprocess, tempfile, time
 import numpy as np
 import mlx.core as mx
 from mlx_lm import load
 
 MODEL_DIR = "/home/mikko/models/qwen4-35b-a3b-oq4e-mtp"
-NANO_BIN = "/home/mikko/src/omarchy-nano/zig-out/bin/omarchy-nano"
+NANO_BIN = "/home/mikko/src/nanovk/zig-out/bin/nanovk"
 BOREALIS_ICD = "/home/mikko/src/mesa-borealis-icd/build/src/asahi/vulkan/asahi_icd.aarch64.json"
 MAX_TOK = 64
 
@@ -18,7 +18,7 @@ prompt_ids = tok.encode(prompt_text, add_special_tokens=False)
 ids_csv = ",".join(str(x) for x in prompt_ids)
 print(f"Prompt ({len(prompt_ids)} tok): {ids_csv}")
 
-# 1. Run omarchy-nano FIRST (so we never hold two 20-35 GB models in RAM at once!)
+# 1. Run nanovk FIRST (so we never hold two 20-35 GB models in RAM at once!)
 with tempfile.TemporaryDirectory() as td:
     logits_path = os.path.join(td, "q4_logits.bin")
     env = os.environ.copy()
@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as td:
     env["AGX_SMART_WAITS"] = "1"
     cmd = [NANO_BIN, "qwen4-gen", MODEL_DIR, ids_csv, str(MAX_TOK), logits_path]
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
-    print("=== omarchy-nano output ===")
+    print("=== nanovk output ===")
     print(p.stderr.strip())
     nano_logits = np.fromfile(logits_path, dtype=np.float32)
     nano_ids = []

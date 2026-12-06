@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Milestone 0 parity verification: omarchy-nano BDA Vulkan kernels vs omarchy-mlx."""
+"""Milestone 0 parity verification: nanovk BDA Vulkan kernels vs omarchy-mlx."""
 
 import os
 import subprocess
@@ -24,10 +24,10 @@ def load_bf16(path: Path, shape: tuple[int, ...]) -> np.ndarray:
 
 
 def main() -> int:
-    exe = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/home/mikko/src/omarchy-nano/zig-out/bin/omarchy-nano")
+    exe = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/home/mikko/src/nanovk/zig-out/bin/nanovk")
     mx.random.seed(42)
 
-    with tempfile.TemporaryDirectory(prefix="omarchy_nano_parity_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nanovk_parity_") as tmp:
         d = Path(tmp)
 
         # 1. RMSNorm: rows=4, dim=2304, eps=1e-6
@@ -64,7 +64,7 @@ def main() -> int:
         (d / "nvfp4_s.bin").write_bytes(np.asarray(nsc).tobytes())
         nv_ref_np = np.asarray(ny_ref.astype(mx.float32))
 
-        # Run omarchy-nano on Borealis Vulkan
+        # Run nanovk on Borealis Vulkan
         env = os.environ.copy()
         env["VK_ICD_FILENAMES"] = "/home/mikko/src/mesa-borealis-icd/install/share/vulkan/icd.d/asahi_icd.aarch64.json"
         env["AGX_HOIST_ADDR"] = "1"
