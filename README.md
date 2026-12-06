@@ -34,6 +34,17 @@ Native Zig 0.16 + Borealis Vulkan (`VK_KHR_buffer_device_address`) + Dual-ANE (`
   - Built-in MTP (`gamma=1`, single-submit): **69.23 tok/s** (`14.44 ms/tok`, `83.2%` accept `232/279`, `commit=0.57 ms/rd`, **512/512 exact parity**)
   - Comparison on `hehku`: **3.81x** faster than `mlx-lm` Qwen4 MTP (`18.17 tok/s`, `from_draft=281/511`).
 
+### Milestone 3a — Dual-ANE (`accel0` + `accel1`) + Borealis GPU Concurrent Contention Baseline
+- **Wrapper:** [ane_ctx.zig](src/backend/ane_ctx.zig) dynamically loads `libane.so` (`ANE_LIBANE` or `omarchy-ane-main/libane/libane.so`), maps zero-copy DMA surfaces directly, and reads live kernel hardware counters from `/sys/class/accel/accel{0,1}/device/ane_stats`.
+- **Verified on `hehku` (dual H13J ANEs + 64-core G13D Borealis GPU flooding 512 MiB BDA R+W simultaneously):**
+
+| Workload (H13 `.anec`, FP16) | `accel0` solo | `accel1` solo | Dual-ANE solo (`2x` jobs) | Dual-ANE + GPU 700–824 GB/s Flood | Contention Delta | Parity |
+|---|---:|---:|---:|---:|---:|---|
+| MatVec `[1,512]x[512,512]` | 0.088 ms (56 us hw) | 0.067 ms (48 us hw) | 0.087 ms/pair (1.78x) | **0.069 ms/pair** (GPU 746 GB/s) | **-21.1%** (P0 fabric) | BIT-EXACT |
+| GEMM `[256,2048]x[1024,2048]` | 0.236 ms (4.55 TF) | 0.242 ms (4.43 TF) | **0.248 ms/pair (8.65 TF, 1.93x)** | **0.252 ms/pair (8.54 TF)** (GPU 704 GB/s) | **+1.3%** | BIT-EXACT |
+| GEMM `[512,512]x[2048,512]` | 0.252 ms (4.26 TF) | 0.239 ms (4.49 TF) | **0.239 ms/pair (9.00 TF, 2.06x)** | **0.248 ms/pair (8.65 TF)** (GPU 775 GB/s) | **+4.0%** | BIT-EXACT |
+| GEMM `[512,2048]x[1024,2048]` | 0.629 ms (3.41 TF) | 0.631 ms (3.40 TF) | **0.640 ms/pair (6.71 TF, 1.97x)** | **0.669 ms/pair (6.42 TF)** (GPU 825 GB/s) | **+4.6%** | BIT-EXACT |
+
 ## Build & Verify
 
 ```bash
@@ -45,6 +56,8 @@ export AGX_SMART_WAITS=1
 
 ./zig-out/bin/omarchy-nano info
 ./zig-out/bin/omarchy-nano membw 512 20
+./zig-out/bin/omarchy-nano ane-info
+./zig-out/bin/omarchy-nano ane-bench /home/mikko/src/qwen4-ane-work/env_prefill/envpack_guN256/out/program-0.anec 80 1.073741824
 ~/.venvs/mlx-qwen4/bin/python tests/parity_mlx.py ./zig-out/bin/omarchy-nano
 ~/.venvs/mlx-qwen4/bin/python tests/verify_inkling2_mlx.py
 ./zig-out/bin/omarchy-nano qwen4-batch-test /home/mikko/models/qwen4-35b-a3b-oq4e-mtp

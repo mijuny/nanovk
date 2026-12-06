@@ -1,5 +1,6 @@
 const std = @import("std");
 const vk_ctx = @import("backend/vk_ctx.zig");
+const ane_ctx = @import("backend/ane_ctx.zig");
 const safetensors = @import("safetensors.zig");
 const inkling2 = @import("models/inkling2.zig");
 const inkling2_mtp = @import("models/inkling2_mtp.zig");
@@ -802,6 +803,243 @@ fn cmdQwen4Mtp(
     std.debug.print("\n", .{});
 }
 
+fn cmdAneInfo() !void {
+    var lib = try ane_ctx.AneLib.open();
+    defer lib.close();
+    std.debug.print("omarchy-nano Dual-ANE Device Info (libane.so):\n", .{});
+    var found: u32 = 0;
+    for (0..2) |id| {
+        if (lib.probeDevice(@intCast(id))) |info| {
+            const st = ane_ctx.readStats(@intCast(id));
+            std.debug.print("  /dev/accel/accel{d}: abi_major={d}, chip_family={d}, hw_jobs={d}, hw_busy={d:.3} ms\n", .{
+                id,
+                info.abi_major,
+                info.chip_family,
+                st.jobs,
+                @as(f64, @floatFromInt(st.busy_ns)) / 1e6,
+            });
+            found += 1;
+        }
+    }
+    if (found == 0) std.debug.print("  No ANE devices detected.\n", .{});
+}
+
+fn cmdAneBench(allocator: std.mem.Allocator, anec_path: []const u8, iters: u32, gflops_per_call: f64) !void {
+    var lib = try ane_ctx.AneLib.open();
+    defer lib.close();
+
+    std.debug.print("=== omarchy-nano Dual-ANE + Borealis GPU Contention Benchmark ===\n", .{});
+    std.debug.print("Program: {s} | iters={d} | GFLOPs/call={d:.4}\n", .{ anec_path, iters, gflops_per_call });
+
+    var p0 = try ane_ctx.AneProg.load(allocator, &lib, anec_path, 0);
+    defer p0.deinit();
+    var p1 = try ane_ctx.AneProg.load(allocator, &lib, anec_path, 1);
+    defer p1.deinit();
+
+    const in_sz = p0.srcSize(0);
+    const out_sz = p0.dstSize(0);
+    std.debug.print("Surfaces: src0={d} B, dst0={d} B (loaded on accel0 & accel1)\n", .{ in_sz, out_sz });
+
+    // Fill deterministic non-zero FP16 pattern directly into zero-copy DMA surfaces
+    const in0 = try p0.srcMappedSlice(0);
+    const in1 = try p1.srcMappedSlice(0);
+    const pat = [_]u16{ 0x3800, 0x3C00, 0xB800, 0x3400, 0x3A00, 0xB400, 0x3600, 0x3E00 }; // 0.5, 1.0, -0.5, 0.25, ...
+    const in0_u16: [*]u16 = @ptrCast(@alignCast(in0.ptr));
+    const in1_u16: [*]u16 = @ptrCast(@alignCast(in1.ptr));
+    for (0..(in0.len / 2)) |i| {
+        const v = pat[i & 7];
+        in0_u16[i] = v;
+        in1_u16[i] = v;
+    }
+
+    // Warmup & cross-die bit-exact check
+    for (0..3) |_| {
+        try p0.exec();
+        try p1.exec();
+    }
+    const ref_out = try allocator.alloc(u8, @intCast(out_sz));
+    defer allocator.free(ref_out);
+    const d0_map = try p0.dstMappedSlice(0);
+    const d1_map = try p1.dstMappedSlice(0);
+    @memcpy(ref_out, d0_map);
+    const die_match = std.mem.eql(u8, d0_map, d1_map);
+    std.debug.print("Cross-die parity (accel0 vs accel1): {s}\n", .{if (die_match) "BIT-EXACT" else "MISMATCH"});
+
+    // Stage 1: accel0 solo
+    const s0_a = ane_ctx.readStats(0);
+    const t0_a = nowNs();
+    for (0..iters) |_| try p0.exec();
+    const dt0_ns = nowNs() - t0_a;
+    const s0_b = ane_ctx.readStats(0);
+    const wall0_ms = @as(f64, @floatFromInt(dt0_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const hw0_ms = @as(f64, @floatFromInt(s0_b.busy_ns - s0_a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const tf0 = if (gflops_per_call > 0.0) gflops_per_call / wall0_ms else 0.0;
+    std.debug.print("Stage 1 [accel0 solo]:      wall={d:6.3} ms/call | hw_busy={d:6.3} ms/call | jobs=+{d} | {d:5.2} TFLOPS\n", .{
+        wall0_ms, hw0_ms, s0_b.jobs - s0_a.jobs, tf0,
+    });
+
+    // Stage 2: accel1 solo
+    const s1_a = ane_ctx.readStats(1);
+    const t1_a = nowNs();
+    for (0..iters) |_| try p1.exec();
+    const dt1_ns = nowNs() - t1_a;
+    const s1_b = ane_ctx.readStats(1);
+    const wall1_ms = @as(f64, @floatFromInt(dt1_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const hw1_ms = @as(f64, @floatFromInt(s1_b.busy_ns - s1_a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const tf1 = if (gflops_per_call > 0.0) gflops_per_call / wall1_ms else 0.0;
+    std.debug.print("Stage 2 [accel1 solo]:      wall={d:6.3} ms/call | hw_busy={d:6.3} ms/call | jobs=+{d} | {d:5.2} TFLOPS\n", .{
+        wall1_ms, hw1_ms, s1_b.jobs - s1_a.jobs, tf1,
+    });
+
+    // Stage 3: Dual-ANE concurrent (accel0 + accel1 in 2 threads!)
+    const AneWorker = struct {
+        fn run(prog: *const ane_ctx.AneProg, n: u32, err_flag: *std.atomic.Value(u32)) void {
+            for (0..n) |_| {
+                prog.exec() catch {
+                    err_flag.store(1, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var err0 = std.atomic.Value(u32).init(0);
+    var err1 = std.atomic.Value(u32).init(0);
+    const d3_0a = ane_ctx.readStats(0);
+    const d3_1a = ane_ctx.readStats(1);
+    const t3_a = nowNs();
+    const th0 = try std.Thread.spawn(.{}, AneWorker.run, .{ &p0, iters, &err0 });
+    const th1 = try std.Thread.spawn(.{}, AneWorker.run, .{ &p1, iters, &err1 });
+    th0.join();
+    th1.join();
+    const dt3_ns = nowNs() - t3_a;
+    const d3_0b = ane_ctx.readStats(0);
+    const d3_1b = ane_ctx.readStats(1);
+    if (err0.load(.acquire) != 0 or err1.load(.acquire) != 0) return error.AneExecFailed;
+
+    const dual_pair_ms = @as(f64, @floatFromInt(dt3_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const dual_hw0_ms = @as(f64, @floatFromInt(d3_0b.busy_ns - d3_0a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const dual_hw1_ms = @as(f64, @floatFromInt(d3_1b.busy_ns - d3_1a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const dual_tf = if (gflops_per_call > 0.0) (2.0 * gflops_per_call) / dual_pair_ms else 0.0;
+    const par_scale = (wall0_ms + wall1_ms) / dual_pair_ms;
+    std.debug.print("Stage 3 [Dual-ANE solo]:    wall={d:6.3} ms/pair | hw0={d:6.3} ms, hw1={d:6.3} ms | {d:5.2} TFLOPS ({d:.2}x scaling)\n", .{
+        dual_pair_ms, dual_hw0_ms, dual_hw1_ms, dual_tf, par_scale,
+    });
+
+    // Stage 4: Borealis Vulkan GPU 512 MiB DRAM flood solo vs concurrent with Dual-ANE!
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+    const mb: u64 = 512;
+    const bytes = mb * 1024 * 1024;
+    const num_vec4: u32 = @intCast(bytes / 16);
+    const src_buf = try ctx.allocBuf(bytes);
+    defer ctx.freeBuf(src_buf);
+    const dst_buf = try ctx.allocBuf(bytes);
+    defer ctx.freeBuf(dst_buf);
+    @memset(src_buf.slice(), 0x5A);
+    @memset(dst_buf.slice(), 0);
+    const pipe = try ctx.createPipeline(&spv_membw, @sizeOf(MembwPush));
+    defer ctx.destroyPipeline(pipe);
+
+    const wg_count: u32 = @min((num_vec4 + 255) / 256, 65535);
+    const pc = MembwPush{
+        .src_addr = src_buf.addr,
+        .dst_addr = dst_buf.addr,
+        .num_vec4 = num_vec4,
+        .stride_vec4 = wg_count * 256,
+    };
+
+    // GPU solo baseline (10 x 512 MiB = 10 GiB traffic)
+    var b = ctx.batch();
+    try b.begin();
+    b.dispatch(pipe, &pc, wg_count, 1, 1);
+    try b.submitAndWait();
+
+    const gpu_solo_iters: u32 = 12;
+    const tg0 = nowNs();
+    for (0..gpu_solo_iters) |_| {
+        try b.begin();
+        b.dispatch(pipe, &pc, wg_count, 1, 1);
+        try b.submitAndWait();
+    }
+    const gpu_solo_ns = nowNs() - tg0;
+    const gpu_solo_gbs = (@as(f64, @floatFromInt(gpu_solo_iters)) * @as(f64, @floatFromInt(bytes)) * 2.0) / @as(f64, @floatFromInt(gpu_solo_ns));
+    std.debug.print("Stage 4a [Borealis GPU solo]:       {d:6.1} GB/s (512 MiB BDA R+W)\n", .{gpu_solo_gbs});
+
+    // Run Dual-ANE (iters on EACH die) WHILE Borealis GPU blasts 512 MiB DRAM bandwidth continuously!
+    const GpuFlood = struct {
+        fn run(
+            vctx: *const vk_ctx.VkCtx,
+            vpipe: vk_ctx.ComputePipeline,
+            vpc: MembwPush,
+            vwg: u32,
+            stop_flag: *std.atomic.Value(u32),
+            iters_done: *std.atomic.Value(u64),
+            ns_elapsed: *std.atomic.Value(u64),
+        ) void {
+            var batch = vctx.batch();
+            var count: u64 = 0;
+            const start = nowNs();
+            while (stop_flag.load(.acquire) == 0) {
+                batch.begin() catch break;
+                batch.dispatch(vpipe, &vpc, vwg, 1, 1);
+                batch.submitAndWait() catch break;
+                count += 1;
+            }
+            ns_elapsed.store(nowNs() - start, .release);
+            iters_done.store(count, .release);
+        }
+    };
+
+    var stop_gpu = std.atomic.Value(u32).init(0);
+    var gpu_cnt = std.atomic.Value(u64).init(0);
+    var gpu_ns = std.atomic.Value(u64).init(1);
+    err0.store(0, .release);
+    err1.store(0, .release);
+
+    const th_gpu = try std.Thread.spawn(.{}, GpuFlood.run, .{ &ctx, pipe, pc, wg_count, &stop_gpu, &gpu_cnt, &gpu_ns });
+    // Brief head start so GPU DRAM flood is already saturating the memory fabric when ANEs start
+    _ = c.usleep(5000);
+
+    const d4_0a = ane_ctx.readStats(0);
+    const d4_1a = ane_ctx.readStats(1);
+    const t4_a = nowNs();
+    const th4_0 = try std.Thread.spawn(.{}, AneWorker.run, .{ &p0, iters, &err0 });
+    const th4_1 = try std.Thread.spawn(.{}, AneWorker.run, .{ &p1, iters, &err1 });
+    th4_0.join();
+    th4_1.join();
+    const dt4_ns = nowNs() - t4_a;
+    const d4_0b = ane_ctx.readStats(0);
+    const d4_1b = ane_ctx.readStats(1);
+
+    stop_gpu.store(1, .release);
+    th_gpu.join();
+    if (err0.load(.acquire) != 0 or err1.load(.acquire) != 0) return error.AneExecFailed;
+
+    const conc_pair_ms = @as(f64, @floatFromInt(dt4_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const conc_hw0_ms = @as(f64, @floatFromInt(d4_0b.busy_ns - d4_0a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const conc_hw1_ms = @as(f64, @floatFromInt(d4_1b.busy_ns - d4_1a.busy_ns)) / 1e6 / @as(f64, @floatFromInt(iters));
+    const conc_tf = if (gflops_per_call > 0.0) (2.0 * gflops_per_call) / conc_pair_ms else 0.0;
+    const gpu_conc_gbs = (@as(f64, @floatFromInt(gpu_cnt.load(.acquire))) * @as(f64, @floatFromInt(bytes)) * 2.0) / @as(f64, @floatFromInt(@max(gpu_ns.load(.acquire), 1)));
+
+    const ane_delta_pct = 100.0 * (conc_pair_ms - dual_pair_ms) / dual_pair_ms;
+    const gpu_delta_pct = 100.0 * (gpu_conc_gbs - gpu_solo_gbs) / gpu_solo_gbs;
+    const post_match0 = std.mem.eql(u8, ref_out, try p0.dstMappedSlice(0));
+    const post_match1 = std.mem.eql(u8, ref_out, try p1.dstMappedSlice(0));
+
+    std.debug.print("Stage 4b [Dual-ANE + GPU 512M flood]:\n", .{});
+    std.debug.print("  Dual-ANE: wall={d:6.3} ms/pair ({s}{d:.1}%) | hw0={d:6.3} ms, hw1={d:6.3} ms | {d:5.2} TFLOPS\n", .{
+        conc_pair_ms, if (ane_delta_pct >= 0) "+" else "", ane_delta_pct, conc_hw0_ms, conc_hw1_ms, conc_tf,
+    });
+    std.debug.print("  GPU BDA:  {d:6.1} GB/s ({s}{d:.1}%, {d}x 512 MiB dispatches during ANE run)\n", .{
+        gpu_conc_gbs, if (gpu_delta_pct >= 0) "+" else "", gpu_delta_pct, gpu_cnt.load(.acquire),
+    });
+    std.debug.print("  Post-contention bit-exact check: accel0={s}, accel1={s}\n", .{
+        if (post_match0) "EXACT" else "DIFF",
+        if (post_match1) "EXACT" else "DIFF",
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -820,6 +1058,8 @@ pub fn main(init: std.process.Init) !void {
             \\  qwen4-gen <dir> <ids_csv> <max_tok> [logits.bin]   Run Qwen4-35B-A3B plain decode
             \\  qwen4-mtp <dir> <ids_csv> <max_tok> [gamma=1]      Run Qwen4-35B-A3B built-in MTP speculative decode
             \\  qwen4-batch-test <dir>                             Verify Qwen4 S=8/commitSpec parity + profile
+            \\  ane-info                                           Probe Dual-ANE devices and kernel stats
+            \\  ane-bench <program.anec> [iters=50] [gflops=0]     Dual-ANE + Borealis GPU contention benchmark
             \\
         , .{});
         return;
@@ -947,6 +1187,13 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("Qwen4 commitSpec(keep=3) parity vs S=1: {d}/13 exact matches\n", .{rw_matches});
         try model.profileVerify();
+    } else if (std.mem.eql(u8, cmd, "ane-info")) {
+        try cmdAneInfo();
+    } else if (std.mem.eql(u8, cmd, "ane-bench")) {
+        if (args.len < 3) return error.MissingArgs;
+        const iters: u32 = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 50;
+        const gflops: f64 = if (args.len >= 5) try std.fmt.parseFloat(f64, args[4]) else 0.0;
+        try cmdAneBench(allocator, args[2], iters, gflops);
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;
