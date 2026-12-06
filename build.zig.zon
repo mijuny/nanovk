@@ -1,6 +1,6 @@
 .{
     .name = .omarchy_nano,
-    .version = "0.0.1",
+    .version = "0.1.0",
     .minimum_zig_version = "0.16.0",
     .paths = .{""},
     .fingerprint = 0x9eefd03ad93aa2b2,
