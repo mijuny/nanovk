@@ -1963,6 +1963,14 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--io-timeout") and i + 1 < args.len) {
                 i += 1;
                 cfg.io_timeout_sec = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--max-batch-slots") and i + 1 < args.len) {
+                i += 1;
+                const slots = try std.fmt.parseInt(u32, args[i], 10);
+                if (slots < 1 or slots > qwen4.MAX_SLOTS) {
+                    std.debug.print("Invalid --max-batch-slots {d} (must be 1..{d})\n", .{ slots, qwen4.MAX_SLOTS });
+                    return error.InvalidArgs;
+                }
+                cfg.max_batch_slots = slots;
             }
         }
         cfg.model_aliases = aliases.items;

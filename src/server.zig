@@ -14,6 +14,7 @@ const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("netinet/in.h");
     @cInclude("netinet/tcp.h");
+    @cInclude("poll.h");
     @cInclude("signal.h");
     @cInclude("sys/socket.h");
     @cInclude("sys/stat.h");
@@ -41,6 +42,7 @@ pub const ServeConfig = struct {
     cors_origin: ?[]const u8 = null,
     io_timeout_sec: u32 = 30,
     max_body_bytes: usize = 16 * 1024 * 1024,
+    max_batch_slots: u32 = 1,
 };
 
 /// Wrapping allocator that cryptographically zeroes all freed or shrunk memory
@@ -323,6 +325,12 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int, max_req_bytes: usize
     const q_pos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
     const path_s = raw_target[0..q_pos];
 
+    // Copy method and path before any further buf.appendSlice calls that may reallocate buf.items.
+    const method_owned = try allocator.dupe(u8, method_s);
+    errdefer allocator.free(method_owned);
+    const path_owned = try allocator.dupe(u8, path_s);
+    errdefer allocator.free(path_owned);
+
     var content_len: ?usize = null;
     var is_chunked = false;
     if (first_crlf + 2 < hdr_bytes.len) {
@@ -349,10 +357,9 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int, max_req_bytes: usize
             if (buf.items.len > max_req_bytes) return error.RequestTooLarge;
         }
         const decoded = try decodeChunked(allocator, buf.items[h_end..]);
-        errdefer allocator.free(decoded);
         return HttpRequest{
-            .method = try allocator.dupe(u8, method_s),
-            .path = try allocator.dupe(u8, path_s),
+            .method = method_owned,
+            .path = path_owned,
             .body = decoded,
         };
     } else {
@@ -365,8 +372,8 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int, max_req_bytes: usize
             if (buf.items.len > max_req_bytes + h_end) return error.RequestTooLarge;
         }
         return HttpRequest{
-            .method = try allocator.dupe(u8, method_s),
-            .path = try allocator.dupe(u8, path_s),
+            .method = method_owned,
+            .path = path_owned,
             .body = try allocator.dupe(u8, buf.items[h_end .. h_end + want]),
         };
     }
@@ -1258,7 +1265,6 @@ fn handleChatCompletions(st: *ServerState, req_alloc: std.mem.Allocator, fd: c_i
     var full_content: std.ArrayList(u8) = .empty;
     defer full_content.deinit(allocator);
 
-    const EmittedTc = struct { id: []u8, name: []u8, args: []u8 };
     var full_tcs: std.ArrayList(EmittedTc) = .empty;
     defer {
         for (full_tcs.items) |tc| {
@@ -2086,7 +2092,1072 @@ fn sendOllamaModelsResponse(st: *const ServerState, fd: c_int, is_ps: bool) void
     sendHttpResponse(fd, "200 OK", "application/json", out.items, st.cfg.cors_origin);
 }
 
-pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
+const EmittedTc = struct { id: []u8, name: []u8, args: []u8 };
+
+fn jobCandDelta(s_cfg: sampler.SampleConfig) f32 {
+    if (s_cfg.isGreedy() or s_cfg.hasPenalties()) return 0.0;
+    return if (s_cfg.temperature <= 1.0) 14.0 else @ceil(14.0 * s_cfg.temperature);
+}
+
+fn configureClientSocket(fd: c_int, io_timeout_sec: u32) void {
+    var nodelay: c_int = 1;
+    _ = c.setsockopt(fd, c.IPPROTO_TCP, c.TCP_NODELAY, &nodelay, @sizeOf(c_int));
+    if (io_timeout_sec > 0) {
+        const tv = c.struct_timeval{ .tv_sec = @intCast(io_timeout_sec), .tv_usec = 0 };
+        _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
+        _ = c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
+    }
+}
+
+/// Handles non-generation HTTP routes (OPTIONS, GET /health, /api/tags, /api/ps, /v1/models, etc.).
+/// Returns true if the request was handled (caller closes fd), or false if it is a generation POST.
+fn handleNonGenRoute(st: *const ServerState, req_alloc: std.mem.Allocator, client_fd: c_int, req: *const HttpRequest) ?ApiMode {
+    const cfg = st.cfg;
+    if (std.mem.eql(u8, req.method, "OPTIONS")) {
+        sendHttpResponse(client_fd, "204 No Content", "text/plain", "", cfg.cors_origin);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/")) {
+        sendHttpResponse(client_fd, "200 OK", "text/plain", "Ollama is running", cfg.cors_origin);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
+        sendHttpResponse(client_fd, "200 OK", "application/json", "{\"status\":\"ok\"}", cfg.cors_origin);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/version")) {
+        sendHttpResponse(client_fd, "200 OK", "application/json", "{\"version\":\"0.5.0-nanovk\"}", cfg.cors_origin);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/tags")) {
+        sendOllamaModelsResponse(st, client_fd, false);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/ps")) {
+        sendOllamaModelsResponse(st, client_fd, true);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
+        var mbuf: std.ArrayList(u8) = .empty;
+        defer mbuf.deinit(req_alloc);
+        var ts_b: [64]u8 = undefined;
+        const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{st.started_at}) catch "0";
+        mbuf.appendSlice(req_alloc, "{\"object\":\"list\",\"data\":[{\"id\":") catch return null;
+        chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_name) catch return null;
+        mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch return null;
+        mbuf.appendSlice(req_alloc, ts_s) catch return null;
+        mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch return null;
+        for (cfg.model_aliases) |alias| {
+            if (std.mem.eql(u8, alias, cfg.model_name)) continue;
+            mbuf.appendSlice(req_alloc, ",{\"id\":") catch return null;
+            chat_mod.appendJsonString(&mbuf, req_alloc, alias) catch return null;
+            mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch return null;
+            mbuf.appendSlice(req_alloc, ts_s) catch return null;
+            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch return null;
+        }
+        mbuf.appendSlice(req_alloc, ",{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch return null;
+        mbuf.appendSlice(req_alloc, ts_s) catch return null;
+        mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"},{\"id\":") catch return null;
+        chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_dir) catch return null;
+        mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch return null;
+        mbuf.appendSlice(req_alloc, ts_s) catch return null;
+        mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}]}") catch return null;
+        sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items, cfg.cors_origin);
+        return null;
+    } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
+        return .openai_chat;
+    } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
+        return .openai_completions;
+    } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/chat")) {
+        return .ollama_chat;
+    } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/generate")) {
+        return .ollama_generate;
+    } else {
+        sendJsonError(client_fd, req_alloc, "404 Not Found", "Unknown endpoint", cfg.cors_origin);
+        return null;
+    }
+}
+
+const BatchJob = struct {
+    slot: u32,
+    fd: c_int,
+    mode: ApiMode,
+    stream: bool,
+    include_usage: bool,
+    want_json_format: bool,
+    is_raw_completions: bool,
+    model_name: []u8,
+    cmpl_id_buf: [48]u8 = undefined,
+    cmpl_id_len: usize = 0,
+    created: i64,
+    max_tokens: u32,
+    prompt_tokens: usize,
+    s_cfg: sampler.SampleConfig,
+    rng: std.Random.Xoshiro256,
+    stop_strs: std.ArrayList([]u8) = .empty,
+    seen_counts: std.AutoHashMapUnmanaged(u32, u32) = .{},
+    full_reasoning: std.ArrayList(u8) = .empty,
+    full_content: std.ArrayList(u8) = .empty,
+    full_tcs: std.ArrayList(EmittedTc) = .empty,
+    // Retained only when request included `tools` (Qwen4StreamParser references tools_val)
+    tools_body_owned: ?[]u8 = null,
+    tools_parsed_owned: ?std.json.Parsed(std.json.Value) = null,
+    parser: chat_mod.Qwen4StreamParser,
+    sse_writer: ?SseWriter = null,
+    cur_tok: u32 = 0,
+    completion_tokens: u32 = 0,
+    stopped: bool = false,
+    finish_reason: []const u8 = "length",
+    tc_seq: usize = 0,
+    prefill_ns: u64 = 0,
+    gen_t0: u64 = 0,
+    req_id: u64 = 0,
+
+    fn cmplId(self: *const BatchJob) []const u8 {
+        return self.cmpl_id_buf[0..self.cmpl_id_len];
+    }
+
+    fn deinit(self: *BatchJob, allocator: std.mem.Allocator) void {
+        if (self.sse_writer) |*sw| sw.deinit();
+        self.parser.deinit();
+        if (self.tools_parsed_owned) |*tp| tp.deinit();
+        if (self.tools_body_owned) |tb| allocator.free(tb);
+        for (self.full_tcs.items) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.args);
+        }
+        self.full_tcs.deinit(allocator);
+        self.full_content.deinit(allocator);
+        self.full_reasoning.deinit(allocator);
+        self.seen_counts.deinit(allocator);
+        for (self.stop_strs.items) |s| allocator.free(s);
+        self.stop_strs.deinit(allocator);
+        allocator.free(self.model_name);
+    }
+
+    fn emitOneToken(self: *BatchJob, allocator: std.mem.Allocator, tok: *const tok_mod.Tokenizer, tok_id: u32) void {
+        const sw_ptr: ?*SseWriter = if (self.sse_writer) |*sw| sw else null;
+        self.completion_tokens += 1;
+        if (self.s_cfg.hasPenalties()) {
+            if (self.seen_counts.getOrPut(allocator, tok_id)) |gop| {
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+            } else |_| {}
+        }
+        if (self.is_raw_completions) {
+            if (tok_id == tok_mod.TOK_IM_END or tok_id == tok_mod.TOK_ENDOFTEXT) {
+                self.stopped = true;
+                self.finish_reason = "stop";
+                return;
+            }
+            const piece = tok.tokenBytes(tok_id);
+            self.full_content.appendSlice(allocator, piece) catch {
+                self.stopped = true;
+                return;
+            };
+            if (sw_ptr) |sw| {
+                sw.appendDelta(null, piece, null, null) catch {
+                    self.stopped = true;
+                    return;
+                };
+                sw.flush() catch {
+                    self.stopped = true;
+                    return;
+                };
+            }
+            return;
+        }
+
+        const ev = self.parser.feed(tok_id) catch {
+            self.stopped = true;
+            return;
+        };
+        switch (ev) {
+            .none => {},
+            .stop_eos => {
+                self.stopped = true;
+                self.finish_reason = if (self.parser.emitted_tool_calls > 0) "tool_calls" else "stop";
+            },
+            .reasoning_delta => |txt| {
+                self.full_reasoning.appendSlice(allocator, txt) catch {
+                    self.stopped = true;
+                    return;
+                };
+                if (sw_ptr) |sw| {
+                    sw.appendDelta(txt, null, null, null) catch {
+                        self.stopped = true;
+                        return;
+                    };
+                }
+            },
+            .content_delta => |txt| {
+                self.full_content.appendSlice(allocator, txt) catch {
+                    self.stopped = true;
+                    return;
+                };
+                for (self.stop_strs.items) |ss| {
+                    if (std.mem.endsWith(u8, self.full_content.items, ss)) {
+                        self.stopped = true;
+                        self.finish_reason = "stop";
+                        return;
+                    }
+                }
+                if (sw_ptr) |sw| {
+                    sw.appendDelta(null, txt, null, null) catch {
+                        self.stopped = true;
+                        return;
+                    };
+                }
+            },
+            .tool_call => |tc_const| {
+                var tc = tc_const;
+                defer tc.deinit(allocator);
+                const idx = self.tc_seq;
+                self.tc_seq += 1;
+                var cid_buf: [48]u8 = undefined;
+                const cid = std.fmt.bufPrint(&cid_buf, "call_{x}_{d}", .{ @as(u32, @truncate(nowNs())), idx }) catch "call_0";
+                if (sw_ptr) |sw| {
+                    sw.appendDelta(null, null, .{
+                        .idx = idx,
+                        .id = cid,
+                        .name = tc.name,
+                        .args = tc.arguments_json,
+                    }, null) catch {
+                        self.stopped = true;
+                        return;
+                    };
+                } else {
+                    const id_d = allocator.dupe(u8, cid) catch {
+                        self.stopped = true;
+                        return;
+                    };
+                    const nm_d = allocator.dupe(u8, tc.name) catch {
+                        allocator.free(id_d);
+                        self.stopped = true;
+                        return;
+                    };
+                    const ar_d = allocator.dupe(u8, tc.arguments_json) catch {
+                        allocator.free(id_d);
+                        allocator.free(nm_d);
+                        self.stopped = true;
+                        return;
+                    };
+                    self.full_tcs.append(allocator, .{ .id = id_d, .name = nm_d, .args = ar_d }) catch {
+                        allocator.free(id_d);
+                        allocator.free(nm_d);
+                        allocator.free(ar_d);
+                        self.stopped = true;
+                        return;
+                    };
+                }
+            },
+        }
+        if (sw_ptr) |sw| {
+            sw.flush() catch {
+                self.stopped = true;
+            };
+        }
+    }
+};
+
+fn finishBatchJob(st: *ServerState, req_alloc: std.mem.Allocator, job: *BatchJob) void {
+    const cors = st.cfg.cors_origin;
+    const is_ollama = job.mode.isOllama();
+    const gen_ns = nowNs() - job.gen_t0;
+    const gen_ms = @as(f64, @floatFromInt(gen_ns)) / 1e6;
+    const prefill_ms = @as(f64, @floatFromInt(job.prefill_ns)) / 1e6;
+    const gen_tok_s = if (gen_ms > 0.0 and job.completion_tokens > 0)
+        @as(f64, @floatFromInt(job.completion_tokens)) / (gen_ms / 1000.0)
+    else
+        0.0;
+
+    if (job.stream) {
+        const sw_ptr: ?*SseWriter = if (job.sse_writer) |*sw| sw else null;
+        if (is_ollama) {
+            if (sw_ptr) |sw| sw.flush() catch {};
+            var done_buf: std.ArrayList(u8) = .empty;
+            defer done_buf.deinit(req_alloc);
+            var ts_b: [32]u8 = undefined;
+            const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+            done_buf.appendSlice(req_alloc, "{\"model\":") catch {};
+            chat_mod.appendJsonString(&done_buf, req_alloc, job.model_name) catch {};
+            done_buf.appendSlice(req_alloc, ",\"created_at\":\"") catch {};
+            done_buf.appendSlice(req_alloc, ts_str) catch {};
+            if (job.mode == .ollama_generate) {
+                done_buf.appendSlice(req_alloc, "\",\"response\":\"\"") catch {};
+            } else {
+                done_buf.appendSlice(req_alloc, "\",\"message\":{\"role\":\"assistant\",\"content\":\"\"}") catch {};
+            }
+            var tb: [320]u8 = undefined;
+            const tail_s = std.fmt.bufPrint(
+                &tb,
+                ",\"done\":true,\"done_reason\":\"{s}\",\"total_duration\":{d},\"load_duration\":0,\"prompt_eval_count\":{d},\"prompt_eval_duration\":{d},\"eval_count\":{d},\"eval_duration\":{d}}}\n",
+                .{ job.finish_reason, job.prefill_ns + gen_ns, job.prompt_tokens, job.prefill_ns, job.completion_tokens, gen_ns },
+            ) catch "";
+            done_buf.appendSlice(req_alloc, tail_s) catch {};
+            writeAll(job.fd, done_buf.items) catch {};
+        } else {
+            if (sw_ptr) |sw| {
+                sw.appendDelta(null, null, null, job.finish_reason) catch {};
+                sw.flush() catch {};
+            }
+            if (job.include_usage) {
+                writeSseUsageChunk(job.fd, req_alloc, job.cmplId(), job.created, job.model_name, job.prompt_tokens, job.completion_tokens, 0, false) catch {};
+            }
+            writeAll(job.fd, "data: [DONE]\n\n") catch {};
+        }
+    } else {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(req_alloc);
+        const content_slice: []const u8 = if (job.want_json_format) cleanJsonContent(job.full_content.items) else job.full_content.items;
+
+        if (is_ollama) {
+            var ts_b: [32]u8 = undefined;
+            const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+            var ok = true;
+            out.appendSlice(req_alloc, "{\"model\":") catch {
+                ok = false;
+            };
+            if (ok) chat_mod.appendJsonString(&out, req_alloc, job.model_name) catch {
+                ok = false;
+            };
+            if (ok) out.appendSlice(req_alloc, ",\"created_at\":\"") catch {
+                ok = false;
+            };
+            if (ok) out.appendSlice(req_alloc, ts_str) catch {
+                ok = false;
+            };
+            if (ok and job.mode == .ollama_generate) {
+                out.appendSlice(req_alloc, "\",\"response\":") catch {
+                    ok = false;
+                };
+                if (ok) chat_mod.appendJsonString(&out, req_alloc, content_slice) catch {
+                    ok = false;
+                };
+                if (ok and job.full_reasoning.items.len > 0) {
+                    out.appendSlice(req_alloc, ",\"thinking\":") catch {
+                        ok = false;
+                    };
+                    if (ok) chat_mod.appendJsonString(&out, req_alloc, job.full_reasoning.items) catch {
+                        ok = false;
+                    };
+                }
+            } else if (ok) {
+                out.appendSlice(req_alloc, "\",\"message\":{\"role\":\"assistant\",\"content\":") catch {
+                    ok = false;
+                };
+                if (ok) chat_mod.appendJsonString(&out, req_alloc, content_slice) catch {
+                    ok = false;
+                };
+                if (ok and job.full_reasoning.items.len > 0) {
+                    out.appendSlice(req_alloc, ",\"thinking\":") catch {
+                        ok = false;
+                    };
+                    if (ok) chat_mod.appendJsonString(&out, req_alloc, job.full_reasoning.items) catch {
+                        ok = false;
+                    };
+                }
+                if (ok and job.full_tcs.items.len > 0) {
+                    out.appendSlice(req_alloc, ",\"tool_calls\":[") catch {
+                        ok = false;
+                    };
+                    for (job.full_tcs.items, 0..) |tc, ti| {
+                        if (!ok) break;
+                        if (ti > 0) out.append(req_alloc, ',') catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, "{\"function\":{\"name\":") catch {
+                            ok = false;
+                            break;
+                        };
+                        chat_mod.appendJsonString(&out, req_alloc, tc.name) catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, ",\"arguments\":") catch {
+                            ok = false;
+                            break;
+                        };
+                        const trimmed = std.mem.trim(u8, tc.args, " \t\r\n");
+                        if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+                            out.appendSlice(req_alloc, trimmed) catch {
+                                ok = false;
+                                break;
+                            };
+                        } else {
+                            out.appendSlice(req_alloc, "{}") catch {
+                                ok = false;
+                                break;
+                            };
+                        }
+                        out.appendSlice(req_alloc, "}}") catch {
+                            ok = false;
+                            break;
+                        };
+                    }
+                    if (ok) out.append(req_alloc, ']') catch {
+                        ok = false;
+                    };
+                }
+                if (ok) out.append(req_alloc, '}') catch {
+                    ok = false;
+                };
+            }
+            if (ok) {
+                var tb: [320]u8 = undefined;
+                const tail = std.fmt.bufPrint(
+                    &tb,
+                    ",\"done\":true,\"done_reason\":\"{s}\",\"total_duration\":{d},\"load_duration\":0,\"prompt_eval_count\":{d},\"prompt_eval_duration\":{d},\"eval_count\":{d},\"eval_duration\":{d}}}",
+                    .{ job.finish_reason, job.prefill_ns + gen_ns, job.prompt_tokens, job.prefill_ns, job.completion_tokens, gen_ns },
+                ) catch "";
+                out.appendSlice(req_alloc, tail) catch {
+                    ok = false;
+                };
+            }
+            if (ok) sendHttpResponse(job.fd, "200 OK", "application/json", out.items, cors);
+        } else {
+            var ok = true;
+            out.appendSlice(req_alloc, "{\"id\":") catch {
+                ok = false;
+            };
+            if (ok) chat_mod.appendJsonString(&out, req_alloc, job.cmplId()) catch {
+                ok = false;
+            };
+            var b: [256]u8 = undefined;
+            const obj_str = if (job.is_raw_completions) "text_completion" else "chat.completion";
+            const mid = std.fmt.bufPrint(&b, ",\"object\":\"{s}\",\"created\":{d},\"model\":", .{ obj_str, job.created }) catch "";
+            if (ok) out.appendSlice(req_alloc, mid) catch {
+                ok = false;
+            };
+            if (ok) chat_mod.appendJsonString(&out, req_alloc, job.model_name) catch {
+                ok = false;
+            };
+            if (ok) out.appendSlice(req_alloc, ",\"system_fingerprint\":\"nanovk\",\"choices\":[{\"index\":0,") catch {
+                ok = false;
+            };
+            if (ok and job.is_raw_completions) {
+                out.appendSlice(req_alloc, "\"text\":") catch {
+                    ok = false;
+                };
+                if (ok) chat_mod.appendJsonString(&out, req_alloc, content_slice) catch {
+                    ok = false;
+                };
+                if (ok) out.appendSlice(req_alloc, ",\"finish_reason\":") catch {
+                    ok = false;
+                };
+                if (ok) chat_mod.appendJsonString(&out, req_alloc, job.finish_reason) catch {
+                    ok = false;
+                };
+            } else if (ok) {
+                out.appendSlice(req_alloc, "\"message\":{\"role\":\"assistant\",\"content\":") catch {
+                    ok = false;
+                };
+                if (ok) {
+                    if (content_slice.len == 0 and job.full_tcs.items.len > 0) {
+                        out.appendSlice(req_alloc, "null") catch {
+                            ok = false;
+                        };
+                    } else {
+                        chat_mod.appendJsonString(&out, req_alloc, content_slice) catch {
+                            ok = false;
+                        };
+                    }
+                }
+                if (ok and job.full_reasoning.items.len > 0) {
+                    out.appendSlice(req_alloc, ",\"reasoning_content\":") catch {
+                        ok = false;
+                    };
+                    if (ok) chat_mod.appendJsonString(&out, req_alloc, job.full_reasoning.items) catch {
+                        ok = false;
+                    };
+                }
+                if (ok and job.full_tcs.items.len > 0) {
+                    out.appendSlice(req_alloc, ",\"tool_calls\":[") catch {
+                        ok = false;
+                    };
+                    for (job.full_tcs.items, 0..) |tc, ti| {
+                        if (!ok) break;
+                        if (ti > 0) out.append(req_alloc, ',') catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, "{\"id\":") catch {
+                            ok = false;
+                            break;
+                        };
+                        chat_mod.appendJsonString(&out, req_alloc, tc.id) catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, ",\"type\":\"function\",\"function\":{\"name\":") catch {
+                            ok = false;
+                            break;
+                        };
+                        chat_mod.appendJsonString(&out, req_alloc, tc.name) catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, ",\"arguments\":") catch {
+                            ok = false;
+                            break;
+                        };
+                        chat_mod.appendJsonString(&out, req_alloc, tc.args) catch {
+                            ok = false;
+                            break;
+                        };
+                        out.appendSlice(req_alloc, "}}") catch {
+                            ok = false;
+                            break;
+                        };
+                    }
+                    if (ok) out.append(req_alloc, ']') catch {
+                        ok = false;
+                    };
+                }
+                if (ok) out.appendSlice(req_alloc, "},\"finish_reason\":") catch {
+                    ok = false;
+                };
+                if (ok) chat_mod.appendJsonString(&out, req_alloc, job.finish_reason) catch {
+                    ok = false;
+                };
+            }
+            if (ok) {
+                const tail = std.fmt.bufPrint(
+                    &b,
+                    "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                    .{ job.prompt_tokens, job.completion_tokens, job.prompt_tokens + job.completion_tokens },
+                ) catch "";
+                out.appendSlice(req_alloc, tail) catch {
+                    ok = false;
+                };
+            }
+            if (ok) sendHttpResponse(job.fd, "200 OK", "application/json", out.items, cors);
+        }
+    }
+
+    std.debug.print("[req #{d} slot={d}] prompt={d} prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s) | finish={s}\n", .{
+        job.req_id,
+        job.slot,
+        job.prompt_tokens,
+        prefill_ms,
+        job.completion_tokens,
+        gen_tok_s,
+        job.finish_reason,
+    });
+
+    _ = c.close(job.fd);
+    st.model.scrubSlot(job.slot);
+    if (job.req_id == 1) _ = st.model.syncHotExperts();
+    job.deinit(req_alloc);
+    req_alloc.destroy(job);
+}
+
+/// Admits a generation HTTP request into isolated VRAM `slot`, runs chunked prefill, and emits token 0.
+/// Returns the active `*BatchJob` if more decode steps are needed, or `null` if finished/errored (fd already closed).
+fn admitBatchJob(
+    st: *ServerState,
+    req_alloc: std.mem.Allocator,
+    fd: c_int,
+    body_in: []u8,
+    mode: ApiMode,
+    slot: u32,
+) ?*BatchJob {
+    const cors = st.cfg.cors_origin;
+    const is_ollama = mode.isOllama();
+    var body_owned: ?[]u8 = body_in;
+    defer if (body_owned) |b| req_alloc.free(b);
+
+    var parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, req_alloc, body_owned.?, .{}) catch {
+        sendJsonError(fd, req_alloc, "400 Bad Request", "Invalid JSON request body", cors);
+        _ = c.close(fd);
+        return null;
+    };
+    defer if (parsed_opt) |*p| p.deinit();
+
+    if (parsed_opt.?.value != .object) {
+        sendJsonError(fd, req_alloc, "400 Bad Request", "Request body must be a JSON object", cors);
+        _ = c.close(fd);
+        return null;
+    }
+    const obj = parsed_opt.?.value.object;
+    const model_name_ref = getOptString(obj, "model") orelse st.cfg.model_name;
+
+    // Handle Ollama keep_alive/unload no-op requests immediately
+    if (is_ollama and obj.get("prompt") == null and obj.get("messages") == null) {
+        var ts_b: [32]u8 = undefined;
+        const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(req_alloc);
+        resp.appendSlice(req_alloc, "{\"model\":") catch {
+            _ = c.close(fd);
+            return null;
+        };
+        chat_mod.appendJsonString(&resp, req_alloc, model_name_ref) catch {
+            _ = c.close(fd);
+            return null;
+        };
+        resp.appendSlice(req_alloc, ",\"created_at\":\"") catch {
+            _ = c.close(fd);
+            return null;
+        };
+        resp.appendSlice(req_alloc, ts_str) catch {
+            _ = c.close(fd);
+            return null;
+        };
+        if (mode == .ollama_chat) {
+            resp.appendSlice(req_alloc, "\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"unload\"}") catch {
+                _ = c.close(fd);
+                return null;
+            };
+        } else {
+            resp.appendSlice(req_alloc, "\",\"response\":\"\",\"done\":true,\"done_reason\":\"unload\"}") catch {
+                _ = c.close(fd);
+                return null;
+            };
+        }
+        sendHttpResponse(fd, "200 OK", "application/json", resp.items, cors);
+        _ = c.close(fd);
+        return null;
+    }
+
+    const stream = getOptBool(obj, "stream") orelse is_ollama;
+    var include_usage = false;
+    if (obj.get("stream_options")) |so| {
+        if (so == .object) include_usage = getOptBool(so.object, "include_usage") orelse false;
+    }
+    const opts_map: ?std.json.ObjectMap = if (obj.get("options")) |ov| (if (ov == .object) ov.object else null) else null;
+
+    var max_tokens: u32 = st.cfg.default_max_tokens;
+    if (opts_map) |om| {
+        if (om.get("num_predict")) |np| {
+            if (np == .integer and np.integer > 0) {
+                max_tokens = @intCast(@min(np.integer, std.math.maxInt(u32)));
+            }
+        }
+    }
+    if (getOptU32(obj, "max_completion_tokens")) |mt| {
+        max_tokens = mt;
+    } else if (getOptU32(obj, "max_tokens")) |mt| {
+        max_tokens = mt;
+    }
+
+    const s_cfg = sampler.SampleConfig{
+        .temperature = (if (opts_map) |om| getOptFloat(om, "temperature") else null) orelse getOptFloat(obj, "temperature") orelse st.cfg.default_temp,
+        .top_p = (if (opts_map) |om| getOptFloat(om, "top_p") else null) orelse getOptFloat(obj, "top_p") orelse st.cfg.default_top_p,
+        .top_k = (if (opts_map) |om| getOptU32(om, "top_k") else null) orelse getOptU32(obj, "top_k") orelse st.cfg.default_top_k,
+        .min_p = (if (opts_map) |om| getOptFloat(om, "min_p") else null) orelse getOptFloat(obj, "min_p") orelse 0.0,
+        .repetition_penalty = (if (opts_map) |om| getOptFloat(om, "repeat_penalty") else null) orelse getOptFloat(obj, "repetition_penalty") orelse 1.0,
+        .presence_penalty = (if (opts_map) |om| getOptFloat(om, "presence_penalty") else null) orelse getOptFloat(obj, "presence_penalty") orelse 0.0,
+        .frequency_penalty = (if (opts_map) |om| getOptFloat(om, "frequency_penalty") else null) orelse getOptFloat(obj, "frequency_penalty") orelse 0.0,
+    };
+    const seed_val: u64 = (if (opts_map) |om| getOptU64(om, "seed") else null) orelse getOptU64(obj, "seed") orelse nowNs();
+
+    var want_json_format = false;
+    if (obj.get("format")) |fv| {
+        if (fv == .string and std.ascii.eqlIgnoreCase(fv.string, "json")) {
+            want_json_format = true;
+        } else if (fv == .object) {
+            want_json_format = true;
+        }
+    }
+
+    var prompt_ids: []u32 = &.{};
+    var starts_in_reasoning = false;
+    const tools_val = obj.get("tools");
+    const is_raw_completions: bool = (mode == .openai_completions) or (mode == .ollama_generate and (getOptBool(obj, "raw") orelse false));
+
+    var enable_thinking: ?bool = getOptBool(obj, "enable_thinking");
+    var reasoning_effort: ?[]const u8 = getOptString(obj, "reasoning_effort");
+    var preserve_thinking: bool = true;
+    if (obj.get("think")) |tv| {
+        if (tv == .bool) {
+            enable_thinking = tv.bool;
+        } else if (tv == .string) {
+            reasoning_effort = tv.string;
+        }
+    }
+    if (obj.get("chat_template_kwargs")) |ctk| {
+        if (ctk == .object) {
+            if (getOptBool(ctk.object, "enable_thinking")) |b| enable_thinking = b;
+            if (getOptString(ctk.object, "reasoning_effort")) |s| reasoning_effort = s;
+            if (getOptBool(ctk.object, "preserve_thinking")) |b| preserve_thinking = b;
+        }
+    }
+
+    if (is_raw_completions) {
+        const pv = obj.get("prompt") orelse {
+            sendJsonError(fd, req_alloc, "400 Bad Request", "Missing 'prompt'", cors);
+            _ = c.close(fd);
+            return null;
+        };
+        if (pv == .string) {
+            prompt_ids = st.tok.encode(req_alloc, pv.string, true) catch {
+                sendJsonError(fd, req_alloc, "500 Internal Server Error", "Tokenization failed", cors);
+                _ = c.close(fd);
+                return null;
+            };
+        } else if (pv == .array) {
+            var list: std.ArrayList(u32) = .empty;
+            defer list.deinit(req_alloc);
+            for (pv.array.items) |it| {
+                if (it == .integer and it.integer >= 0) {
+                    list.append(req_alloc, @intCast(it.integer)) catch {};
+                }
+            }
+            prompt_ids = list.toOwnedSlice(req_alloc) catch {
+                _ = c.close(fd);
+                return null;
+            };
+        } else {
+            sendJsonError(fd, req_alloc, "400 Bad Request", "Invalid 'prompt' type", cors);
+            _ = c.close(fd);
+            return null;
+        }
+    } else if (mode == .ollama_generate) {
+        const pv = getOptString(obj, "prompt") orelse {
+            sendJsonError(fd, req_alloc, "400 Bad Request", "Missing 'prompt'", cors);
+            _ = c.close(fd);
+            return null;
+        };
+        var synth_arr = std.json.Array.init(req_alloc);
+        defer synth_arr.deinit();
+        var sys_obj: std.json.ObjectMap = .empty;
+        defer sys_obj.deinit(req_alloc);
+        if (getOptString(obj, "system")) |sys_str| {
+            if (sys_str.len > 0) {
+                sys_obj.put(req_alloc, "role", .{ .string = "system" }) catch {
+                    _ = c.close(fd);
+                    return null;
+                };
+                sys_obj.put(req_alloc, "content", .{ .string = sys_str }) catch {
+                    _ = c.close(fd);
+                    return null;
+                };
+                synth_arr.append(.{ .object = sys_obj }) catch {
+                    _ = c.close(fd);
+                    return null;
+                };
+            }
+        }
+        var usr_obj: std.json.ObjectMap = .empty;
+        defer usr_obj.deinit(req_alloc);
+        usr_obj.put(req_alloc, "role", .{ .string = "user" }) catch {
+            _ = c.close(fd);
+            return null;
+        };
+        usr_obj.put(req_alloc, "content", .{ .string = pv }) catch {
+            _ = c.close(fd);
+            return null;
+        };
+        synth_arr.append(.{ .object = usr_obj }) catch {
+            _ = c.close(fd);
+            return null;
+        };
+
+        const rendered = chat_mod.renderChatPrompt(
+            req_alloc,
+            &st.tok,
+            .{ .array = synth_arr },
+            null,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+            true,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Chat template error: {s}", .{@errorName(err)}) catch "Invalid generate prompt";
+            sendJsonError(fd, req_alloc, "400 Bad Request", emsg, cors);
+            _ = c.close(fd);
+            return null;
+        };
+        prompt_ids = rendered.ids;
+        starts_in_reasoning = rendered.starts_in_reasoning;
+    } else {
+        const msgs_val = obj.get("messages") orelse {
+            sendJsonError(fd, req_alloc, "400 Bad Request", "Missing 'messages'", cors);
+            _ = c.close(fd);
+            return null;
+        };
+        const rendered = chat_mod.renderChatPrompt(
+            req_alloc,
+            &st.tok,
+            msgs_val,
+            tools_val,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+            true,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Chat template error: {s}", .{@errorName(err)}) catch "Invalid chat messages";
+            sendJsonError(fd, req_alloc, "400 Bad Request", emsg, cors);
+            _ = c.close(fd);
+            return null;
+        };
+        prompt_ids = rendered.ids;
+        starts_in_reasoning = rendered.starts_in_reasoning;
+    }
+    defer req_alloc.free(prompt_ids);
+
+    if (prompt_ids.len == 0) {
+        sendJsonError(fd, req_alloc, "400 Bad Request", "Empty prompt", cors);
+        _ = c.close(fd);
+        return null;
+    }
+    if (prompt_ids.len + 4 >= st.model.max_ctx) {
+        sendJsonError(fd, req_alloc, "400 Bad Request", "Prompt exceeds max_ctx", cors);
+        _ = c.close(fd);
+        return null;
+    }
+
+    const job = req_alloc.create(BatchJob) catch {
+        sendJsonError(fd, req_alloc, "500 Internal Server Error", "Out of memory", cors);
+        _ = c.close(fd);
+        return null;
+    };
+    const model_name_dup = req_alloc.dupe(u8, model_name_ref) catch {
+        req_alloc.destroy(job);
+        _ = c.close(fd);
+        return null;
+    };
+
+    st.req_counter += 1;
+    const created = unixSec();
+    job.* = .{
+        .slot = slot,
+        .fd = fd,
+        .mode = mode,
+        .stream = stream,
+        .include_usage = include_usage,
+        .want_json_format = want_json_format,
+        .is_raw_completions = is_raw_completions,
+        .model_name = model_name_dup,
+        .created = created,
+        .max_tokens = max_tokens,
+        .prompt_tokens = prompt_ids.len,
+        .s_cfg = s_cfg,
+        .rng = std.Random.Xoshiro256.init(seed_val),
+        .parser = chat_mod.Qwen4StreamParser.init(req_alloc, &st.tok, if (is_raw_completions) null else tools_val, starts_in_reasoning),
+        .req_id = st.req_counter,
+    };
+    const cid_slice = std.fmt.bufPrint(&job.cmpl_id_buf, "chatcmpl-nano-{d}-{x}", .{ st.req_counter, @as(u32, @truncate(nowNs())) }) catch "chatcmpl-nano";
+    job.cmpl_id_len = cid_slice.len;
+
+    // Duplicate stop strings so parsed request can be freed/zeroed immediately unless tools are active
+    const stop_sources = [_]?std.json.Value{
+        obj.get("stop"),
+        if (opts_map) |om| om.get("stop") else null,
+    };
+    for (stop_sources) |sv_opt| {
+        if (sv_opt) |sv| {
+            if (sv == .string and sv.string.len > 0) {
+                if (req_alloc.dupe(u8, sv.string)) |ds| {
+                    job.stop_strs.append(req_alloc, ds) catch req_alloc.free(ds);
+                } else |_| {}
+            } else if (sv == .array) {
+                for (sv.array.items) |it| {
+                    if (it == .string and it.string.len > 0) {
+                        if (req_alloc.dupe(u8, it.string)) |ds| {
+                            job.stop_strs.append(req_alloc, ds) catch req_alloc.free(ds);
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is_raw_completions and tools_val != null) {
+        // Transfer ownership of parsed JSON + body into job until completion (then ZeroingAllocator wipes it)
+        job.tools_body_owned = body_owned;
+        body_owned = null;
+        job.tools_parsed_owned = parsed_opt;
+        parsed_opt = null;
+    }
+
+    if (s_cfg.hasPenalties()) {
+        for (prompt_ids) |tid| {
+            const gop = job.seen_counts.getOrPut(req_alloc, tid) catch break;
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+    }
+
+    if (stream) {
+        const hdr_ok: bool = blk: {
+            if (is_ollama) {
+                sendNdjsonHeaders(fd, cors) catch break :blk false;
+            } else {
+                sendSseHeaders(fd, cors) catch break :blk false;
+            }
+            break :blk true;
+        };
+        if (!hdr_ok) {
+            _ = c.close(fd);
+            job.deinit(req_alloc);
+            req_alloc.destroy(job);
+            return null;
+        }
+        job.sse_writer = SseWriter.init(req_alloc, fd, mode, job.cmplId(), created, job.model_name) catch {
+            _ = c.close(fd);
+            job.deinit(req_alloc);
+            req_alloc.destroy(job);
+            return null;
+        };
+    }
+
+    // Prefill directly into isolated VRAM `slot` (does not disturb any other active slot!)
+    st.model.setCandDelta(jobCandDelta(s_cfg));
+    const ane_ptr: ?*const qwen4_ane.AneSharedExpertBank = if (st.ane_bank) |*b| b else null;
+    const t_pre0 = nowNs();
+    const pre_res = st.model.prefillSlotFull(slot, prompt_ids, ane_ptr) catch |err| {
+        std.debug.print("[req #{d} slot={d}] prefill error: {s}\n", .{ job.req_id, slot, @errorName(err) });
+        _ = c.close(fd);
+        st.model.scrubSlot(slot);
+        job.deinit(req_alloc);
+        req_alloc.destroy(job);
+        return null;
+    };
+    job.prefill_ns = nowNs() - t_pre0;
+    job.gen_t0 = nowNs();
+
+    job.cur_tok = if (s_cfg.isGreedy())
+        pre_res.next_tok
+    else blk: {
+        const l_slot = if (pre_res.logits_from_prefill_buf) 0 else (pre_res.last_chunk_len - 1);
+        const d0 = buildDistFromModel(&st.model, l_slot, pre_res.logits_from_prefill_buf, s_cfg, &job.seen_counts);
+        break :blk d0.sample(&job.rng);
+    };
+
+    if (job.max_tokens > 0) {
+        job.emitOneToken(req_alloc, &st.tok, job.cur_tok);
+    } else {
+        job.stopped = true;
+    }
+
+    if (job.stopped or job.completion_tokens >= job.max_tokens or st.model.slot_pos[slot] + 4 >= st.model.max_ctx) {
+        finishBatchJob(st, req_alloc, job);
+        return null;
+    }
+    return job;
+}
+
+/// Continuous micro-batching HTTP scheduler (`--max-batch-slots 2..8`):
+/// Accepts new connections between every GPU decode tick, prefills each into an isolated VRAM slot,
+/// steps all active requests together in ONE pre-recorded `stepBatchMulti` Vulkan submit, and scrubs
+/// every slot's VRAM + host RAM immediately upon completion or disconnect.
+fn runBatchedLoop(st: *ServerState, req_alloc: std.mem.Allocator, listen_fd: c_int) void {
+    const max_slots: usize = @intCast(st.cfg.max_batch_slots);
+    var active_jobs: [qwen4.MAX_SLOTS]?*BatchJob = .{null} ** qwen4.MAX_SLOTS;
+    var num_active: usize = 0;
+
+    while (true) {
+        // 1. Accept arriving connections (block at 0% CPU when idle; non-blocking drain while slots are free)
+        while (num_active < max_slots) {
+            var pfd = c.struct_pollfd{
+                .fd = listen_fd,
+                .events = c.POLLIN,
+                .revents = 0,
+            };
+            const timeout_ms: c_int = if (num_active == 0) -1 else 0;
+            const pr = c.poll(&pfd, 1, timeout_ms);
+            if (pr <= 0) break;
+            if ((pfd.revents & c.POLLIN) == 0) break;
+
+            var cli_addr: c.struct_sockaddr_in = undefined;
+            var cli_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+            const client_fd = c.accept(listen_fd, @ptrCast(&cli_addr), &cli_len);
+            if (client_fd < 0) break;
+
+            configureClientSocket(client_fd, st.cfg.io_timeout_sec);
+            var req = readHttpRequest(req_alloc, client_fd, st.cfg.max_body_bytes) catch |err| {
+                if (err == error.RequestTooLarge) {
+                    sendJsonError(client_fd, req_alloc, "413 Payload Too Large", "Request body exceeds limit", st.cfg.cors_origin);
+                }
+                _ = c.close(client_fd);
+                continue;
+            };
+
+            const gen_mode = handleNonGenRoute(st, req_alloc, client_fd, &req) orelse {
+                req.deinit(req_alloc);
+                _ = c.close(client_fd);
+                continue;
+            };
+
+            // Free method & path immediately; transfer body ownership to admitBatchJob
+            req_alloc.free(req.method);
+            req_alloc.free(req.path);
+
+            // Pick lowest free VRAM slot
+            var free_slot: u32 = 0;
+            for (0..max_slots) |si| {
+                if (active_jobs[si] == null) {
+                    free_slot = @intCast(si);
+                    break;
+                }
+            }
+
+            if (admitBatchJob(st, req_alloc, client_fd, req.body, gen_mode, free_slot)) |job| {
+                active_jobs[free_slot] = job;
+                num_active += 1;
+            }
+        }
+
+        if (num_active == 0) continue;
+
+        // 2. Step all active jobs together in ONE pre-recorded multi-slot GPU submit!
+        var batch_slots: [qwen4.MAX_SLOTS]u32 = undefined;
+        var batch_toks: [qwen4.MAX_SLOTS]u32 = undefined;
+        var batch_jobs: [qwen4.MAX_SLOTS]*BatchJob = undefined;
+        var B: usize = 0;
+        var max_cd: f32 = 0.0;
+        for (0..max_slots) |si| {
+            if (active_jobs[si]) |job| {
+                batch_slots[B] = job.slot;
+                batch_toks[B] = job.cur_tok;
+                batch_jobs[B] = job;
+                const cd = jobCandDelta(job.s_cfg);
+                if (cd > max_cd) max_cd = cd;
+                B += 1;
+            }
+        }
+
+        st.model.setCandDelta(max_cd);
+        const br = st.model.stepBatchMulti(batch_slots[0..B], batch_toks[0..B]) catch |err| {
+            std.debug.print("[batch] stepBatchMulti error ({s}); aborting {d} active jobs\n", .{ @errorName(err), B });
+            for (0..B) |bi| {
+                const job = batch_jobs[bi];
+                const sl = job.slot;
+                job.stopped = true;
+                finishBatchJob(st, req_alloc, job);
+                active_jobs[sl] = null;
+            }
+            num_active = 0;
+            continue;
+        };
+
+        // 3. Sample + stream + retire completed jobs
+        for (0..B) |bi| {
+            const job = batch_jobs[bi];
+            const next_tok: u32 = if (job.s_cfg.isGreedy())
+                br.next_toks[bi]
+            else blk: {
+                const d = buildDistFromModel(&st.model, bi, false, job.s_cfg, &job.seen_counts);
+                break :blk d.sample(&job.rng);
+            };
+            job.emitOneToken(req_alloc, &st.tok, next_tok);
+            job.cur_tok = next_tok;
+
+            if (job.stopped or job.completion_tokens >= job.max_tokens or st.model.slot_pos[job.slot] + 4 >= st.model.max_ctx) {
+                const sl = job.slot;
+                finishBatchJob(st, req_alloc, job);
+                active_jobs[sl] = null;
+                num_active -= 1;
+            }
+        }
+    }
+}
+
+pub fn runServer(allocator: std.mem.Allocator, cfg_in: ServeConfig) !void {
+    var cfg = cfg_in;
+    if (cfg.max_batch_slots < 1) cfg.max_batch_slots = 1;
+    if (cfg.max_batch_slots > qwen4.MAX_SLOTS) cfg.max_batch_slots = qwen4.MAX_SLOTS;
+    // Continuous multi-slot mode isolates every request in its own scrubbed VRAM slot (no shared prefix cache).
+    if (cfg.max_batch_slots > 1) cfg.enable_prefix_cache = false;
+
     const t0 = nowNs();
     var ctx = try vk_ctx.VkCtx.initOpts(cfg.gpu_pci_bus);
     errdefer ctx.deinit();
@@ -2094,7 +3165,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     var tok = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
     errdefer tok.deinit();
 
-    var model = try qwen4.Qwen4Model.initOptsFull(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp, cfg.kv_q8);
+    var model = try qwen4.Qwen4Model.initOptsSlots(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp and cfg.max_batch_slots == 1, cfg.kv_q8, cfg.max_batch_slots);
     errdefer model.deinit();
 
     var ane_lib: ?ane_ctx.AneLib = null;
@@ -2132,14 +3203,15 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
     var pci_buf: [32]u8 = undefined;
     const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
-    std.debug.print("nanovk server ready in {d:.2} s (gpu={s} pci={s}, model={s}, max_ctx={d}, kv={s}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+    std.debug.print("nanovk server ready in {d:.2} s (gpu={s} pci={s}, model={s}, max_ctx={d}, kv={s}, slots={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
         load_s,
         state.ctx.info.nameSlice(),
         state.ctx.info.formatPciBus(&pci_buf),
         cfg.model_name,
         cfg.max_ctx,
         if (state.model.kv_q8) "Q8_0" else "BF16",
-        state.model.mtp != null,
+        cfg.max_batch_slots,
+        state.model.mtp != null and cfg.max_batch_slots == 1,
         state.ane_bank != null,
         if (state.ane_bank) |b| b.has_gdn_z else false,
     });
@@ -2166,9 +3238,10 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     }
     if (c.listen(listen_fd, 64) < 0) return error.ListenFailed;
 
-    std.debug.print("Listening on http://{s}:{d} (OpenAI /v1 + Ollama /api, prefix_cache={}, io_timeout={d}s, cors={s})\n", .{
+    std.debug.print("Listening on http://{s}:{d} (OpenAI /v1 + Ollama /api, max_batch_slots={d}, prefix_cache={}, io_timeout={d}s, cors={s})\n", .{
         cfg.host,
         cfg.port,
+        cfg.max_batch_slots,
         cfg.enable_prefix_cache,
         cfg.io_timeout_sec,
         cfg.cors_origin orelse "none",
@@ -2177,6 +3250,11 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     var zalloc_state = ZeroingAllocator{ .child = allocator };
     const req_alloc = zalloc_state.allocator();
 
+    if (cfg.max_batch_slots > 1) {
+        runBatchedLoop(&state, req_alloc, listen_fd);
+        return;
+    }
+
     while (true) {
         var cli_addr: c.struct_sockaddr_in = undefined;
         var cli_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
@@ -2184,13 +3262,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         if (client_fd < 0) continue;
         defer _ = c.close(client_fd);
 
-        var nodelay: c_int = 1;
-        _ = c.setsockopt(client_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &nodelay, @sizeOf(c_int));
-        if (cfg.io_timeout_sec > 0) {
-            const tv = c.struct_timeval{ .tv_sec = @intCast(cfg.io_timeout_sec), .tv_usec = 0 };
-            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
-        }
+        configureClientSocket(client_fd, cfg.io_timeout_sec);
 
         var req = readHttpRequest(req_alloc, client_fd, cfg.max_body_bytes) catch |err| {
             if (err == error.RequestTooLarge) {
@@ -2200,54 +3272,8 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         };
         defer req.deinit(req_alloc);
 
-        if (std.mem.eql(u8, req.method, "OPTIONS")) {
-            sendHttpResponse(client_fd, "204 No Content", "text/plain", "", cfg.cors_origin);
-        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/")) {
-            sendHttpResponse(client_fd, "200 OK", "text/plain", "Ollama is running", cfg.cors_origin);
-        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
-            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"status\":\"ok\"}", cfg.cors_origin);
-        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/version")) {
-            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"version\":\"0.5.0-nanovk\"}", cfg.cors_origin);
-        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/tags")) {
-            sendOllamaModelsResponse(&state, client_fd, false);
-        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/ps")) {
-            sendOllamaModelsResponse(&state, client_fd, true);
-        } else if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
-            var mbuf: std.ArrayList(u8) = .empty;
-            defer mbuf.deinit(req_alloc);
-            var ts_b: [64]u8 = undefined;
-            const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
-            mbuf.appendSlice(req_alloc, "{\"object\":\"list\",\"data\":[{\"id\":") catch continue;
-            chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_name) catch continue;
-            mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(req_alloc, ts_s) catch continue;
-            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch continue;
-            for (cfg.model_aliases) |alias| {
-                if (std.mem.eql(u8, alias, cfg.model_name)) continue;
-                mbuf.appendSlice(req_alloc, ",{\"id\":") catch continue;
-                chat_mod.appendJsonString(&mbuf, req_alloc, alias) catch continue;
-                mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
-                mbuf.appendSlice(req_alloc, ts_s) catch continue;
-                mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch continue;
-            }
-            mbuf.appendSlice(req_alloc, ",{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(req_alloc, ts_s) catch continue;
-            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
-            chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_dir) catch continue;
-            mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(req_alloc, ts_s) catch continue;
-            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}]}") catch continue;
-            sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items, cfg.cors_origin);
-        } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
-            handleChatCompletions(&state, req_alloc, client_fd, req.body, .openai_chat);
-        } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
-            handleChatCompletions(&state, req_alloc, client_fd, req.body, .openai_completions);
-        } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/chat")) {
-            handleChatCompletions(&state, req_alloc, client_fd, req.body, .ollama_chat);
-        } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/generate")) {
-            handleChatCompletions(&state, req_alloc, client_fd, req.body, .ollama_generate);
-        } else {
-            sendJsonError(client_fd, req_alloc, "404 Not Found", "Unknown endpoint", cfg.cors_origin);
+        if (handleNonGenRoute(&state, req_alloc, client_fd, &req)) |gen_mode| {
+            handleChatCompletions(&state, req_alloc, client_fd, req.body, gen_mode);
         }
     }
 }
@@ -2270,6 +3296,15 @@ test "ServeConfig defaults are safe for local deployment" {
     try std.testing.expectEqualStrings("127.0.0.1", cfg.host);
     try std.testing.expect(cfg.cors_origin == null);
     try std.testing.expectEqual(@as(u32, 30), cfg.io_timeout_sec);
+    try std.testing.expectEqual(@as(u32, 1), cfg.max_batch_slots);
+}
+
+test "jobCandDelta quantizes sampling delta cleanly" {
+    try std.testing.expectEqual(@as(f32, 0.0), jobCandDelta(.{ .temperature = 0.0 }));
+    try std.testing.expectEqual(@as(f32, 14.0), jobCandDelta(.{ .temperature = 0.6 }));
+    try std.testing.expectEqual(@as(f32, 14.0), jobCandDelta(.{ .temperature = 1.0 }));
+    try std.testing.expectEqual(@as(f32, 21.0), jobCandDelta(.{ .temperature = 1.5 }));
+    try std.testing.expectEqual(@as(f32, 0.0), jobCandDelta(.{ .temperature = 0.6, .repetition_penalty = 1.1 }));
 }
 
 test "ZeroingAllocator wipes memory on free" {
@@ -2282,4 +3317,30 @@ test "ZeroingAllocator wipes memory on free" {
     for (backing[0.."sensitive-patient-token".len]) |b| {
         try std.testing.expectEqual(@as(u8, 0), b);
     }
+}
+
+test "readHttpRequest preserves method and path across split-packet body realloc" {
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &fds));
+    defer {
+        _ = c.close(fds[0]);
+        _ = c.close(fds[1]);
+    }
+    var za = ZeroingAllocator{ .child = std.testing.allocator };
+    const a = za.allocator();
+
+    // Write headers first, then a larger body that forces ArrayList reallocation under ZeroingAllocator
+    var body_buf: [2048]u8 = undefined;
+    @memset(&body_buf, 'x');
+    var hdr_buf: [256]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{body_buf.len});
+    try writeAll(fds[1], hdr);
+    try writeAll(fds[1], &body_buf);
+    _ = c.shutdown(fds[1], c.SHUT_WR);
+
+    var req = try readHttpRequest(a, fds[0], 65536);
+    defer req.deinit(a);
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/v1/chat/completions", req.path);
+    try std.testing.expectEqual(body_buf.len, req.body.len);
 }

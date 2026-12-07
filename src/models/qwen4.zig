@@ -2069,14 +2069,20 @@ pub const Qwen4Model = struct {
         }
     }
 
+    pub const PrefillSlotResult = struct {
+        next_tok: u32,
+        logits_from_prefill_buf: bool,
+        last_chunk_len: usize,
+    };
+
     /// Prefills `tokens` directly into isolated slot `slot` (`0..num_slots-1`) using full coopmat prefill,
-    /// leaving all other concurrent slots untouched. Returns the first predicted next token (logits/cands in slot 0).
-    pub fn prefillSlot(
+    /// leaving all other concurrent slots untouched. Returns the first predicted next token + logit buffer location.
+    pub fn prefillSlotFull(
         self: *Qwen4Model,
         slot: u32,
         tokens: []const u32,
         ane_se: ?*const qwen4_ane.AneSharedExpertBank,
-    ) !u32 {
+    ) !PrefillSlotResult {
         std.debug.assert(slot < self.num_slots and tokens.len > 0);
         self.scrubSlot(slot);
 
@@ -2126,22 +2132,40 @@ pub const Qwen4Model = struct {
 
         var off: usize = 0;
         var last_tok: u32 = 0;
+        var last_used_prefill = false;
+        var last_chunk_len: usize = 1;
         while (off < tokens.len) {
             const rem = tokens.len - off;
             const take = @min(rem, 512);
             const is_last = (off + take == tokens.len);
+            last_chunk_len = take;
             if (take <= MAX_BATCH) {
                 const br = try self.stepBatch(tokens[off .. off + take], is_last, false, false);
+                last_used_prefill = false;
                 if (is_last) last_tok = br.next_toks[take - 1];
             } else {
                 const pr = try self.prefillChunk(tokens[off .. off + take], is_last, false, ane_se);
+                last_used_prefill = true;
                 if (is_last) last_tok = pr.next_tok;
             }
             off += take;
         }
         self.slot_pos[slot] = self.pos;
         self.slot_ple_prev[slot] = self.ple_prev_toks;
-        return last_tok;
+        return .{
+            .next_tok = last_tok,
+            .logits_from_prefill_buf = last_used_prefill,
+            .last_chunk_len = last_chunk_len,
+        };
+    }
+
+    pub fn prefillSlot(
+        self: *Qwen4Model,
+        slot: u32,
+        tokens: []const u32,
+        ane_se: ?*const qwen4_ane.AneSharedExpertBank,
+    ) !u32 {
+        return (try self.prefillSlotFull(slot, tokens, ane_se)).next_tok;
     }
 
     /// Continuous micro-batching decode step: advances `B = slots.len` (`1..MAX_SLOTS`) independent requests
