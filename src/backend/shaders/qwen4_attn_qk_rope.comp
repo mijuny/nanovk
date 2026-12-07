@@ -22,10 +22,25 @@ layout(push_constant) uniform Params {
     uint kv_stride;        // max_ctx * 256
     float rope_theta;      // 1e7
     float eps;             // 1e-6
+    uint kv_q8;            // 0 = bf16 [2, max_ctx, 256], 1 = int8 [2, max_ctx, 256] + f32[2, max_ctx] scales at +2*kv_stride
 } p;
 
 shared float s_vec[64];
 shared float sg_sq[8];
+
+void store_kv_q8(uint64_t cache_addr, uint h, uint my_pos, uint tid, float val) {
+    float sg_max = subgroupMax(abs(val));
+    if (subgroupElect()) sg_sq[gl_SubgroupID] = sg_max;
+    barrier();
+    float m0 = max(max(sg_sq[0], sg_sq[1]), max(sg_sq[2], sg_sq[3]));
+    float m1 = max(max(sg_sq[4], sg_sq[5]), max(sg_sq[6], sg_sq[7]));
+    float scale = max(max(m0, m1), 1e-8) / 127.0;
+    float qf = clamp(round(val / scale), -127.0, 127.0);
+    I8BufWO(cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = int8_t(int(qf));
+    if (tid == 0u) {
+        F32BufWO(cache_addr + 2ul * uint64_t(p.kv_stride)).v[h * (p.kv_stride >> 8u) + my_pos] = scale;
+    }
+}
 
 float norm_partial_rope(float v, uint64_t nw_addr, uint my_pos, uint tid) {
     float sg = subgroupAdd(v * v);
@@ -58,6 +73,7 @@ void main() {
     uint my_pos = p.pos0 + s;
 
     if (wg < 16u) {
+        if (p.q_out_addr == 0ul) return;
         uint h = wg;
         float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[s * 8192u + h * 512u + tid]);
         float rot = norm_partial_rope(v, p.q_norm_addr, my_pos, tid);
@@ -66,10 +82,18 @@ void main() {
         uint h = wg - 16u;
         float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 512u + h * 256u + tid]);
         float rot = norm_partial_rope(v, p.k_norm_addr, my_pos, tid);
-        U16BufWO(p.k_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = f32_to_bf16(rot);
+        if (p.kv_q8 != 0u) {
+            store_kv_q8(p.k_cache_addr, h, my_pos, tid, rot);
+        } else {
+            U16BufWO(p.k_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = f32_to_bf16(rot);
+        }
     } else {
         uint h = wg - 18u;
         uint16_t vv = U16BufRO(p.v_in_addr).v[s * 512u + h * 256u + tid];
-        U16BufWO(p.v_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = vv;
+        if (p.kv_q8 != 0u) {
+            store_kv_q8(p.v_cache_addr, h, my_pos, tid, bf16_to_f32(vv));
+        } else {
+            U16BufWO(p.v_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = vv;
+        }
     }
 }

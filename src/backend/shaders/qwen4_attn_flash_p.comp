@@ -22,6 +22,7 @@ layout(push_constant) uniform Params {
     uint kv_stride;          // max_ctx * 256
     float scale;             // 0.0625 (1/sqrt(256))
     uint S;                  // number of query tokens
+    uint kv_q8;              // 0 = bf16, 1 = int8 + f32 scales at +2*kv_stride
 } p;
 
 const uint SQ_STRIDE = 72u;    // 64 + 8 (16B-aligned!)
@@ -38,6 +39,7 @@ shared float     sOut[4 * 256];      // per-subgroup 16x16 staging for rescale &
 shared float     s_m[32];
 shared float     s_l[32];
 shared float     s_alpha[32];
+shared uint      s_any_rescale;
 
 void store_gated(uint gq, uint hq, uint d, float o_val) {
     if (gq >= p.S) return;
@@ -70,7 +72,13 @@ void main() {
     Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
     Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
     Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
+    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
+    F32BufRO ks_buf = F32BufRO(p.k_cache_addr + 2ul * uint64_t(p.kv_stride));
+    F32BufRO vs_buf = F32BufRO(p.v_cache_addr + 2ul * uint64_t(p.kv_stride));
+    uint s_base = kv_h * (p.kv_stride >> 8u);
     uint kv_base_v4 = (kv_h * p.kv_stride) >> 3u;
+    uint kv_q8_base_v4 = (kv_h * p.kv_stride) >> 4u;
+    uint kv_q8_base_v2 = (kv_h * p.kv_stride) >> 3u;
 
     uint l_row = tid >> 2u;
     uint l_c = tid & 3u;
@@ -103,6 +111,7 @@ void main() {
         uint gkv_load = kv0 + l_row;
         bool valid_k = (gkv_load <= max_pos);
         uint k_row_v4 = kv_base_v4 + gkv_load * 32u;
+        uint k_q8_row_v4 = kv_q8_base_v4 + gkv_load * 16u;
 
         for (uint d0 = 0u; d0 < 32u; d0 += 8u) {
             uint sq_off0 = l_row * SQ_STRIDE + l_c * 8u;
@@ -137,25 +146,46 @@ void main() {
             uint k_off0 = l_c * 8u;
             uint k_off1 = k_off0 + 32u;
             if (valid_k) {
-                uvec4 k0 = k_v4.v[k_row_v4 + d0 + l_c];
-                sBuf[SK_OFF + (k_off0 + 0u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.x & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off0 + 1u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.x & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off0 + 2u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.y & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off0 + 3u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.y & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off0 + 4u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.z & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off0 + 5u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.z & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off0 + 6u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.w & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off0 + 7u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.w & 0xFFFF0000u));
+                if (p.kv_q8 != 0u) {
+                    uvec4 kq = k_v4.v[k_q8_row_v4 + (d0 >> 1u) + l_c];
+                    uint ko = l_c * 16u;
+                    sBuf[SK_OFF + (ko +  0u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.x),  0, 8));
+                    sBuf[SK_OFF + (ko +  1u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.x),  8, 8));
+                    sBuf[SK_OFF + (ko +  2u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.x), 16, 8));
+                    sBuf[SK_OFF + (ko +  3u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.x), 24, 8));
+                    sBuf[SK_OFF + (ko +  4u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.y),  0, 8));
+                    sBuf[SK_OFF + (ko +  5u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.y),  8, 8));
+                    sBuf[SK_OFF + (ko +  6u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.y), 16, 8));
+                    sBuf[SK_OFF + (ko +  7u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.y), 24, 8));
+                    sBuf[SK_OFF + (ko +  8u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.z),  0, 8));
+                    sBuf[SK_OFF + (ko +  9u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.z),  8, 8));
+                    sBuf[SK_OFF + (ko + 10u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.z), 16, 8));
+                    sBuf[SK_OFF + (ko + 11u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.z), 24, 8));
+                    sBuf[SK_OFF + (ko + 12u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.w),  0, 8));
+                    sBuf[SK_OFF + (ko + 13u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.w),  8, 8));
+                    sBuf[SK_OFF + (ko + 14u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.w), 16, 8));
+                    sBuf[SK_OFF + (ko + 15u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.w), 24, 8));
+                } else {
+                    uvec4 k0 = k_v4.v[k_row_v4 + d0 + l_c];
+                    sBuf[SK_OFF + (k_off0 + 0u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.x & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off0 + 1u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.x & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off0 + 2u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.y & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off0 + 3u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.y & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off0 + 4u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.z & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off0 + 5u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.z & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off0 + 6u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k0.w & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off0 + 7u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k0.w & 0xFFFF0000u));
 
-                uvec4 k1 = k_v4.v[k_row_v4 + d0 + l_c + 4u];
-                sBuf[SK_OFF + (k_off1 + 0u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.x & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off1 + 1u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.x & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off1 + 2u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.y & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off1 + 3u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.y & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off1 + 4u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.z & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off1 + 5u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.z & 0xFFFF0000u));
-                sBuf[SK_OFF + (k_off1 + 6u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.w & 0xFFFFu) << 16u));
-                sBuf[SK_OFF + (k_off1 + 7u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.w & 0xFFFF0000u));
+                    uvec4 k1 = k_v4.v[k_row_v4 + d0 + l_c + 4u];
+                    sBuf[SK_OFF + (k_off1 + 0u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.x & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off1 + 1u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.x & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off1 + 2u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.y & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off1 + 3u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.y & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off1 + 4u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.z & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off1 + 5u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.z & 0xFFFF0000u));
+                    sBuf[SK_OFF + (k_off1 + 6u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat((k1.w & 0xFFFFu) << 16u));
+                    sBuf[SK_OFF + (k_off1 + 7u) * SK_STRIDE + l_row] = float16_t(uintBitsToFloat(k1.w & 0xFFFF0000u));
+                }
             } else {
                 for (uint i = 0u; i < 8u; ++i) {
                     sBuf[SK_OFF + (k_off0 + i) * SK_STRIDE + l_row] = float16_t(0.0);
@@ -181,17 +211,19 @@ void main() {
         }
 
         // Portable coopMatStore of FP32 scores into sS[32, 32]
+        if (tid == 0u) s_any_rescale = 0u;
         coopMatStore(s_acc, sS, (sg_m * 16u) * SS_STRIDE + (sg_n * 16u), SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         barrier();
 
         // Step B: Online Softmax (4 subgroups x 8 rows, 32 lanes = Bc=32)
         uint kv_pos = kv0 + lane;
+        float k_sc = (p.kv_q8 != 0u && kv_pos <= max_pos) ? (p.scale * ks_buf.v[s_base + kv_pos]) : p.scale;
         for (uint ri = 0u; ri < 8u; ++ri) {
             uint r = sg * 8u + ri;
             uint gq = q_base + r;
             uint my_pos = p.pos0 + gq;
             bool valid = (gq < p.S) && (kv_pos <= my_pos);
-            float sv = valid ? (sS[r * SS_STRIDE + lane] * p.scale) : -1e30;
+            float sv = valid ? (sS[r * SS_STRIDE + lane] * k_sc) : -1e30;
 
             float row_max = subgroupMax(sv);
             float m_old = s_m[r];
@@ -211,12 +243,13 @@ void main() {
                 s_m[r] = m_new;
                 s_l[r] = l_new;
                 s_alpha[r] = alpha;
+                if (l_old > 0.0 && alpha != 1.0) s_any_rescale = 1u;
             }
         }
         barrier();
 
-        // Step C: Portable rescale of O0..O7 by s_alpha (only needed for kv0 > 0)
-        if (kv0 > 0u) {
+        // Step C: Portable rescale of O0..O7 by s_alpha (skipped on >95% of KV blocks when max is unchanged!)
+        if (kv0 > 0u && s_any_rescale != 0u) {
             uint r_off = sg_m * 16u;
 #define RESCALE_O(ACC) { \
                 coopMatStore((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
@@ -241,15 +274,28 @@ void main() {
                 uint gkv = kv0 + (KV_OFF) + vr; \
                 uint sv_off = vr * SV_STRIDE + lane * 8u; \
                 if (gkv <= max_pos) { \
-                    uvec4 vv = v_v4.v[kv_base_v4 + gkv * 32u + lane]; \
-                    sBuf[sv_off + 0u] = float16_t(uintBitsToFloat((vv.x & 0xFFFFu) << 16u)); \
-                    sBuf[sv_off + 1u] = float16_t(uintBitsToFloat(vv.x & 0xFFFF0000u)); \
-                    sBuf[sv_off + 2u] = float16_t(uintBitsToFloat((vv.y & 0xFFFFu) << 16u)); \
-                    sBuf[sv_off + 3u] = float16_t(uintBitsToFloat(vv.y & 0xFFFF0000u)); \
-                    sBuf[sv_off + 4u] = float16_t(uintBitsToFloat((vv.z & 0xFFFFu) << 16u)); \
-                    sBuf[sv_off + 5u] = float16_t(uintBitsToFloat(vv.z & 0xFFFF0000u)); \
-                    sBuf[sv_off + 6u] = float16_t(uintBitsToFloat((vv.w & 0xFFFFu) << 16u)); \
-                    sBuf[sv_off + 7u] = float16_t(uintBitsToFloat(vv.w & 0xFFFF0000u)); \
+                    if (p.kv_q8 != 0u) { \
+                        uvec2 vq = v_v2.v[kv_q8_base_v2 + gkv * 32u + lane]; \
+                        float vs = vs_buf.v[s_base + gkv]; \
+                        sBuf[sv_off + 0u] = float16_t(float(bitfieldExtract(int(vq.x),  0, 8)) * vs); \
+                        sBuf[sv_off + 1u] = float16_t(float(bitfieldExtract(int(vq.x),  8, 8)) * vs); \
+                        sBuf[sv_off + 2u] = float16_t(float(bitfieldExtract(int(vq.x), 16, 8)) * vs); \
+                        sBuf[sv_off + 3u] = float16_t(float(bitfieldExtract(int(vq.x), 24, 8)) * vs); \
+                        sBuf[sv_off + 4u] = float16_t(float(bitfieldExtract(int(vq.y),  0, 8)) * vs); \
+                        sBuf[sv_off + 5u] = float16_t(float(bitfieldExtract(int(vq.y),  8, 8)) * vs); \
+                        sBuf[sv_off + 6u] = float16_t(float(bitfieldExtract(int(vq.y), 16, 8)) * vs); \
+                        sBuf[sv_off + 7u] = float16_t(float(bitfieldExtract(int(vq.y), 24, 8)) * vs); \
+                    } else { \
+                        uvec4 vv = v_v4.v[kv_base_v4 + gkv * 32u + lane]; \
+                        sBuf[sv_off + 0u] = float16_t(uintBitsToFloat((vv.x & 0xFFFFu) << 16u)); \
+                        sBuf[sv_off + 1u] = float16_t(uintBitsToFloat(vv.x & 0xFFFF0000u)); \
+                        sBuf[sv_off + 2u] = float16_t(uintBitsToFloat((vv.y & 0xFFFFu) << 16u)); \
+                        sBuf[sv_off + 3u] = float16_t(uintBitsToFloat(vv.y & 0xFFFF0000u)); \
+                        sBuf[sv_off + 4u] = float16_t(uintBitsToFloat((vv.z & 0xFFFFu) << 16u)); \
+                        sBuf[sv_off + 5u] = float16_t(uintBitsToFloat(vv.z & 0xFFFF0000u)); \
+                        sBuf[sv_off + 6u] = float16_t(uintBitsToFloat((vv.w & 0xFFFFu) << 16u)); \
+                        sBuf[sv_off + 7u] = float16_t(uintBitsToFloat(vv.w & 0xFFFF0000u)); \
+                    } \
                 } else { \
                     for (uint i = 0u; i < 8u; ++i) sBuf[sv_off + i] = float16_t(0.0); \
                 } \

@@ -26,6 +26,7 @@ layout(push_constant) uniform Params {
     uint kv_stride;          // max_ctx * 256
     float scale;             // 0.0625 (1/sqrt(256))
     uint S;                  // number of query tokens
+    uint kv_q8;              // unused on UMA (BF16 KV)
 } p;
 
 const uint SQ_STRIDE = 68u;    // 64 + 4 (even for VEC2)

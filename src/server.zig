@@ -508,9 +508,13 @@ fn prefillWithCache(
             last_used_prefill_buf = true;
             if (is_last) last_greedy = pr.next_tok;
 
-            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache in ONE single GPU submit!
+            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache in ONE KV-only Tensor Core pass!
             if (use_mtp and m.mtp != null) {
                 try m.mtpObservePrefillChunk(chunk.len, off == 0);
+            }
+            // Mid-prefill HotExpertCache warmup after first >=256-tok chunk so remaining chunks of long prompts run hot!
+            if (off == 0 and chunk.len >= 256 and target_end < total) {
+                _ = m.syncHotExperts();
             }
         } else {
             const r = try m.stepBatch(chunk, is_last, false, false);
