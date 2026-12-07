@@ -2351,7 +2351,11 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .S = S,
             };
-            b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH, (S + 31) / 32, 1);
+            if (self.pipes.gdn_chunk_xmx != null) {
+                b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH / 4, (S + 15) / 16, 1);
+            } else {
+                b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH, (S + 31) / 32, 1);
+            }
         } else if (self.kv_q8) {
             const pc = AttnFlashQ8Push{
                 .q_addr = q_addr,
@@ -5413,7 +5417,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         const fl_bf = AttnFlashQ8Push{ .q_addr = q_buf.addr, .qg_addr = qg_buf.addr, .k_cache_addr = k_bf16.addr, .v_cache_addr = v_bf16.addr, .k_scale_addr = 0, .v_scale_addr = 0, .out_addr = out_xmx.addr, .pos0 = 0, .max_ctx = max_ctx, .scale = sc, .S = S };
         try b.begin();
         b.dispatch(pipes.attn_sdpa, &sdpa_bf, ATTN_NH, S, 1);
-        b.dispatch(pipes.attn_flash.?, &fl_bf, ATTN_NH, (S + 31) / 32, 1);
+        b.dispatch(pipes.attn_flash.?, &fl_bf, ATTN_NH / 4, (S + 15) / 16, 1);
         try b.submitAndWait();
         const cmp_bf = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * ATTN_Q_DIM);
 
@@ -5421,7 +5425,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         const fl_q8 = AttnFlashQ8Push{ .q_addr = q_buf.addr, .qg_addr = qg_buf.addr, .k_cache_addr = k_q8.addr, .v_cache_addr = v_q8.addr, .k_scale_addr = k_sc.addr, .v_scale_addr = v_sc.addr, .out_addr = out_xmx.addr, .pos0 = 0, .max_ctx = max_ctx, .scale = sc, .S = S };
         try b.begin();
         b.dispatch(pipes.attn_sdpa_q8, &sdpa_q8, ATTN_NH, S, 1);
-        b.dispatch(pipes.attn_flash_q8.?, &fl_q8, ATTN_NH, (S + 31) / 32, 1);
+        b.dispatch(pipes.attn_flash_q8.?, &fl_q8, ATTN_NH / 4, (S + 15) / 16, 1);
         try b.submitAndWait();
         const cmp_q8 = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * ATTN_Q_DIM);
         std.debug.print("  [6/7] qwen4_attn_flash_xmx (BF16 / Q8_0 KV):   cos={d:.6}/{d:.6} max_err={d:.5}/{d:.5}\n", .{ cmp_bf.cos, cmp_q8.cos, cmp_bf.max_err, cmp_q8.max_err });
