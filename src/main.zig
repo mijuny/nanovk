@@ -1653,6 +1653,83 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     try model.profilePrefill512();
 }
 
+fn cmdQwen4MultiBatchBench(allocator: std.mem.Allocator, model_dir: []const u8, max_slots_arg: u32, gen_toks: u32) !void {
+    const max_slots: u32 = @max(@as(u32, 2), @min(max_slots_arg, qwen4.MAX_SLOTS));
+    var ctx = try vk_ctx.VkCtx.init();
+    defer ctx.deinit();
+
+    var model = try qwen4.Qwen4Model.initOptsSlots(allocator, &ctx, model_dir, 4096, false, true, max_slots);
+    defer model.deinit();
+
+    // 8 completely distinct prompts of different lengths (proves per-slot pos + KV + GDN + PLE isolation!)
+    const prompts = [8][]const u32{
+        &.{ 9707, 11, 1246, 525, 498, 30 },
+        &.{ 785, 6722, 315, 9625, 374 },
+        &.{ 16, 482, 16, 284, 220, 17, 11, 220, 17, 482, 17, 284 },
+        &.{ 3838, 374, 279, 4623, 315, 1657, 30 },
+        &.{ 755, 264, 4888, 2299, 304, 15221, 13 },
+        &.{ 279, 3974, 13876, 39186, 26397, 916, 279, 15678, 5562 },
+        &.{ 12802, 279, 1660, 26525, 315, 3014, 13 },
+        &.{ 220, 16, 11, 220, 17, 11, 220, 18, 11, 220, 19, 11, 220, 20, 11 },
+    };
+
+    // 1. Reference solo outputs on Slot 0 for first 16 tokens of each prompt
+    const check_n: usize = @min(@as(usize, gen_toks), 16);
+    var ref_toks: [8][16]u32 = undefined;
+    for (0..max_slots) |si| {
+        var cur = try model.prefillSlot(0, prompts[si], null);
+        ref_toks[si][0] = cur;
+        for (1..check_n) |t| {
+            const br = try model.stepBatch(&.{cur}, true, false, false);
+            cur = br.next_toks[0];
+            ref_toks[si][t] = cur;
+        }
+        model.scrubSlot(0);
+    }
+
+    // 2. Benchmark & verify B = 1, 2, 4, max_slots
+    std.debug.print("\n=== Qwen4-35B-A3B Continuous Multi-Slot Batching Benchmark ({d} tok/slot) ===\n", .{gen_toks});
+    const batch_sizes = [_]u32{ 1, 2, 4, 8 };
+    for (batch_sizes) |B| {
+        if (B > max_slots) continue;
+        var slots: [8]u32 = undefined;
+        var cur_toks: [8]u32 = undefined;
+        var gen_out: [8][16]u32 = undefined;
+
+        for (0..B) |i| {
+            slots[i] = @intCast(i);
+            cur_toks[i] = try model.prefillSlot(@intCast(i), prompts[i], null);
+            gen_out[i][0] = cur_toks[i];
+        }
+
+        const t0 = nowNs();
+        for (1..gen_toks) |t| {
+            const br = try model.stepBatchMulti(slots[0..B], cur_toks[0..B]);
+            for (0..B) |i| {
+                cur_toks[i] = br.next_toks[i];
+                if (t < check_n) gen_out[i][t] = cur_toks[i];
+            }
+        }
+        const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        const total_toks: f64 = @floatFromInt(@as(u32, B) * (gen_toks - 1));
+        const agg_tps = total_toks * 1000.0 / ms;
+        const per_user_tps = agg_tps / @as(f64, @floatFromInt(B));
+        const ms_per_step = ms / @as(f64, @floatFromInt(gen_toks - 1));
+
+        var exact_matches: usize = 0;
+        const total_checks: usize = @as(usize, B) * check_n;
+        for (0..B) |i| {
+            for (0..check_n) |t| {
+                if (gen_out[i][t] == ref_toks[i][t]) exact_matches += 1;
+            }
+            model.scrubSlot(@intCast(i));
+        }
+        std.debug.print("  B={d}: {d:7.1} agg tok/s ({d:5.1} tok/s/user, {d:5.2} ms/step) | parity vs solo={d}/{d}\n", .{
+            B, agg_tps, per_user_tps, ms_per_step, exact_matches, total_checks,
+        });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -1812,6 +1889,11 @@ pub fn main(init: std.process.Init) !void {
         if (args.len < 3) return error.MissingArgs;
         const anec_opt: ?[]const u8 = if (args.len >= 4) args[3] else null;
         try cmdQwen4PrefillBench(allocator, args[2], anec_opt);
+    } else if (std.mem.eql(u8, cmd, "qwen4-multibatch-bench")) {
+        if (args.len < 3) return error.MissingArgs;
+        const n_slots: u32 = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 8;
+        const gen_toks: u32 = if (args.len >= 5) try std.fmt.parseInt(u32, args[4], 10) else 64;
+        try cmdQwen4MultiBatchBench(allocator, args[2], n_slots, gen_toks);
     } else if (std.mem.eql(u8, cmd, "qwen4-dflash2")) {
         if (args.len < 6) return error.MissingArgs;
         const max_tok = try std.fmt.parseInt(u32, args[5], 10);

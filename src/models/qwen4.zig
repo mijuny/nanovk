@@ -102,6 +102,7 @@ pub const EOS_TOKEN_ID: u32 = 248044;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 pub const MAX_BATCH: u32 = 16;
+pub const MAX_SLOTS: u32 = 8;
 
 pub const PLE_SHARDS: usize = 128;
 pub const PLE_ROWS_PER_SHARD: u64 = 1250028;
@@ -1055,7 +1056,7 @@ const ScratchLayout = struct {
     ple_val: u64, // bf16 [MAX_BATCH, 2048]
     ple_gated: u64, // bf16 [MAX_BATCH, 8192]
     ple_conv_in: u64, // bf16 [MAX_BATCH, 8192]
-    ple_conv_state: u64, // bf16 [9, 8192]
+    ple_conv_state: u64, // bf16 [MAX_SLOTS, 9, 8192]
     ple_conv_hist: u64, // bf16 [9 + MAX_BATCH, 8192]
 
     // GDN scratch
@@ -1066,7 +1067,7 @@ const ScratchLayout = struct {
     gdn_b: u64, // bf16 [MAX_BATCH, 32]
     gdn_y: u64, // bf16 [MAX_BATCH, 4096]
     gdn_norm_out: u64, // bf16 [MAX_BATCH, 4096]
-    gdn_sync: u64, // [0..127]: u32 done_cnt[32]; [128..]: f32 wg_sq[MAX_BATCH, 32, 16]
+    gdn_sync: u64, // [0..1023]: u32 done_cnt[256]; [1024..]: f32 wg_sq[MAX_BATCH, 32, 16]
     block_out: u64, // bf16 [MAX_BATCH, 2048]
 
     // FullAttention scratch
@@ -1111,6 +1112,7 @@ const ScratchLayout = struct {
     mtp_draft_toks: u64, // u32 [MAX_BATCH]
     mtp_spec_toks: u64, // u32 [MAX_BATCH] (GPU-built speculative MTP seed tokens!)
     step_ctrl: u64, // u32 [4]: [0]=pos, [1]=mtp_pos, [2]=mtp_pos_last (for pre-recorded command buffers)
+    multi_ctrl: u64, // multi-slot ctrl: [+0] pos[8], [+32] kv_off[8], [+96] gdn_st_off[8], [+160] gdn_cv_off[8], [+224] ple_off[8]
     total_size: u64,
 
     fn compute() ScratchLayout {
@@ -1139,7 +1141,7 @@ const ScratchLayout = struct {
         l.ple_val = alloc(&off, B * DIM * 2);
         l.ple_gated = alloc(&off, B * HC_DIM * 2);
         l.ple_conv_in = alloc(&off, B * HC_DIM * 2);
-        l.ple_conv_state = alloc(&off, 9 * HC_DIM * 2);
+        l.ple_conv_state = alloc(&off, MAX_SLOTS * 9 * HC_DIM * 2);
         l.ple_conv_hist = alloc(&off, (9 + B) * HC_DIM * 2);
 
         l.gdn_qkv = alloc(&off, B * GDN_CONV_DIM * 2);
@@ -1149,7 +1151,7 @@ const ScratchLayout = struct {
         l.gdn_b = alloc(&off, B * GDN_NV * 2);
         l.gdn_y = alloc(&off, B * GDN_VAL_DIM * 2);
         l.gdn_norm_out = alloc(&off, B * GDN_VAL_DIM * 2);
-        l.gdn_sync = alloc(&off, 128 + @min(B, MAX_BATCH) * GDN_NV * 16 * 4);
+        l.gdn_sync = alloc(&off, 1024 + @min(B, MAX_BATCH) * GDN_NV * 16 * 4);
         l.block_out = alloc(&off, B * DIM * 2);
 
         l.attn_qg = alloc(&off, B * ATTN_QG_DIM * 2);
@@ -1189,6 +1191,7 @@ const ScratchLayout = struct {
         l.mtp_draft_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.mtp_spec_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.step_ctrl = alloc(&off, 16);
+        l.multi_ctrl = alloc(&off, 512);
         l.total_size = off;
         return l;
     }
@@ -1456,11 +1459,17 @@ pub const Qwen4Model = struct {
     prefill_io: ?vk_ctx.GpuBuf,
     psl: ScratchLayout,
 
-    gdn_state_slab: vk_ctx.GpuBuf, // 120 MiB (2x ping-pong 60 MiB halves for O(1) zero-cost MTP accept!)
-    gdn_state_stride: u64, // 60 MiB (offset between ping-pong halves)
-    gdn_state_buf_idx: u1, // active GDN state buffer half (0 or 1)
-    gdn_conv_slab: vk_ctx.GpuBuf, // conv states + histories + tiny spec qkv/a/b
-    attn_kv_slab: vk_ctx.GpuBuf, // 10 x [K, V (+ K_sc, V_sc if Q8_0)]
+    gdn_state_slab: vk_ctx.GpuBuf, // (num_slots + 1) x 60 MiB (slot 0 ping-pong 0..1; slots 1..N-1 at 2..N)
+    gdn_state_stride: u64, // 60 MiB (offset between state banks)
+    gdn_state_buf_idx: u1, // active GDN state buffer half for slot 0 (0 or 1)
+    gdn_state_override_off: u64 = 0, // non-zero during prefillSlot(slot > 0)
+    gdn_conv_slab: vk_ctx.GpuBuf, // num_slots x conv states + histories + tiny spec qkv/a/b
+    conv_slot_stride: u64 = 0,
+    attn_kv_slab: vk_ctx.GpuBuf, // num_slots x 10 x [K, V (+ K_sc, V_sc if Q8_0)]
+    kv_slot_stride: u64 = 0,
+    num_slots: u32 = 1,
+    slot_pos: [MAX_SLOTS]u32 = [_]u32{0} ** MAX_SLOTS,
+    slot_ple_prev: [MAX_SLOTS][2]u32 = [_][2]u32{.{ EOS_TOKEN_ID, EOS_TOKEN_ID }} ** MAX_SLOTS,
     one_kv_data_sz: u64, // byte size of K or V data per layer
     one_kv_sc_sz: u64, // byte size of K or V f32 scales per layer (0 if BF16)
     per_layer_kv_sz: u64, // 2*one_kv_data_sz + 2*one_kv_sc_sz
@@ -1487,6 +1496,8 @@ pub const Qwen4Model = struct {
     dflash_tap_addr: u64 = 0,
     // Pre-recorded reusable command buffers: [mode: 0=S1 plain, 1=S2 verify+draft1][gdn_buf_idx: 0..1][split_bucket: 0..3]
     step_cbs: [2][2][4]StepCbSlot = std.mem.zeroes([2][2][4]StepCbSlot),
+    // Pre-recorded reusable multi-slot command buffers: [B-1: 0..MAX_SLOTS-1][split_bucket: 0..3]
+    multi_cbs: [MAX_SLOTS][4]StepCbSlot = std.mem.zeroes([MAX_SLOTS][4]StepCbSlot),
 
     const StepCbSlot = struct {
         cb: vk_ctx.vk.VkCommandBuffer = null,
@@ -1542,13 +1553,18 @@ pub const Qwen4Model = struct {
     }
 
     pub fn initOptsFull(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_ctx: u32, load_mtp: bool, kv_q8_arg: bool) !Qwen4Model {
+        return initOptsSlots(allocator, ctx, model_dir, max_ctx, load_mtp, kv_q8_arg, 1);
+    }
+
+    pub fn initOptsSlots(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_ctx: u32, load_mtp: bool, kv_q8_arg: bool, num_slots_arg: u32) !Qwen4Model {
+        const num_slots: u32 = @max(@as(u32, 1), @min(num_slots_arg, MAX_SLOTS));
         // Default to symmetric Q8_0 KV on discrete GPUs (unless NANOVK_KV_BF16=1) so 32K ctx + HotExpertCache fit cleanly in 8 GiB VRAM!
         const kv_q8 = (kv_q8_arg or (std.c.getenv("NANOVK_KV_Q8") != null) or ctx.info.is_discrete) and (std.c.getenv("NANOVK_KV_BF16") == null);
         const one_kv_data_sz: u64 = (@as(u64, ATTN_NKV) * max_ctx * ATTN_HD * (if (kv_q8) @as(u64, 1) else @as(u64, 2)) + 255) & ~@as(u64, 255);
         const one_kv_sc_sz: u64 = if (kv_q8) ((@as(u64, ATTN_NKV) * max_ctx * 4 + 255) & ~@as(u64, 255)) else 0;
         const per_layer_kv_sz: u64 = 2 * one_kv_data_sz + 2 * one_kv_sc_sz;
-        const kv_layers: u64 = NUM_ATTN_LAYERS + (if (load_mtp) @as(u64, 1) else 0);
-        const vram_reserve: u64 = kv_layers * per_layer_kv_sz + (288 + 256) * 1024 * 1024;
+        const kv_layers: u64 = @as(u64, num_slots) * NUM_ATTN_LAYERS + (if (load_mtp) @as(u64, 1) else 0);
+        const vram_reserve: u64 = kv_layers * per_layer_kv_sz + (@as(u64, num_slots) * 80 + 464) * 1024 * 1024;
         var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
         // Auto-select full-VRAM vs HotExpertCache on discrete GPUs:
         // Qwen4 trunk + MTP + all 40x256 routed MoE weights need ~19.5 GiB (excl. 515 MiB embed_tokens & 11.9 GiB mmap PLE).
@@ -1689,20 +1705,21 @@ pub const Qwen4Model = struct {
             layers[i] = lw;
         }
 
-        // Allocate double-buffered GDN state slab (2 x 60 MiB = 120 MiB -> O(1) zero-cost commit on MTP accept!)
+        // Allocate multi-slot GDN state slab: (num_slots + 1) x 60 MiB (slot 0 ping-pong 0..1; slots 1..N-1 at 2..N)
         const one_state_sz: u64 = (@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4 + 255) & ~@as(u64, 255);
         const gdn_state_stride: u64 = NUM_GDN_LAYERS * one_state_sz;
-        const gdn_state_slab = try ctx.allocDeviceBuf(2 * gdn_state_stride);
+        const gdn_state_slab = try ctx.allocDeviceBuf((@as(u64, num_slots) + 1) * gdn_state_stride);
         errdefer ctx.freeBuf(gdn_state_slab);
         try ctx.zeroBuf(gdn_state_slab, 0, gdn_state_slab.size);
 
-        // Allocate GDN conv + rollback history + tiny spec input slab (~18 MiB total)
+        // Allocate multi-slot GDN conv + rollback history + tiny spec input slab
         const conv_sz: u64 = (3 * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255);
         const hist_sz: u64 = ((3 + MAX_BATCH) * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255);
         const sqkv_sz: u64 = (@as(u64, MAX_BATCH) * GDN_CONV_DIM * 2 + 255) & ~@as(u64, 255);
         const sab_sz: u64 = (@as(u64, MAX_BATCH) * GDN_NV * 2 + 255) & ~@as(u64, 255);
         const per_gdn_conv = conv_sz + hist_sz + sqkv_sz + 2 * sab_sz;
-        const gdn_conv_slab = try ctx.allocDeviceBuf(NUM_GDN_LAYERS * per_gdn_conv);
+        const conv_slot_stride: u64 = NUM_GDN_LAYERS * per_gdn_conv;
+        const gdn_conv_slab = try ctx.allocDeviceBuf(@as(u64, num_slots) * conv_slot_stride);
         errdefer ctx.freeBuf(gdn_conv_slab);
         try ctx.zeroBuf(gdn_conv_slab, 0, gdn_conv_slab.size);
 
@@ -1733,8 +1750,9 @@ pub const Qwen4Model = struct {
             };
         }
 
-        // Allocate FullAttention KV slab (BF16: 2 B/el; Q8_0: 1 B/el + f32 scale -> ~2x smaller!)
-        const attn_kv_slab = try ctx.allocDeviceBuf(NUM_ATTN_LAYERS * per_layer_kv_sz);
+        // Allocate FullAttention KV slab (num_slots x 10 layers; BF16 or Q8_0)
+        const kv_slot_stride: u64 = NUM_ATTN_LAYERS * per_layer_kv_sz;
+        const attn_kv_slab = try ctx.allocDeviceBuf(@as(u64, num_slots) * kv_slot_stride);
         errdefer ctx.freeBuf(attn_kv_slab);
         try ctx.zeroBuf(attn_kv_slab, 0, attn_kv_slab.size);
 
@@ -1793,11 +1811,12 @@ pub const Qwen4Model = struct {
             };
         }
 
-        const total_kv_mib = @as(f64, @floatFromInt((NUM_ATTN_LAYERS + @as(usize, if (load_mtp) 1 else 0)) * per_layer_kv_sz)) / (1024.0 * 1024.0);
-        std.debug.print("  KV cache: {s} ({d:.1} MiB @ max_ctx={d})\n", .{
+        const total_kv_mib = @as(f64, @floatFromInt(kv_layers * per_layer_kv_sz)) / (1024.0 * 1024.0);
+        std.debug.print("  KV cache: {s} ({d:.1} MiB @ max_ctx={d}, slots={d})\n", .{
             if (kv_q8) "Q8_0" else "BF16",
             total_kv_mib,
             max_ctx,
+            num_slots,
         });
 
         const hot_cache = if (store.keep_trunk_moe_in_ram) try HotExpertCache.init(ctx, &store) else null;
@@ -1826,7 +1845,10 @@ pub const Qwen4Model = struct {
             .gdn_state_stride = gdn_state_stride,
             .gdn_state_buf_idx = 0,
             .gdn_conv_slab = gdn_conv_slab,
+            .conv_slot_stride = conv_slot_stride,
             .attn_kv_slab = attn_kv_slab,
+            .kv_slot_stride = kv_slot_stride,
+            .num_slots = num_slots,
             .one_kv_data_sz = one_kv_data_sz,
             .one_kv_sc_sz = one_kv_sc_sz,
             .per_layer_kv_sz = per_layer_kv_sz,
@@ -1857,6 +1879,12 @@ pub const Qwen4Model = struct {
                     self.ctx.freeCmdBuf(slot.cb);
                     slot.cb = null;
                 }
+            }
+        }
+        for (&self.multi_cbs) |*b_arr| {
+            for (b_arr) |*slot| {
+                self.ctx.freeCmdBuf(slot.cb);
+                slot.cb = null;
             }
         }
         if (self.hot_cache) |*hc| hc.deinit(self.ctx);
@@ -1967,7 +1995,563 @@ pub const Qwen4Model = struct {
     }
 
     fn gdnStateAddr(self: *const Qwen4Model, gc: GdnCacheEntry) u64 {
+        if (self.gdn_state_override_off != 0) return gc.state_addr + self.gdn_state_override_off;
         return gc.state_addr + @as(u64, self.gdn_state_buf_idx) * self.gdn_state_stride;
+    }
+
+    /// Zeroes ONLY slot `slot`'s isolated VRAM KV rows (0..slot_pos), GDN state, GDN conv, and PLE conv state.
+    /// Leaves all other concurrent slots untouched (for stateless/PHI isolation during continuous micro-batching).
+    pub fn scrubSlot(self: *Qwen4Model, slot: u32) void {
+        if (slot >= self.num_slots) return;
+        const cur_p = if (slot == 0) @max(self.pos, self.slot_pos[0]) else self.slot_pos[slot];
+        const clear_pos: u32 = @min(self.max_ctx, cur_p + MAX_BATCH);
+        const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
+        const head_stride: u64 = @as(u64, self.max_ctx) * vec_bytes;
+        const scale_head_stride: u64 = @as(u64, self.max_ctx) * 4;
+        const data_clear: u64 = @as(u64, clear_pos) * vec_bytes;
+        const sc_clear: u64 = @as(u64, clear_pos) * 4;
+        const kv_base: u64 = @as(u64, slot) * self.kv_slot_stride;
+
+        var b = self.ctx.batch();
+        if (b.begin()) |_| {
+            if (slot == 0) {
+                b.fillZero(self.gdn_state_slab, 0, 2 * self.gdn_state_stride);
+            } else {
+                b.fillZero(self.gdn_state_slab, (@as(u64, slot) + 1) * self.gdn_state_stride, self.gdn_state_stride);
+            }
+            b.fillZero(self.gdn_conv_slab, @as(u64, slot) * self.conv_slot_stride, self.conv_slot_stride);
+            for (0..NUM_ATTN_LAYERS) |l| {
+                const lb = kv_base + @as(u64, l) * self.per_layer_kv_sz;
+                for (0..2) |bi| {
+                    const data_base = lb + @as(u64, bi) * self.one_kv_data_sz;
+                    for (0..ATTN_NKV) |h| {
+                        b.fillZero(self.attn_kv_slab, data_base + @as(u64, h) * head_stride, data_clear);
+                    }
+                }
+                if (self.kv_q8) {
+                    for (0..2) |bi| {
+                        const sc_base = lb + 2 * self.one_kv_data_sz + @as(u64, bi) * self.one_kv_sc_sz;
+                        for (0..ATTN_NKV) |h| {
+                            b.fillZero(self.attn_kv_slab, sc_base + @as(u64, h) * scale_head_stride, sc_clear);
+                        }
+                    }
+                }
+            }
+            if (slot == 0) {
+                if (self.mtp_kv_slab) |mkv| {
+                    const clear_mtp: u32 = @min(self.max_ctx, self.mtp_pos + MAX_BATCH);
+                    const mtp_data_clear: u64 = @as(u64, clear_mtp) * vec_bytes;
+                    const mtp_sc_clear: u64 = @as(u64, clear_mtp) * 4;
+                    for (0..2) |bi| {
+                        const data_base = @as(u64, bi) * self.one_kv_data_sz;
+                        for (0..ATTN_NKV) |h| b.fillZero(mkv, data_base + @as(u64, h) * head_stride, mtp_data_clear);
+                    }
+                    if (self.kv_q8) {
+                        for (0..2) |bi| {
+                            const sc_base = 2 * self.one_kv_data_sz + @as(u64, bi) * self.one_kv_sc_sz;
+                            for (0..ATTN_NKV) |h| b.fillZero(mkv, sc_base + @as(u64, h) * scale_head_stride, mtp_sc_clear);
+                        }
+                    }
+                }
+            }
+            b.submitAndWait() catch {};
+        } else |_| {}
+
+        const ple_off: usize = @intCast(self.sl.ple_conv_state + @as(u64, slot) * 9 * HC_DIM * 2);
+        std.crypto.secureZero(u8, self.scratch.mapped[ple_off .. ple_off + 9 * HC_DIM * 2]);
+        self.slot_pos[slot] = 0;
+        self.slot_ple_prev[slot] = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
+        if (slot == 0) {
+            self.gdn_state_buf_idx = 0;
+            self.pos = 0;
+            self.mtp_pos = 0;
+            self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
+        }
+    }
+
+    /// Prefills `tokens` directly into isolated slot `slot` (`0..num_slots-1`) using full coopmat prefill,
+    /// leaving all other concurrent slots untouched. Returns the first predicted next token (logits/cands in slot 0).
+    pub fn prefillSlot(
+        self: *Qwen4Model,
+        slot: u32,
+        tokens: []const u32,
+        ane_se: ?*const qwen4_ane.AneSharedExpertBank,
+    ) !u32 {
+        std.debug.assert(slot < self.num_slots and tokens.len > 0);
+        self.scrubSlot(slot);
+
+        const saved_pos = self.pos;
+        const saved_ple_prev = self.ple_prev_toks;
+        const saved_ple_st = self.sl.ple_conv_state;
+        const saved_gdn_ov = self.gdn_state_override_off;
+
+        const kv_off: u64 = @as(u64, slot) * self.kv_slot_stride;
+        const cv_off: u64 = @as(u64, slot) * self.conv_slot_stride;
+        const ple_off: u64 = @as(u64, slot) * 9 * HC_DIM * 2;
+
+        if (slot > 0) {
+            self.pos = 0;
+            self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
+            self.sl.ple_conv_state = saved_ple_st + ple_off;
+            self.gdn_state_override_off = (@as(u64, slot) + 1) * self.gdn_state_stride;
+            for (0..NUM_ATTN_LAYERS) |l| {
+                self.attn_caches[l].k_addr += kv_off;
+                self.attn_caches[l].v_addr += kv_off;
+                if (self.kv_q8) {
+                    self.attn_caches[l].k_scale_addr += kv_off;
+                    self.attn_caches[l].v_scale_addr += kv_off;
+                }
+            }
+            for (0..NUM_GDN_LAYERS) |l| {
+                self.gdn_caches[l].conv_addr += cv_off;
+            }
+        }
+        defer if (slot > 0) {
+            for (0..NUM_ATTN_LAYERS) |l| {
+                self.attn_caches[l].k_addr -= kv_off;
+                self.attn_caches[l].v_addr -= kv_off;
+                if (self.kv_q8) {
+                    self.attn_caches[l].k_scale_addr -= kv_off;
+                    self.attn_caches[l].v_scale_addr -= kv_off;
+                }
+            }
+            for (0..NUM_GDN_LAYERS) |l| {
+                self.gdn_caches[l].conv_addr -= cv_off;
+            }
+            self.pos = saved_pos;
+            self.ple_prev_toks = saved_ple_prev;
+            self.sl.ple_conv_state = saved_ple_st;
+            self.gdn_state_override_off = saved_gdn_ov;
+        };
+
+        var off: usize = 0;
+        var last_tok: u32 = 0;
+        while (off < tokens.len) {
+            const rem = tokens.len - off;
+            const take = @min(rem, 512);
+            const is_last = (off + take == tokens.len);
+            if (take <= MAX_BATCH) {
+                const br = try self.stepBatch(tokens[off .. off + take], is_last, false, false);
+                if (is_last) last_tok = br.next_toks[take - 1];
+            } else {
+                const pr = try self.prefillChunk(tokens[off .. off + take], is_last, false, ane_se);
+                if (is_last) last_tok = pr.next_tok;
+            }
+            off += take;
+        }
+        self.slot_pos[slot] = self.pos;
+        self.slot_ple_prev[slot] = self.ple_prev_toks;
+        return last_tok;
+    }
+
+    /// Continuous micro-batching decode step: advances `B = slots.len` (`1..MAX_SLOTS`) independent requests
+    /// by 1 token each in ONE single Vulkan submit, sharing all 40 layers of weights while keeping every
+    /// slot's KV cache, GDN recurrent state, GDN conv state, and PLE conv state 100% isolated in VRAM.
+    pub fn stepBatchMulti(
+        self: *Qwen4Model,
+        slots: []const u32,
+        tokens: []const u32,
+    ) !BatchResult {
+        std.debug.assert(slots.len >= 1 and slots.len <= MAX_SLOTS and slots.len == tokens.len);
+        const S: u32 = @intCast(slots.len);
+
+        const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
+        const ple_emb_dst: [*]u16 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.ple_emb))));
+        const ctrl_base = self.scratch.mapped + @as(usize, @intCast(self.sl.multi_ctrl));
+        const pos_arr: [*]u32 = @ptrCast(@alignCast(ctrl_base + 0));
+        const kv_arr: [*]u64 = @ptrCast(@alignCast(ctrl_base + 32));
+        const st_arr: [*]u64 = @ptrCast(@alignCast(ctrl_base + 96));
+        const cv_arr: [*]u64 = @ptrCast(@alignCast(ctrl_base + 160));
+        const ple_arr: [*]u64 = @ptrCast(@alignCast(ctrl_base + 224));
+
+        var max_pos: u32 = 0;
+        var tmp_hist: [2 + MAX_BATCH]u32 = undefined;
+        for (slots, 0..) |sl_id, i| {
+            std.debug.assert(sl_id < self.num_slots);
+            tok_dst[i] = tokens[i];
+            if (sl_id == 0) {
+                self.slot_pos[0] = self.pos;
+                self.slot_ple_prev[0] = self.ple_prev_toks;
+            }
+            self.ple_table.lookupBatch(tokens[i .. i + 1], &self.slot_ple_prev[sl_id], &tmp_hist, ple_emb_dst + i * DIM);
+            const p_i = self.slot_pos[sl_id];
+            if (p_i > max_pos) max_pos = p_i;
+            pos_arr[i] = p_i;
+            kv_arr[i] = @as(u64, sl_id) * self.kv_slot_stride;
+            st_arr[i] = @as(u64, if (sl_id == 0) @as(u32, self.gdn_state_buf_idx) else (sl_id + 1)) * self.gdn_state_stride;
+            cv_arr[i] = @as(u64, sl_id) * self.conv_slot_stride;
+            ple_arr[i] = @as(u64, sl_id) * 9 * HC_DIM * 2;
+        }
+
+        const bk = splitBucket(max_pos);
+        const cb_slot = &self.multi_cbs[S - 1][bk];
+        if (cb_slot.cb == null or cb_slot.cand_delta != self.cand_delta) {
+            if (cb_slot.cb == null) cb_slot.cb = try self.ctx.allocCmdBuf();
+            var rb = self.ctx.batchFor(cb_slot.cb);
+            try rb.beginReusable();
+            self.recordStepBatchMulti(&rb, S, max_pos);
+            try rb.end();
+            cb_slot.dispatches = rb.dispatches;
+            cb_slot.barriers = rb.barriers;
+            cb_slot.cand_delta = self.cand_delta;
+        }
+        try self.ctx.submitReusableAndWait(cb_slot.cb);
+
+        for (slots) |sl_id| {
+            self.slot_pos[sl_id] += 1;
+            if (sl_id == 0) {
+                self.pos = self.slot_pos[0];
+                self.ple_prev_toks = self.slot_ple_prev[0];
+            }
+        }
+
+        var res: BatchResult = .{
+            .next_toks = [_]u32{0} ** MAX_BATCH,
+            .max_logits = [_]f32{0.0} ** MAX_BATCH,
+            .count = S,
+            .dispatches = cb_slot.dispatches,
+            .barriers = cb_slot.barriers,
+        };
+        const tok_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_tok))));
+        const val_ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_val))));
+        for (0..S) |i| {
+            res.next_toks[i] = tok_ptr[i];
+            res.max_logits[i] = val_ptr[i];
+        }
+        return res;
+    }
+
+    fn recordStepBatchMulti(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        S: u32,
+        max_pos: u32,
+    ) void {
+        const ctrl_addr = self.sAddr(self.sl.multi_ctrl);
+
+        // 1. Embed affine8 g=64 + tile 4x -> hyper[S, 8192]
+        const emb_pc = EmbedAffine8Push{
+            .w_addr = self.embed_tokens.w,
+            .s_addr = self.embed_tokens.s,
+            .b_addr = self.embed_tokens.b,
+            .out_bf16 = self.dAddr(self.sl.hyper),
+            .tok_ids_addr = self.sAddr(self.sl.tok_ids),
+            .tok_id = 0,
+            .dim = DIM,
+            .group_size = 64,
+            .tile_count = HC_COUNT,
+        };
+        b.dispatch(self.pipes.embed_affine8, &emb_pc, S, 1, 1);
+        b.barrier();
+
+        // 2. All 40 decoder layers
+        for (0..NUM_LAYERS) |l| {
+            const lw = self.layers[l];
+
+            if (lw.has_ple) {
+                self.dispatchQmm8(b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, self.ple.value_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_val), DIM, DIM, 64, S, 0);
+                b.barrier();
+
+                const pg_pc = PlePostPush{
+                    .a_addr = self.dAddr(self.sl.ple_key),
+                    .b_addr = self.dAddr(self.sl.hyper),
+                    .c_addr = self.dAddr(self.sl.ple_val),
+                    .d_addr = self.ple.norm_key,
+                    .e_addr = self.ple.norm_query,
+                    .f_addr = self.ple.norm_conv,
+                    .g_addr = self.dAddr(self.sl.ple_gated),
+                    .h_addr = self.dAddr(self.sl.ple_conv_in),
+                    .dim = DIM,
+                    .S = S,
+                    .eps = RMS_EPS,
+                    .mode = 0,
+                };
+                b.dispatch(self.pipes.ple_post, &pg_pc, HC_COUNT, S, 1);
+                b.barrier();
+
+                // Mode 2: Multi-slot independent 1-token PLE dilated conv1d
+                const pc_pc = PlePostPush{
+                    .a_addr = self.dAddr(self.sl.ple_conv_in),
+                    .b_addr = self.dAddr(self.sl.ple_gated),
+                    .c_addr = self.dAddr(self.sl.hyper),
+                    .d_addr = self.ple.conv1d_w,
+                    .e_addr = self.sAddr(self.sl.ple_conv_state),
+                    .f_addr = ctrl_addr + 224,
+                    .g_addr = 0,
+                    .h_addr = 0,
+                    .dim = HC_DIM,
+                    .S = S,
+                    .eps = RMS_EPS,
+                    .mode = 2,
+                };
+                b.dispatch(self.pipes.ple_post, &pc_pc, (HC_DIM + 255) / 256, S, 1);
+                b.barrier();
+            }
+
+            // A. Attention / GDN Hyper-Connection Mix
+            self.recordHcMix(b, lw.attn_hc, S);
+
+            // B. Token Mixer
+            if (!lw.is_full_attn) {
+                const gc = self.gdn_caches[lw.gdn_idx];
+                self.dispatchQmm8(b, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_a, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_a), GDN_NV, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_b, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_b), GDN_NV, DIM, 64, S, 0);
+                b.barrier();
+
+                // Mode 5: Multi-slot independent 1-token Conv1d+SiLU+L2Norm
+                const cv_pc = GdnConvPush{
+                    .x_addr = self.dAddr(self.sl.gdn_qkv),
+                    .state_addr = gc.conv_addr,
+                    .w_addr = lw.gdn_conv_w,
+                    .out_addr = self.dAddr(self.sl.gdn_qkv_silu),
+                    .hist_addr = ctrl_addr + 160,
+                    .C = GDN_CONV_DIM,
+                    .key_dim = GDN_KEY_DIM,
+                    .S = S,
+                    .eps = RMS_EPS,
+                    .mode = 5,
+                };
+                b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, S, 1);
+                b.barrier();
+
+                // Multi-slot GDN Recurrence + Fused RMSNormGated (flags=15: write_y | write_state | fuse_rmsnorm | multi_slot)
+                const dl_pc = GdnDeltaPush{
+                    .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu),
+                    .a_addr = self.dAddr(self.sl.gdn_a),
+                    .b_addr = self.dAddr(self.sl.gdn_b),
+                    .A_log_addr = lw.gdn_A_log,
+                    .dt_bias_addr = lw.gdn_dt_bias,
+                    .state_addr = gc.state_addr,
+                    .state_out_addr = ctrl_addr + 96,
+                    .y_addr = self.dAddr(self.sl.gdn_y),
+                    .z_addr = self.dAddr(self.sl.gdn_z),
+                    .norm_w_addr = lw.gdn_norm_w,
+                    .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
+                    .sync_addr = self.dAddr(self.sl.gdn_sync),
+                    .S = S,
+                    .flags = 15,
+                    .eps = RMS_EPS,
+                };
+                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, S);
+                b.barrier();
+
+                self.dispatchQmm8Extra(b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
+                b.barrier();
+            } else {
+                const ac = self.attn_caches[lw.attn_idx];
+                self.dispatchQmm8(b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
+                b.barrier();
+
+                // Multi-slot Q/K RoPE + KV Cache Write (pos0 = 0xFFFFFFFF -> reads multi_ctrl pos[s] + kv_off[s])
+                self.dispatchAttnQkRopeDyn(b, ac, self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_k), self.dAddr(self.sl.attn_v), lw.q_norm, lw.k_norm, self.dAddr(self.sl.attn_q), 0xFFFFFFFF, S, ctrl_addr);
+                b.barrier();
+
+                // Multi-slot GQA SDPA (use max_pos to select Split-KV vs 1-pass, pass pos0 = 0xFFFFFFFF)
+                self.dispatchAttnSdpaMulti(b, ac, self.dAddr(self.sl.attn_q), self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_out), self.dAddr(self.sl.attn_split), max_pos, S, ctrl_addr);
+                b.barrier();
+
+                self.dispatchQmm8Extra(b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
+                b.barrier();
+            }
+
+            // D. MLP Hyper-Connection Mix
+            self.recordHcMix(b, lw.mlp_hc, S);
+
+            // E. SparseMoeBlock + Shared Expert (100% shared weights + automatic cross-request expert dedup!)
+            const pair_r = (S >= 2 and (S & 1) == 0);
+            const rp0 = MoeRouterPush{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .w_addr = lw.router_w,
+                .idx_out_addr = self.dAddr(self.sl.router_logits),
+                .w_out_addr = 0,
+                .dim = DIM,
+                .num_experts = NUM_EXPERTS,
+                .top_k = TOP_K,
+                .phase = if (S == 3) 3 else if (pair_r) 2 else 0,
+            };
+            b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (S == 3) 1 else if (pair_r) (S / 2) else S, 1);
+            const sh_gu = ShGateUpPush{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .gw_addr = lw.sh_gate.w,
+                .gs_addr = lw.sh_gate.s,
+                .gb_addr = lw.sh_gate.b,
+                .uw_addr = lw.sh_up.w,
+                .us_addr = lw.sh_up.s,
+                .ub_addr = lw.sh_up.b,
+                .out_addr = self.dAddr(self.sl.sh_mid),
+                .H = SHARED_INTER,
+                .K = DIM,
+            };
+            if (S == 2) {
+                b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+            } else if (S == 3) {
+                b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
+            } else {
+                b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
+            }
+            self.dispatchQmm8(b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
+            b.barrier();
+
+            const rp1 = MoeRouterPush{
+                .x_addr = self.dAddr(self.sl.router_logits),
+                .w_addr = self.expHitsAddr(l),
+                .idx_out_addr = self.dAddr(self.sl.top8_idx),
+                .w_out_addr = self.dAddr(self.sl.top8_w),
+                .dim = S,
+                .num_experts = NUM_EXPERTS,
+                .top_k = TOP_K,
+                .phase = 1,
+            };
+            b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
+            self.dispatchQmm8(b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
+            b.barrier();
+
+            const c_slot = self.expSlotAddr(l);
+            const c_pool = self.expPoolAddr(l);
+            const gu_pc = MoeGateUpPush{
+                .x_addr = self.dAddr(self.sl.mixed),
+                .gw_addr = lw.sw_gate.w,
+                .gs_addr = lw.sw_gate.s,
+                .gb_addr = lw.sw_gate.b,
+                .uw_addr = lw.sw_up.w,
+                .us_addr = lw.sw_up.s,
+                .ub_addr = lw.sw_up.b,
+                .idx_addr = self.dAddr(self.sl.top8_idx),
+                .out_addr = self.dAddr(self.sl.moe_mid),
+                .H = MOE_INTER,
+                .K = DIM,
+                .top_k = TOP_K,
+                .group_size = 64,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
+            };
+            if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
+                b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
+            } else {
+                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+            }
+            b.barrier();
+
+            const dnf = MoeDownFusedPush{
+                .mid_addr = self.dAddr(self.sl.moe_mid),
+                .w_addr = lw.sw_down.w,
+                .s_addr = lw.sw_down.s,
+                .b_addr = lw.sw_down.b,
+                .idx_addr = self.dAddr(self.sl.top8_idx),
+                .rw_addr = self.dAddr(self.sl.top8_w),
+                .sh_out_addr = self.dAddr(self.sl.sh_out),
+                .sh_egate_addr = self.dAddr(self.sl.sh_egate),
+                .hc_inject_addr = self.dAddr(self.sl.hc_inject),
+                .hyper_addr = self.dAddr(self.sl.hyper),
+                .M = DIM,
+                .K = MOE_INTER,
+                .S = S,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
+            };
+            if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
+                b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
+            } else {
+                b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+            }
+            b.barrier();
+        }
+
+        // 3. Final HC Mixer + Affine6 LM Head + Argmax / Candidate Compaction
+        self.recordHcMix(b, self.final_mixer, S);
+        const lm_pc = QmmAffine6Push{
+            .x_addr = self.dAddr(self.sl.mixed),
+            .w_addr = self.lm_head.w,
+            .s_addr = self.lm_head.s,
+            .b_addr = self.lm_head.b,
+            .y_addr = self.dAddr(self.sl.logits_bf16),
+            .M = VOCAB,
+            .K = DIM,
+            .group_size = 64,
+            .S = S,
+        };
+        if (S == 1) {
+            b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
+        } else if (S == 2) {
+            b.dispatch(self.pipes.qmm_affine6_s2, &lm_pc, (VOCAB + 3) / 4, 1, 1);
+        } else if (S == 3) {
+            b.dispatch(self.pipes.qmm_affine6_s3, &lm_pc, (VOCAB + 3) / 4, 1, 1);
+        } else {
+            b.dispatch(self.pipes.qmm_affine6, &lm_pc, (VOCAB + 3) / 4, (S + 7) / 8, 1);
+        }
+        b.barrier();
+        self.recordArgmaxFast(b, self.dAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, false);
+    }
+
+    fn dispatchAttnSdpaMulti(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        ac: AttnCacheEntry,
+        q_addr: u64,
+        qg_addr: u64,
+        out_addr: u64,
+        split_addr: u64,
+        max_pos: u32,
+        S: u32,
+        ctrl_addr: u64,
+    ) void {
+        const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
+        const use_split = (S <= MAX_BATCH and max_pos >= 256 and split_addr != 0);
+        const num_splits: u32 = if (max_pos >= 2048) 24 else if (max_pos >= 768) 16 else 8;
+        if (self.kv_q8) {
+            var pc = AttnSdpaQ8Push{
+                .q_addr = q_addr,
+                .qg_addr = qg_addr,
+                .k_cache_addr = ac.k_addr,
+                .v_cache_addr = ac.v_addr,
+                .k_scale_addr = ac.k_scale_addr,
+                .v_scale_addr = ac.v_scale_addr,
+                .out_addr = out_addr,
+                .split_addr = split_addr,
+                .pos0 = 0xFFFFFFFF,
+                .max_ctx = self.max_ctx,
+                .scale = sc,
+                .num_splits = if (use_split) num_splits else 1,
+                .phase = if (use_split) 1 else 0,
+                .pos_addr = ctrl_addr,
+            };
+            if (use_split) {
+                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                b.barrier();
+                pc.phase = 2;
+                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NH, S, 1);
+            } else {
+                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NH, S, 1);
+            }
+        } else {
+            var pc = AttnSdpaPush{
+                .q_addr = q_addr,
+                .qg_addr = qg_addr,
+                .k_cache_addr = ac.k_addr,
+                .v_cache_addr = ac.v_addr,
+                .out_addr = out_addr,
+                .split_addr = split_addr,
+                .pos0 = 0xFFFFFFFF,
+                .kv_stride = ac.kv_stride,
+                .scale = sc,
+                .num_splits = if (use_split) num_splits else 1,
+                .phase = if (use_split) 1 else 0,
+                .pos_addr = ctrl_addr,
+            };
+            if (use_split) {
+                b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NKV, S, num_splits);
+                b.barrier();
+                pc.phase = 2;
+                b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NH, S, 1);
+            } else {
+                b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NH, S, 1);
+            }
+        }
     }
 
     fn gdnAltStateAddr(self: *const Qwen4Model, gc: GdnCacheEntry) u64 {
@@ -3323,7 +3907,7 @@ pub const Qwen4Model = struct {
         const is_s1_plain = (S == 1 and compute_logits and !write_logits_f32 and !spec_verify and spec_fuse_drafts == 0 and self.dflash_tap_addr == 0);
         const is_s2_mtp1 = (S == 2 and compute_logits and !write_logits_f32 and spec_verify and spec_fuse_drafts == 1 and self.mtp != null and self.dflash_tap_addr == 0);
         const trunk_bk = splitBucket(self.pos);
-        const can_prerecord = is_s1_plain or (is_s2_mtp1 and trunk_bk == splitBucket(self.mtp_pos + 1));
+        const can_prerecord = (self.gdn_state_override_off == 0) and (is_s1_plain or (is_s2_mtp1 and trunk_bk == splitBucket(self.mtp_pos + 1)));
 
         var dispatches: u32 = 0;
         var barriers: u32 = 0;

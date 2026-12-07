@@ -33,16 +33,16 @@ shared float s_l[24];
 shared float s_a[8][256];
 
 void run_kv_loop(
-    uint kv_h, uint my_pos, uint kp_start, uint kp_step, uint lane,
+    uint64_t kv_off, uint kv_h, uint my_pos, uint kp_start, uint kp_step, uint lane,
     float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7,
     out float m, out float l,
     out float a0, out float a1, out float a2, out float a3,
     out float a4, out float a5, out float a6, out float a7
 ) {
-    Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr);
-    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
-    F32BufRO k_sc = F32BufRO(p.k_scale_addr);
-    F32BufRO v_sc = F32BufRO(p.v_scale_addr);
+    Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr + kv_off);
+    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr + kv_off);
+    F32BufRO k_sc = F32BufRO(p.k_scale_addr + kv_off);
+    F32BufRO v_sc = F32BufRO(p.v_scale_addr + kv_off);
     uint sc_base = kv_h * p.max_ctx;
     uint kv_base_v2 = sc_base * 32u;
 
@@ -122,8 +122,11 @@ void main() {
         return;
     }
 
-    uint pos0 = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
-    uint my_pos = pos0 + s;
+    bool multi_slot = (p.pos0 == 0xFFFFFFFFu && p.pos_addr != 0ul);
+    uint my_pos = multi_slot
+        ? UintBufRO(p.pos_addr).v[s]
+        : (((p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0) + s);
+    uint64_t kv_off = multi_slot ? U64BufRO(p.pos_addr + 32ul).v[s] : 0ul;
     uint hq = (p.phase == 1u) ? (gl_WorkGroupID.x * 8u + sg) : gl_WorkGroupID.x;
     uint kv_h = (p.phase == 1u) ? gl_WorkGroupID.x : (hq >> 3u);
 
@@ -140,7 +143,7 @@ void main() {
     float m, l, a0, a1, a2, a3, a4, a5, a6, a7;
     if (p.phase == 1u) {
         uint sp = gl_WorkGroupID.z;
-        run_kv_loop(kv_h, my_pos, sp, p.num_splits, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
+        run_kv_loop(kv_off, kv_h, my_pos, sp, p.num_splits, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
 
         uint part_idx = (s * 16u + hq) * p.num_splits + sp;
         Vec4BufRW split_v4 = Vec4BufRW(p.split_addr);
@@ -154,7 +157,7 @@ void main() {
         return;
     }
 
-    run_kv_loop(kv_h, my_pos, sg, 8u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
+    run_kv_loop(kv_off, kv_h, my_pos, sg, 8u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
 
     if (lane == 0u) {
         s_m[sg] = m;

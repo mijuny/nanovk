@@ -19,9 +19,9 @@ layout(push_constant) uniform Params {
     uint64_t z_addr;        // bf16 [S, 4096] (fused rmsnorm_gated input, or 0)
     uint64_t norm_w_addr;   // bf16 [128] (unfolded linear_attn.norm.weight)
     uint64_t norm_out_addr; // bf16 [S, 4096] (fused rmsnorm_gated output)
-    uint64_t sync_addr;     // [0..127]: coherent u32 done_cnt[32]; [128..]: coherent f32 wg_sq[S, 32, n_wx]
+    uint64_t sync_addr;     // [0..1023]: coherent u32 done_cnt[256]; [1024..]: coherent f32 wg_sq[S, 32, n_wx]
     uint S;                 // 1..512 (fused rmsnorm_gated supports S <= 16)
-    uint flags;             // bit 0: write_y, bit 1: write_state, bit 2: fuse_rmsnorm_gated
+    uint flags;             // bit 0: write_y, bit 1: write_state, bit 2: fuse_rmsnorm_gated, bit 3: multi_slot (wg.z=s)
     float eps;              // 1e-6
     uint _pad;
 } p;
@@ -47,8 +47,12 @@ void main() {
     uint hv = gl_WorkGroupID.y;                              // 0..31
     uint hk = hv >> 1u;                                      // 0..15 (Hv/Hk = 2)
     uint lane = gl_SubgroupInvocationID;                     // 0..31 (4 dk elements per lane = 1 vec4!)
+    bool multi_slot = (p.flags & 8u) != 0u;
+    uint ms = multi_slot ? gl_WorkGroupID.z : 0u;
+    uint64_t st_in_addr = multi_slot ? (p.state_addr + U64BufRO(p.state_out_addr).v[ms]) : p.state_addr;
+    uint64_t st_out_addr = multi_slot ? st_in_addr : p.state_out_addr;
 
-    Vec4BufRW st_v4 = Vec4BufRW(p.state_addr);
+    Vec4BufRW st_v4 = Vec4BufRW(st_in_addr);
     uint st0 = (hv * 128u + dv0) * 32u + lane;
     vec4 a = st_v4.v[st0 +  0u];
     vec4 b = st_v4.v[st0 + 32u];
@@ -80,13 +84,16 @@ void main() {
 
     float g_block = 0.0;
     float beta_block = 0.0;
+    uint t_begin = multi_slot ? ms : 0u;
+    uint t_end = multi_slot ? (ms + 1u) : p.S;
 
-    for (uint t = 0u; t < p.S; ++t) {
+    for (uint t = t_begin; t < t_end; ++t) {
+        uint lt = t - t_begin;
         // Compute 32 tokens of (g, beta) in parallel across all 32 lanes (32x fewer transcendental waves!)
-        uint sub_t = t & 31u;
+        uint sub_t = lt & 31u;
         if (sub_t == 0u) {
             uint tj = t + lane;
-            if (tj < p.S) {
+            if (tj < t_end) {
                 float av = bf16_to_f32(a_buf.v[tj * 32u + hv]) + dt_b;
                 float sp = (av > 20.0) ? av : log(1.0 + exp(av));
                 g_block = exp(neg_exp_A * sp);
@@ -152,7 +159,7 @@ void main() {
                     float r1 = uintBitsToFloat(b1 << 16u);
                     float r2 = uintBitsToFloat(b2 << 16u);
                     float r3 = uintBitsToFloat(b3 << 16u);
-                    s_sg_sq[t][gl_SubgroupID] = (r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3);
+                    s_sg_sq[lt][gl_SubgroupID] = (r0 * r0 + r1 * r1) + (r2 * r2 + r3 * r3);
                 } else {
                     y_v2.v[t * 1024u + y_v2_off] = y_pack;
                 }
@@ -161,7 +168,7 @@ void main() {
     }
 
     if (do_st) {
-        Vec4BufRW st_out = Vec4BufRW(p.state_out_addr);
+        Vec4BufRW st_out = Vec4BufRW(st_out_addr);
         st_out.v[st0 +  0u] = a;
         st_out.v[st0 + 32u] = b;
         st_out.v[st0 + 64u] = c;
@@ -173,20 +180,22 @@ void main() {
         uint tid = gl_LocalInvocationID.x;
         uint wx = gl_WorkGroupID.x;
         uint n_wx = gl_NumWorkGroups.x;
+        uint cnt_idx = ms * 32u + hv;
         if (tid == 0u) {
-            F32BufCoh wsq = F32BufCoh(p.sync_addr + 128ul);
-            for (uint t = 0u; t < p.S; ++t) {
-                float w_sum = (s_sg_sq[t][0u] + s_sg_sq[t][1u]) + (s_sg_sq[t][2u] + s_sg_sq[t][3u]);
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
+            for (uint t = t_begin; t < t_end; ++t) {
+                uint lt = t - t_begin;
+                float w_sum = (s_sg_sq[lt][0u] + s_sg_sq[lt][1u]) + (s_sg_sq[lt][2u] + s_sg_sq[lt][3u]);
                 wsq.v[(t * 32u + hv) * n_wx + wx] = w_sum;
             }
             memoryBarrierBuffer();
-            uint prev = atomicAdd(UintBufCoh(p.sync_addr).v[hv], 1u);
+            uint prev = atomicAdd(UintBufCoh(p.sync_addr).v[cnt_idx], 1u);
             s_is_last = (prev == (n_wx - 1u)) ? 1u : 0u;
         }
         barrier();
         if (s_is_last != 0u) {
             memoryBarrierBuffer();
-            F32BufCoh wsq = F32BufCoh(p.sync_addr + 128ul);
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
             Uvec2BufCoh y_coh = Uvec2BufCoh(p.y_addr);
             Uvec2BufRO w_v2 = Uvec2BufRO(p.norm_w_addr);
             Uvec2BufRO z_v2 = Uvec2BufRO(p.z_addr);
@@ -198,7 +207,7 @@ void main() {
             float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
             float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
 
-            for (uint t = gl_SubgroupID; t < p.S; t += 4u) {
+            for (uint t = t_begin + gl_SubgroupID; t < t_end; t += 4u) {
                 float sum_sq = 0.0;
                 uint sq_base = (t * 32u + hv) * n_wx;
                 for (uint wi = 0u; wi < n_wx; ++wi) {
@@ -231,7 +240,7 @@ void main() {
             }
             barrier();
             if (tid == 0u) {
-                UintBufCoh(p.sync_addr).v[hv] = 0u;
+                UintBufCoh(p.sync_addr).v[cnt_idx] = 0u;
             }
         }
     }

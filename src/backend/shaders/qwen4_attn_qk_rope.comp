@@ -56,8 +56,11 @@ void main() {
     uint wg = gl_WorkGroupID.x;
     uint s = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint pos0 = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
-    uint my_pos = pos0 + s;
+    bool multi_slot = (p.pos0 == 0xFFFFFFFFu && p.pos_addr != 0ul);
+    uint my_pos = multi_slot
+        ? UintBufRO(p.pos_addr).v[s]
+        : (((p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0) + s);
+    uint64_t kv_off = multi_slot ? U64BufRO(p.pos_addr + 32ul).v[s] : 0ul;
 
     if (wg < 16u) {
         if (p.q_out_addr == 0ul) return;
@@ -69,10 +72,10 @@ void main() {
         uint h = wg - 16u;
         float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 512u + h * 256u + tid]);
         float rot = norm_partial_rope(v, p.k_norm_addr, my_pos, tid);
-        U16BufWO(p.k_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = f32_to_bf16(rot);
+        U16BufWO(p.k_cache_addr + kv_off).v[h * p.kv_stride + my_pos * 256u + tid] = f32_to_bf16(rot);
     } else {
         uint h = wg - 18u;
         uint16_t vv = U16BufRO(p.v_in_addr).v[s * 512u + h * 256u + tid];
-        U16BufWO(p.v_cache_addr).v[h * p.kv_stride + my_pos * 256u + tid] = vv;
+        U16BufWO(p.v_cache_addr + kv_off).v[h * p.kv_stride + my_pos * 256u + tid] = vv;
     }
 }

@@ -181,6 +181,53 @@ void main() {
             s1 = s2;
             s2 = x;
         }
+    } else if (p.mode == 5u) {
+        // Mode 5: Multi-slot independent 1-token fused conv1d + SiLU + L2 norm Q/K!
+        // Dispatch: (64, B, 1), local_size_x = 128; p.hist_addr holds u64 conv_off[B] from p.state_addr!
+        uint wg = gl_WorkGroupID.x;
+        uint s = gl_WorkGroupID.y;
+        uint tid = gl_LocalInvocationID.x;
+        uint c = wg * 128u + tid;
+        if (c >= p.C) return;
+
+        uint64_t cv_off = U64BufRO(p.hist_addr).v[s];
+        U16BufRW st = U16BufRW(p.state_addr + cv_off);
+        float s0 = bf16_to_f32(st.v[0u * p.C + c]);
+        float s1 = bf16_to_f32(st.v[1u * p.C + c]);
+        float s2 = bf16_to_f32(st.v[2u * p.C + c]);
+
+        uvec2 wv = Uvec2BufRO(p.w_addr).v[c];
+        float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
+
+        U16BufRO xb = U16BufRO(p.x_addr);
+        U16BufWO ob = U16BufWO(p.out_addr);
+        bool do_norm = (wg < 32u);
+        float head_scale = (wg < 16u) ? 0.08838834764831845 : 1.0;
+
+        uint16_t raw = xb.v[s * p.C + c];
+        float x = bf16_to_f32(raw);
+        float csum = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        float y = csum / (1.0 + exp(-csum));
+        uint16_t y_b16 = f32_to_bf16(y);
+
+        if (do_norm) {
+            float yf = bf16_to_f32(y_b16);
+            float sg = subgroupAdd(yf * yf);
+            if (subgroupElect()) sg_sq[gl_SubgroupID] = sg;
+            barrier();
+            float sum_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+            float sc = inversesqrt(sum_sq + p.eps) * head_scale;
+            ob.v[s * p.C + c] = f32_to_bf16(yf * sc);
+        } else {
+            ob.v[s * p.C + c] = y_b16;
+        }
+
+        st.v[0u * p.C + c] = f32_to_bf16(s1);
+        st.v[1u * p.C + c] = f32_to_bf16(s2);
+        st.v[2u * p.C + c] = raw;
     } else if (p.mode == 4u) {
         // Mode 4: Update conv_state[0..2] from x_addr[S-3..S-1] (requires S >= 3; 64 WGs, <0.02 ms!)
         uint c = gl_GlobalInvocationID.x;

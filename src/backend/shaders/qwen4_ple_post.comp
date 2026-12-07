@@ -117,6 +117,52 @@ void main() {
             float gv = bf16_to_f32(gated_out.v[hc_base + i]);
             conv_out.v[hc_base + i] = f32_to_bf16((gv * ic) * bf16_to_f32(nc.v[w_base + i]));
         }
+    } else if (p.mode == 2u) {
+        // Mode 2: Multi-slot independent 1-token dilated conv1d (dispatch: (ceil(8192/256), B, 1))
+        // p.f_addr points to u64 ple_off[B] byte offsets from p.e_addr (per-slot ple_conv_state)!
+        uint ch = gl_GlobalInvocationID.x;
+        if (ch >= p.dim) return;
+        uint s = gl_WorkGroupID.y;
+        uint C = p.dim;
+
+        uint64_t st_off = U64BufRO(p.f_addr).v[s];
+        U16BufRW st = U16BufRW(p.e_addr + st_off);
+        float st0 = bf16_to_f32(st.v[0u * C + ch]);
+        float st1 = bf16_to_f32(st.v[1u * C + ch]);
+        float st2 = bf16_to_f32(st.v[2u * C + ch]);
+        float st3 = bf16_to_f32(st.v[3u * C + ch]);
+        float st4 = bf16_to_f32(st.v[4u * C + ch]);
+        float st5 = bf16_to_f32(st.v[5u * C + ch]);
+        float st6 = bf16_to_f32(st.v[6u * C + ch]);
+        float st7 = bf16_to_f32(st.v[7u * C + ch]);
+        float st8 = bf16_to_f32(st.v[8u * C + ch]);
+
+        U16BufRO cw = U16BufRO(p.d_addr);
+        float w0 = bf16_to_f32(cw.v[ch * 4u + 0u]);
+        float w1 = bf16_to_f32(cw.v[ch * 4u + 1u]);
+        float w2 = bf16_to_f32(cw.v[ch * 4u + 2u]);
+        float w3 = bf16_to_f32(cw.v[ch * 4u + 3u]);
+
+        U16BufRO cin = U16BufRO(p.a_addr);
+        U16BufRO gated = U16BufRO(p.b_addr);
+        U16BufRW hyp = U16BufRW(p.c_addr);
+
+        float x = bf16_to_f32(cin.v[s * C + ch]);
+        float csum = st0 * w0 + st3 * w1 + st6 * w2 + x * w3;
+        float c_silu = csum / (1.0 + exp(-csum));
+        float ple_val = bf16_to_f32(gated.v[s * C + ch]) + c_silu;
+        float hv = bf16_to_f32(hyp.v[s * C + ch]);
+        hyp.v[s * C + ch] = f32_to_bf16(hv + ple_val);
+
+        st.v[0u * C + ch] = f32_to_bf16(st1);
+        st.v[1u * C + ch] = f32_to_bf16(st2);
+        st.v[2u * C + ch] = f32_to_bf16(st3);
+        st.v[3u * C + ch] = f32_to_bf16(st4);
+        st.v[4u * C + ch] = f32_to_bf16(st5);
+        st.v[5u * C + ch] = f32_to_bf16(st6);
+        st.v[6u * C + ch] = f32_to_bf16(st7);
+        st.v[7u * C + ch] = f32_to_bf16(st8);
+        st.v[8u * C + ch] = f32_to_bf16(x);
     } else {
         // Mode 1: dilated conv1d (k=4, dilation=3, state_len=9) + SiLU + add gated + add hyper
         uint ch = gl_GlobalInvocationID.x;
