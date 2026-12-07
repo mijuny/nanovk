@@ -1689,7 +1689,9 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             defer mbuf.deinit(allocator);
             var ts_b: [64]u8 = undefined;
             const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
-            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, ts_s) catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
             mbuf.appendSlice(allocator, ts_s) catch continue;
             mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
             chat_mod.appendJsonString(&mbuf, allocator, cfg.model_dir) catch continue;
