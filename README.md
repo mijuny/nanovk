@@ -27,6 +27,33 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 ---
 
+## AMD RDNA 4 Discrete GPU Benchmarks (`amd-rdna4` Branch — RX 9060 XT 16 GB, Mesa RADV 26.2.5)
+
+Measured on Arch/Omarchy Linux (`valimo`: Threadripper PRO 3995WX, 62 GiB RAM, **AMD Radeon RX 9060 XT 16 GB** Navi 44 / `RADV GFX1200`, ~10.6 GiB free VRAM with desktop running, ReBAR enabled).
+
+| Model & Workload | Unmodified Wave64 (`3910b09`) | Wave32 Baseline (`2f5609e`) | `amd-rdna4` Optimized | Notes |
+|---|---:|---:|---:|---|
+| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`, 1600 tok, 64K Q8 KV) | — | — | **121.45 tok/s** | `spec=98.4%`, `ng=1424/133` O(1) suffix lookup, `hot=96.6%` |
+| **Qwen4-35B-A3B** Live SSE Hot Codegen (`temp=0.6`, 384 tok, 64K Q8 KV) | — | — | **91.83 tok/s** | `spec=80.4%`, `hot=98.7%`, `123 ms` prefill |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`, 256 tok Zig) | corrupt | 58.70 tok/s (`hot=82.5%`) | **72.04 tok/s** (`+22.7%`) | `hot=96.6%` (4,562 slots / 7.52 GiB across 3 slabs) |
+| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (256 tok Zig) | corrupt | 49.22 tok/s (`hot=80.8%`) | **57.47 tok/s** (`+16.8%`) | `hot=96.8%` (4,820 slots / 7.94 GiB across 3 slabs) |
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`coopmat` WMMA) | — | — | **1,511.8 tok/s** (`338.7 ms`) | 6.37x over `S=16` (`237.3 tok/s`), `next_tok=271` |
+| **Qwen4-35B-A3B** Live `pi` CLI Codegen & Agentic Tool Calls | — | — | **76.5 / 61.4 tok/s** | 91.5% prefix KV cache hit (`8.60 s` full read+answer) |
+| **Qwen4-35B-A3B** Live `opencode` CLI Codegen & Tool Calls | — | — | **58.1 / 60.4 tok/s** | `8,689/11,336` prefix cached, `100%` MTP accept |
+| **Inkling-2-Mini** Markov MTP (`gamma=1`, 256 tok Zig) | crash (`-4`) | — | **36.46 tok/s** | `hot=98.7%` (NVFP4 multi-slab cache), `draft=3.17 ms` |
+| **Inkling-2-Mini** Markov MTP (`gamma=4`, 256 tok Zig) | crash (`-4`) | 8.17 tok/s (diverged) | **30.37 tok/s** (**3.72x**) | **256/256 exact** `GEN == MTP` parity |
+| **Inkling-2-Mini** Plain `S=1` Decode (256 tok Zig) | corrupt (`2 2 2`) | 19.56 tok/s (19.2 s load) | **34.60 tok/s** (**+76.9%**) | `hot=96.9%` (1,902/2,944 slots / 7.93 GiB), `7.9 s` load |
+| **VRAM Sustained Bandwidth** (`512 MiB x 20` BDA) | — | — | **316.3 GB/s** | 98.8% of 320 GB/s GDDR6 bus |
+
+### Key AMD RDNA 4 / Mesa RADV Engineering Notes (`amd-rdna4`)
+
+1. **Vulkan 1.3 `subgroupSizeControl` Wave32 Enforcement:** RADV GFX1200 defaults to Wave64 (`subgroupSize = 64`), which broke shaders assuming 32-lane subgroups. Enabling `subgroupSizeControl` + `computeFullSubgroups` and chaining `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{ .requiredSubgroupSize = 32 }` onto compute pipelines restores exact Wave32 execution and full `16x16x16` WMMA cooperative matrix throughput.
+2. **Multi-Slab 64-bit BDA `HotExpertCache` (Bypassing RADV's 4 GiB `maxBufferSize`):** RADV caps single Vulkan allocations at `4.00 GiB - 4 B`. Upgrading both Qwen4 (`SLOT_BYTES = 0x1a7000`) and Inkling-2-Mini (`SLOT_BYTES = 0x445800`) hot expert caches to store direct 64-bit BDA addresses across up to 8 slabs fills all available VRAM (~7.4–7.9 GiB, 96.6–98.7% VRAM hit rate) on 16 GB discrete GPUs.
+3. **Discrete-GPU Memory & TTM Policies:** Prefer `HOST_CACHED` GTT for host-resident MoE slabs, keep MTP MoE & Inkling Layer 23 MXFP8 + scratch/KV/conv buffers in `DEVICE_LOCAL` VRAM with explicit `barrierTransferToCompute()` barriers, skip background 14 GiB PLE `MADV_POPULATE_READ` warmup on discrete hosts (avoids swap thrashing; opt-in via `NANOVK_WAIT_PLE=1`), and retry `VK_EXT_memory_budget` once after 150 ms to avoid stale `amdgpu` TTM reclaim readings on back-to-back runs.
+4. **OpenCode & Pi Serving Ready:** Added O(1) multi-length suffix prompt-lookup (`src/prompt_lookup.zig`) with KV-only MTP catchup, advertised `qwen4-35b-a3b` on `/v1/models`, and mapped standard OpenAI `reasoning_effort` aliases (`none`, `minimal`, `medium`) alongside `off`/`low`/`high`/`xhigh`.
+
+---
+
 ## Performance Progression
 
 ### Qwen4-35B-A3B Decode Throughput (tok/s)
@@ -317,7 +344,9 @@ NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-dflash2 /path/to/qwen4-35b-a3b-oq4e
 | **`v0.1.1`** | `d192ccd` | Renamed to `nanovk`; GPU candidate compaction (`qwen4_cand_compact.comp`), lazy `resetCache()`, batched SSE -> **102.95 tok/s** live `temp=0.6` SSE (`0.325 s` TTFT) |
 | **M8 (`v0.2.0`)** | `1dc2d6f` | 1-submit fused MTP verify+draft (**112.91 tok/s** CLI, **108.8–112.4 tok/s** SSE), lean `S=3`, single-submit MTP chunk catchup, **898.7 tok/s** Dual-ANE prefill |
 | **M9 (`v0.3.0`)** | `f178941` | **1,004.2 tok/s** Asymmetric Dual-ANE prefill (320 handles, double-buffered Q4 MoE + zero-spill FlashAttn-2), **860.7 eff. tok/s** live 4K HTTP, **118.2 tok/s** live hybrid 6-gram + MTP SSE |
-| **M10 (`v0.4.0`)** | latest | **96K Q8_0 KV cache** (`1.05 GiB`, 512/512 exact), **O(1) multi-length suffix lookup** (`K=4..11`, **155.4 tok/s** file edits, **126.0 tok/s** at 8.3K ctx), 33-WG `S>=4` HC (`S=8: 47.43 ms`), upgraded DFlash2 (**87.75 tok/s**) |
+| **M10 (`v0.4.0`)** | `1462835` | **96K Q8_0 KV cache** (`1.05 GiB`, 512/512 exact), **O(1) multi-length suffix lookup** (`K=4..11`, **155.4 tok/s** file edits, **126.0 tok/s** at 8.3K ctx), 33-WG `S>=4` HC (`S=8: 47.43 ms`), upgraded DFlash2 (**87.75 tok/s**) |
+| **`nvidia-discrete`** | `3e8c924` | Unified discrete GPU VRAM/PCIe backend, portable `VK_KHR_cooperative_matrix` prefill (**727.6 tok/s** on RTX 3070 Ti 8 GB), GQA 8-Head Shared Split-KV SDPA (**+31.4%** 21K decode on M1 Ultra), 2-slot pinned-RAM KV archive (**13.5 ms** 21K restore on M1 Ultra, **29.6 ms** 10K restore on RTX 3070 Ti) |
+| **`amd-rdna4`** | `2f5609e`..`6c83b7b` | AMD RDNA 4 / Mesa RADV support: Wave32 `subgroupSizeControl`, multi-slab BDA `HotExpertCache` (Qwen4 & Inkling-2-Mini NVFP4), discrete VRAM Inkling-2-Mini (`256/256` parity), O(1) suffix prompt-lookup -> **121.45 tok/s** SSE edit, **91.83 tok/s** SSE codegen, **1,511.8 tok/s** `S=512` prefill on RX 9060 XT 16 GB |
 
 ---
 
