@@ -234,6 +234,7 @@ const AttnQkRopePush = extern struct {
     kv_stride: u32,
     rope_theta: f32,
     eps: f32,
+    pos_addr: u64 = 0,
 };
 
 const AttnQkRopeQ8Push = extern struct {
@@ -251,6 +252,7 @@ const AttnQkRopeQ8Push = extern struct {
     max_ctx: u32,
     rope_theta: f32,
     eps: f32,
+    pos_addr: u64 = 0,
 };
 
 const AttnSdpaPush = extern struct {
@@ -266,6 +268,7 @@ const AttnSdpaPush = extern struct {
     num_splits: u32 = 1,
     phase: u32 = 0,
     _pad: u32 = 0,
+    pos_addr: u64 = 0,
 };
 
 const AttnSdpaQ8Push = extern struct {
@@ -283,6 +286,7 @@ const AttnSdpaQ8Push = extern struct {
     num_splits: u32 = 1,
     phase: u32 = 0,
     _pad: u32 = 0,
+    pos_addr: u64 = 0,
 };
 
 const AttnFlashQ8Push = extern struct {
@@ -1102,6 +1106,7 @@ const ScratchLayout = struct {
     mtp_prev_tail: u64, // bf16 [HC_DIM]
     mtp_draft_toks: u64, // u32 [MAX_BATCH]
     mtp_spec_toks: u64, // u32 [MAX_BATCH] (GPU-built speculative MTP seed tokens!)
+    step_ctrl: u64, // u32 [4]: [0]=pos, [1]=mtp_pos, [2]=mtp_pos_last (for pre-recorded command buffers)
     total_size: u64,
 
     fn compute() ScratchLayout {
@@ -1179,6 +1184,7 @@ const ScratchLayout = struct {
         l.mtp_prev_tail = alloc(&off, HC_DIM * 2);
         l.mtp_draft_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.mtp_spec_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
+        l.step_ctrl = alloc(&off, 16);
         l.total_size = off;
         return l;
     }
@@ -1475,6 +1481,22 @@ pub const Qwen4Model = struct {
     pos: u32,
     cand_delta: f32 = 0.0,
     dflash_tap_addr: u64 = 0,
+    // Pre-recorded reusable command buffers: [mode: 0=S1 plain, 1=S2 verify+draft1][gdn_buf_idx: 0..1][split_bucket: 0..3]
+    step_cbs: [2][2][4]StepCbSlot = std.mem.zeroes([2][2][4]StepCbSlot),
+
+    const StepCbSlot = struct {
+        cb: vk_ctx.vk.VkCommandBuffer = null,
+        dispatches: u32 = 0,
+        barriers: u32 = 0,
+        cand_delta: f32 = -1.0,
+    };
+
+    fn splitBucket(p: u32) usize {
+        if (p >= 2048) return 3;
+        if (p >= 768) return 2;
+        if (p >= 256) return 1;
+        return 0;
+    }
 
     fn loadQuant(store: *const weights.WeightStore, comptime fmt: []const u8, args: anytype) !QuantLinear {
         var b1: [256]u8 = undefined;
@@ -1825,6 +1847,14 @@ pub const Qwen4Model = struct {
     }
 
     pub fn deinit(self: *Qwen4Model) void {
+        for (&self.step_cbs) |*mode_arr| {
+            for (mode_arr) |*gdn_arr| {
+                for (gdn_arr) |*slot| {
+                    self.ctx.freeCmdBuf(slot.cb);
+                    slot.cb = null;
+                }
+            }
+        }
         if (self.hot_cache) |*hc| hc.deinit(self.ctx);
         if (self.prefill_io) |pio| self.ctx.freeBuf(pio);
         if (self.prefill_scratch) |ps| self.ctx.freeBuf(ps);
@@ -2112,6 +2142,23 @@ pub const Qwen4Model = struct {
         pos0: u32,
         S: u32,
     ) void {
+        self.dispatchAttnQkRopeDyn(b, ac, qg_in_addr, k_in_addr, v_in_addr, q_norm_addr, k_norm_addr, q_out_addr, pos0, S, 0);
+    }
+
+    fn dispatchAttnQkRopeDyn(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        ac: AttnCacheEntry,
+        qg_in_addr: u64,
+        k_in_addr: u64,
+        v_in_addr: u64,
+        q_norm_addr: u64,
+        k_norm_addr: u64,
+        q_out_addr: u64,
+        pos0: u32,
+        S: u32,
+        pos_addr: u64,
+    ) void {
         if (self.kv_q8) {
             const pc = AttnQkRopeQ8Push{
                 .qg_in_addr = qg_in_addr,
@@ -2128,6 +2175,7 @@ pub const Qwen4Model = struct {
                 .max_ctx = self.max_ctx,
                 .rope_theta = ROPE_THETA,
                 .eps = RMS_EPS,
+                .pos_addr = pos_addr,
             };
             b.dispatch(self.pipes.attn_qk_rope_q8, &pc, 20, S, 1);
         } else {
@@ -2144,6 +2192,7 @@ pub const Qwen4Model = struct {
                 .kv_stride = ac.kv_stride,
                 .rope_theta = ROPE_THETA,
                 .eps = RMS_EPS,
+                .pos_addr = pos_addr,
             };
             b.dispatch(self.pipes.attn_qk_rope, &pc, 20, S, 1);
         }
@@ -2159,6 +2208,21 @@ pub const Qwen4Model = struct {
         split_addr: u64,
         pos0: u32,
         S: u32,
+    ) void {
+        self.dispatchAttnSdpaDyn(b, ac, q_addr, qg_addr, out_addr, split_addr, pos0, S, 0);
+    }
+
+    fn dispatchAttnSdpaDyn(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        ac: AttnCacheEntry,
+        q_addr: u64,
+        qg_addr: u64,
+        out_addr: u64,
+        split_addr: u64,
+        pos0: u32,
+        S: u32,
+        pos_addr: u64,
     ) void {
         const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
         const use_split = (S <= MAX_BATCH and pos0 >= 256 and split_addr != 0);
@@ -2178,6 +2242,7 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .num_splits = if (use_split) num_splits else 1,
                 .phase = if (use_split) 1 else 0,
+                .pos_addr = pos_addr,
             };
             if (use_split) {
                 b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
@@ -2200,6 +2265,7 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .num_splits = if (use_split) num_splits else 1,
                 .phase = if (use_split) 1 else 0,
+                .pos_addr = pos_addr,
             };
             if (use_split) {
                 b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NKV, S, num_splits);
@@ -2502,6 +2568,23 @@ pub const Qwen4Model = struct {
         compute_logits: bool,
         out_slot: u64,
     ) void {
+        self.recordMtpStepOnSlotDyn(b, mtp, tok_ids_addr, hidden_in_addr, S, pos0, out_tok_addr, compute_logits, out_slot, 0, 0);
+    }
+
+    fn recordMtpStepOnSlotDyn(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        mtp: MtpWeights,
+        tok_ids_addr: u64,
+        hidden_in_addr: u64,
+        S: u32,
+        pos0: u32,
+        out_tok_addr: u64,
+        compute_logits: bool,
+        out_slot: u64,
+        pos_addr_qk: u64,
+        pos_addr_sdpa: u64,
+    ) void {
         // 1. Embed affine8 (tile_count=1) -> ple_emb[S, 2048] (in VRAM scratch!)
         const emb_pc = EmbedAffine8Push{
             .w_addr = self.embed_tokens.w,
@@ -2548,7 +2631,7 @@ pub const Qwen4Model = struct {
         self.dispatchQmm8(b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
         b.barrier();
 
-        self.dispatchAttnQkRope(
+        self.dispatchAttnQkRopeDyn(
             b,
             ac,
             self.dAddr(self.sl.attn_qg),
@@ -2559,6 +2642,7 @@ pub const Qwen4Model = struct {
             if (compute_logits) self.dAddr(self.sl.attn_q) else 0,
             pos0,
             S,
+            pos_addr_qk,
         );
         b.barrier();
 
@@ -2572,7 +2656,7 @@ pub const Qwen4Model = struct {
         const last_s: u64 = @as(u64, S - 1);
         const last_h_addr = self.dAddr(self.sl.hyper) + last_s * HC_DIM * 2;
 
-        self.dispatchAttnSdpa(
+        self.dispatchAttnSdpaDyn(
             b,
             ac,
             self.dAddr(self.sl.attn_q) + last_s * ATTN_Q_DIM * 2,
@@ -2581,6 +2665,7 @@ pub const Qwen4Model = struct {
             self.dAddr(self.sl.attn_split),
             pos0 + (S - 1),
             1,
+            pos_addr_sdpa,
         );
         b.barrier();
 
@@ -3229,8 +3314,85 @@ pub const Qwen4Model = struct {
         const ple_emb_dst: [*]u16 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.ple_emb))));
         self.ple_table.lookupBatch(tokens, &self.ple_prev_toks, &self.ple_tok_hist, ple_emb_dst);
 
-        var b = self.ctx.batch();
-        try b.begin();
+        // Pre-recorded ping/pong command buffer fast path for S=1 plain decode & S=2 fused MTP verify+draft!
+        // Eliminates ~1,400 CPU vkCmd* recording calls per token; dynamic pos/mtp_pos read from 16-byte step_ctrl.
+        const is_s1_plain = (S == 1 and compute_logits and !write_logits_f32 and !spec_verify and spec_fuse_drafts == 0 and self.dflash_tap_addr == 0);
+        const is_s2_mtp1 = (S == 2 and compute_logits and !write_logits_f32 and spec_verify and spec_fuse_drafts == 1 and self.mtp != null and self.dflash_tap_addr == 0);
+        const trunk_bk = splitBucket(self.pos);
+        const can_prerecord = is_s1_plain or (is_s2_mtp1 and trunk_bk == splitBucket(self.mtp_pos + 1));
+
+        var dispatches: u32 = 0;
+        var barriers: u32 = 0;
+        if (can_prerecord) {
+            const ctrl: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.step_ctrl))));
+            ctrl[0] = self.pos;
+            ctrl[1] = self.mtp_pos;
+            ctrl[2] = self.mtp_pos + 1;
+            const mode_idx: usize = if (is_s2_mtp1) 1 else 0;
+            const slot = &self.step_cbs[mode_idx][self.gdn_state_buf_idx][trunk_bk];
+            if (slot.cb == null or slot.cand_delta != self.cand_delta) {
+                if (slot.cb == null) slot.cb = try self.ctx.allocCmdBuf();
+                var rb = self.ctx.batchFor(slot.cb);
+                try rb.beginReusable();
+                self.recordStepBatch(&rb, S, compute_logits, write_logits_f32, spec_verify, spec_fuse_drafts, true);
+                try rb.end();
+                slot.dispatches = rb.dispatches;
+                slot.barriers = rb.barriers;
+                slot.cand_delta = self.cand_delta;
+            }
+            try self.ctx.submitReusableAndWait(slot.cb);
+            dispatches = slot.dispatches;
+            barriers = slot.barriers;
+        } else {
+            var b = self.ctx.batch();
+            try b.begin();
+            self.recordStepBatch(&b, S, compute_logits, write_logits_f32, spec_verify, spec_fuse_drafts, false);
+            try b.submitAndWait();
+            dispatches = b.dispatches;
+            barriers = b.barriers;
+        }
+        self.pos += S;
+
+        var res: BatchResult = .{
+            .next_toks = [_]u32{0} ** MAX_BATCH,
+            .max_logits = [_]f32{0.0} ** MAX_BATCH,
+            .spec_next_draft = 0,
+            .spec_next_draft2 = 0,
+            .count = S,
+            .dispatches = dispatches,
+            .barriers = barriers,
+        };
+        if (compute_logits) {
+            const tok_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_tok))));
+            const val_ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_val))));
+            for (0..S) |i| {
+                res.next_toks[i] = tok_ptr[i];
+                res.max_logits[i] = val_ptr[i];
+            }
+            if (spec_fuse_drafts > 0 and self.mtp != null) {
+                const draft_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.mtp_draft_toks))));
+                res.spec_next_draft = draft_ptr[0];
+                if (spec_fuse_drafts >= 2) {
+                    res.spec_next_draft2 = draft_ptr[1];
+                }
+            }
+        }
+        return res;
+    }
+
+    fn recordStepBatch(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        S: u32,
+        compute_logits: bool,
+        write_logits_f32: bool,
+        spec_verify: bool,
+        spec_fuse_drafts: u32,
+        use_dyn_pos: bool,
+    ) void {
+        const trunk_pos_addr: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) else 0;
+        const mtp_pos_addr_qk: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 4 else 0;
+        const mtp_pos_addr_sdpa: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 8 else 0;
 
         // 1. Embed affine8 g=64 + tile 4x -> hyper[S, 8192] (in VRAM scratch!)
         const emb_pc = EmbedAffine8Push{
@@ -3239,7 +3401,7 @@ pub const Qwen4Model = struct {
             .b_addr = self.embed_tokens.b,
             .out_bf16 = self.dAddr(self.sl.hyper),
             .tok_ids_addr = self.sAddr(self.sl.tok_ids),
-            .tok_id = tokens[0],
+            .tok_id = 0,
             .dim = DIM,
             .group_size = 64,
             .tile_count = HC_COUNT,
@@ -3275,8 +3437,8 @@ pub const Qwen4Model = struct {
 
             // Layer 1 PLE injection (runs ONCE per step!)
             if (lw.has_ple) {
-                self.dispatchQmm8(&b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, self.ple.value_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_val), DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, self.ple.key_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_key), HC_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, self.ple.value_proj, self.sAddr(self.sl.ple_emb), self.dAddr(self.sl.ple_val), DIM, DIM, 64, S, 0);
                 b.barrier();
 
                 const pg_pc = PlePostPush{
@@ -3315,7 +3477,7 @@ pub const Qwen4Model = struct {
             }
 
             // A. Attention / GDN Hyper-Connection Mix
-            self.recordHcMix(&b, lw.attn_hc, S);
+            self.recordHcMix(b, lw.attn_hc, S);
 
             // B. Token Mixer (30x GatedDeltaNet or 10x FullAttention)
             if (!lw.is_full_attn) {
@@ -3325,10 +3487,10 @@ pub const Qwen4Model = struct {
                 const b_addr = if (spec_verify) gc.spec_b_addr else self.dAddr(self.sl.gdn_b);
 
                 // Stage 0: Concurrent in_proj_qkv, in_proj_z, in_proj_a, in_proj_b
-                self.dispatchQmm8(&b, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_a, self.dAddr(self.sl.mixed), a_addr, GDN_NV, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.in_proj_b, self.dAddr(self.sl.mixed), b_addr, GDN_NV, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_qkv, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_qkv), GDN_CONV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_z, self.dAddr(self.sl.mixed), self.dAddr(self.sl.gdn_z), GDN_VAL_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_a, self.dAddr(self.sl.mixed), a_addr, GDN_NV, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.in_proj_b, self.dAddr(self.sl.mixed), b_addr, GDN_NV, DIM, 64, S, 0);
                 b.barrier();
 
                 // Stage 1: Fused Conv1d+SiLU+L2Norm
@@ -3370,32 +3532,32 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
 
-                self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
+                self.dispatchQmm8Extra(b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                 b.barrier();
             } else {
                 const ac = self.attn_caches[lw.attn_idx];
 
                 // Concurrent q_proj (q+gate), k_proj, v_proj
-                self.dispatchQmm8(&b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
-                self.dispatchQmm8(&b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.q_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_qg), ATTN_QG_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.k_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_k), ATTN_KV_DIM, DIM, 64, S, 0);
+                self.dispatchQmm8(b, lw.v_proj, self.dAddr(self.sl.mixed), self.dAddr(self.sl.attn_v), ATTN_KV_DIM, DIM, 64, S, 0);
                 b.barrier();
 
                 // Fused Q/K RMSNorm + Partial NeoX RoPE (rotary_dim=64) + KV Cache Write
-                self.dispatchAttnQkRope(&b, ac, self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_k), self.dAddr(self.sl.attn_v), lw.q_norm, lw.k_norm, self.dAddr(self.sl.attn_q), self.pos, S);
+                self.dispatchAttnQkRopeDyn(b, ac, self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_k), self.dAddr(self.sl.attn_v), lw.q_norm, lw.k_norm, self.dAddr(self.sl.attn_q), self.pos, S, trunk_pos_addr);
                 b.barrier();
 
                 // GQA 8-Head Shared Split-KV FlashDecoding (long ctx) / 1-pass FlashDecoding (short ctx) + Fused Output Sigmoid Gate
-                self.dispatchAttnSdpa(&b, ac, self.dAddr(self.sl.attn_q), self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_out), self.dAddr(self.sl.attn_split), self.pos, S);
+                self.dispatchAttnSdpaDyn(b, ac, self.dAddr(self.sl.attn_q), self.dAddr(self.sl.attn_qg), self.dAddr(self.sl.attn_out), self.dAddr(self.sl.attn_split), self.pos, S, trunk_pos_addr);
                 b.barrier();
 
                 // Fused o_proj + HC inject directly into hyper (eliminates 10 barriers!)
-                self.dispatchQmm8Extra(&b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
+                self.dispatchQmm8Extra(b, lw.o_proj, self.dAddr(self.sl.attn_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, ATTN_Q_DIM, 64, S, 4);
                 b.barrier();
             }
 
             // D. MLP Hyper-Connection Mix
-            self.recordHcMix(&b, lw.mlp_hc, S);
+            self.recordHcMix(b, lw.mlp_hc, S);
 
             // E. SparseMoeBlock + Shared Expert CONCURRENTLY (4 barriers total, zero 1-WG stalls!)
             //    Phase 0: Router GEMV + Fused Shared Expert gate+up+SiLU + shared_expert_gate ALL IN PARALLEL!
@@ -3430,7 +3592,7 @@ pub const Qwen4Model = struct {
             } else {
                 b.dispatch(self.pipes.sh_gate_up, &sh_gu, SHARED_INTER / 4, S, 1);
             }
-            self.dispatchQmm8(&b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
+            self.dispatchQmm8(b, lw.sh_expert_gate, self.dAddr(self.sl.mixed), self.dAddr(self.sl.sh_egate), 1, DIM, 64, S, 0);
             b.barrier();
 
             //    Phase 1: Router top-8 softmax HIDDEN BEHIND Shared Expert down_proj CONCURRENTLY!
@@ -3445,7 +3607,7 @@ pub const Qwen4Model = struct {
                 .phase = 1,
             };
             b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
-            self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
+            self.dispatchQmm8(b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
             //    Phase 2: Routed MoE Gate+Up+SiLU (expert-dedup + HotExpertCache on discrete; 0-smem AGX kernel on UMA!)
@@ -3511,7 +3673,7 @@ pub const Qwen4Model = struct {
 
         // 3. Final Hyper-Connection Mixer + Affine6 LM Head + Greedy Argmax (NO softcap!)
         if (compute_logits) {
-            self.recordHcMix(&b, self.final_mixer, S);
+            self.recordHcMix(b, self.final_mixer, S);
 
             const lm_pc = QmmAffine6Push{
                 .x_addr = self.dAddr(self.sl.mixed),
@@ -3547,7 +3709,7 @@ pub const Qwen4Model = struct {
             }
             b.barrier();
 
-            self.recordArgmaxFast(&b, self.dAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, write_logits_f32 and S == 1);
+            self.recordArgmaxFast(b, self.dAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, write_logits_f32 and S == 1);
 
             if (spec_fuse_drafts > 0 and (S == 2 or S == 3)) {
                 if (self.mtp) |mtp| {
@@ -3564,8 +3726,8 @@ pub const Qwen4Model = struct {
                     b.dispatch(self.pipes.mtp_prep, &mk_toks, 1, 1, 1);
                     b.barrier();
                     // Speculatively run 1-layer MTP draft step 0 into slot 4 (zero overlap with verify slots 0..2!)
-                    self.recordMtpStepOnSlot(
-                        &b,
+                    self.recordMtpStepOnSlotDyn(
+                        b,
                         mtp,
                         self.sAddr(self.sl.mtp_spec_toks),
                         self.sAddr(self.sl.mtp_hidden_in),
@@ -3574,12 +3736,14 @@ pub const Qwen4Model = struct {
                         self.sAddr(self.sl.mtp_draft_toks),
                         true,
                         4,
+                        mtp_pos_addr_qk,
+                        mtp_pos_addr_sdpa,
                     );
                     if (spec_fuse_drafts >= 2) {
                         b.barrier();
                         // Chain speculative MTP draft step 1 into slot 5 in the SAME 1 Vulkan submit!
                         self.recordMtpStepOnSlot(
-                            &b,
+                            b,
                             mtp,
                             self.sAddr(self.sl.mtp_draft_toks),
                             self.dAddr(self.sl.mtp_own_hidden),
@@ -3593,35 +3757,6 @@ pub const Qwen4Model = struct {
                 }
             }
         }
-
-        try b.submitAndWait();
-        self.pos += S;
-
-        var res: BatchResult = .{
-            .next_toks = [_]u32{0} ** MAX_BATCH,
-            .max_logits = [_]f32{0.0} ** MAX_BATCH,
-            .spec_next_draft = 0,
-            .spec_next_draft2 = 0,
-            .count = S,
-            .dispatches = b.dispatches,
-            .barriers = b.barriers,
-        };
-        if (compute_logits) {
-            const tok_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_tok))));
-            const val_ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_val))));
-            for (0..S) |i| {
-                res.next_toks[i] = tok_ptr[i];
-                res.max_logits[i] = val_ptr[i];
-            }
-            if (spec_fuse_drafts > 0 and self.mtp != null) {
-                const draft_ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.mtp_draft_toks))));
-                res.spec_next_draft = draft_ptr[0];
-                if (spec_fuse_drafts >= 2) {
-                    res.spec_next_draft2 = draft_ptr[1];
-                }
-            }
-        }
-        return res;
     }
 
     /// Commits exact `keep` (`1 <= keep <= S`) accepted tokens after a `spec_verify = true` batch!

@@ -22,6 +22,7 @@ layout(push_constant) uniform Params {
     uint kv_stride;        // max_ctx * 256
     float rope_theta;      // 1e7
     float eps;             // 1e-6
+    uint64_t pos_addr;     // optional: u32[1] dynamic pos0 for pre-recorded command buffers
 } p;
 
 shared float s_vec[64];
@@ -55,7 +56,8 @@ void main() {
     uint wg = gl_WorkGroupID.x;
     uint s = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint my_pos = p.pos0 + s;
+    uint pos0 = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
+    uint my_pos = pos0 + s;
 
     if (wg < 16u) {
         if (p.q_out_addr == 0ul) return;

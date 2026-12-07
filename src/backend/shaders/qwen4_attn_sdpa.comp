@@ -22,6 +22,7 @@ layout(push_constant) uniform Params {
     uint num_splits;         // 1..24
     uint phase;              // 0 = 1-pass, 1 = GQA Split-KV map, 2 = Split-KV reduce+gate
     uint _pad;
+    uint64_t pos_addr;       // optional: u32[1] dynamic pos0 for pre-recorded command buffers
 } p;
 
 shared float s_m[24];
@@ -110,7 +111,8 @@ void main() {
         return;
     }
 
-    uint my_pos = p.pos0 + s;
+    uint pos0 = (p.pos_addr != 0ul) ? UintBufRO(p.pos_addr).v[0u] : p.pos0;
+    uint my_pos = pos0 + s;
     uint hq = (p.phase == 1u) ? (gl_WorkGroupID.x * 8u + sg) : gl_WorkGroupID.x;
     uint kv_h = (p.phase == 1u) ? gl_WorkGroupID.x : (hq >> 3u);
 

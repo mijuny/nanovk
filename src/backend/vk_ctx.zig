@@ -1064,6 +1064,7 @@ pub const VkCtx = struct {
     /// Single-submit command buffer recorder for zero-overhead model execution.
     pub const CmdBatch = struct {
         ctx: *const VkCtx,
+        cmd_buf: vk.VkCommandBuffer,
         bound_pipe: vk.VkPipeline = null,
         dispatches: u32 = 0,
         barriers: u32 = 0,
@@ -1072,7 +1073,7 @@ pub const VkCtx = struct {
             self.bound_pipe = null;
             self.dispatches = 0;
             self.barriers = 0;
-            try vkCheck(vk.vkResetCommandBuffer(self.ctx.cmd_buf, 0));
+            try vkCheck(vk.vkResetCommandBuffer(self.cmd_buf, 0));
             try vkCheck(vk.vkResetFences(self.ctx.device, 1, &self.ctx.fence));
             const begin_info = vk.VkCommandBufferBeginInfo{
                 .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1080,7 +1081,25 @@ pub const VkCtx = struct {
                 .flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                 .pInheritanceInfo = null,
             };
-            try vkCheck(vk.vkBeginCommandBuffer(self.ctx.cmd_buf, &begin_info));
+            try vkCheck(vk.vkBeginCommandBuffer(self.cmd_buf, &begin_info));
+        }
+
+        pub fn beginReusable(self: *CmdBatch) !void {
+            self.bound_pipe = null;
+            self.dispatches = 0;
+            self.barriers = 0;
+            try vkCheck(vk.vkResetCommandBuffer(self.cmd_buf, 0));
+            const begin_info = vk.VkCommandBufferBeginInfo{
+                .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .pNext = null,
+                .flags = 0,
+                .pInheritanceInfo = null,
+            };
+            try vkCheck(vk.vkBeginCommandBuffer(self.cmd_buf, &begin_info));
+        }
+
+        pub fn end(self: *CmdBatch) !void {
+            try vkCheck(vk.vkEndCommandBuffer(self.cmd_buf));
         }
 
         pub fn dispatch(
@@ -1092,12 +1111,12 @@ pub const VkCtx = struct {
             gz: u32,
         ) void {
             if (self.bound_pipe != pipe.pipeline) {
-                vk.vkCmdBindPipeline(self.ctx.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                vk.vkCmdBindPipeline(self.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
                 self.bound_pipe = pipe.pipeline;
             }
             if (pipe.push_size > 0) {
                 vk.vkCmdPushConstants(
-                    self.ctx.cmd_buf,
+                    self.cmd_buf,
                     pipe.layout,
                     vk.VK_SHADER_STAGE_COMPUTE_BIT,
                     0,
@@ -1105,7 +1124,7 @@ pub const VkCtx = struct {
                     push_data,
                 );
             }
-            vk.vkCmdDispatch(self.ctx.cmd_buf, gx, gy, gz);
+            vk.vkCmdDispatch(self.cmd_buf, gx, gy, gz);
             self.dispatches += 1;
         }
 
@@ -1117,12 +1136,12 @@ pub const VkCtx = struct {
             indirect_offset: u64,
         ) void {
             if (self.bound_pipe != pipe.pipeline) {
-                vk.vkCmdBindPipeline(self.ctx.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                vk.vkCmdBindPipeline(self.cmd_buf, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
                 self.bound_pipe = pipe.pipeline;
             }
             if (pipe.push_size > 0) {
                 vk.vkCmdPushConstants(
-                    self.ctx.cmd_buf,
+                    self.cmd_buf,
                     pipe.layout,
                     vk.VK_SHADER_STAGE_COMPUTE_BIT,
                     0,
@@ -1130,7 +1149,7 @@ pub const VkCtx = struct {
                     push_data,
                 );
             }
-            vk.vkCmdDispatchIndirect(self.ctx.cmd_buf, indirect_buf.buffer, indirect_offset);
+            vk.vkCmdDispatchIndirect(self.cmd_buf, indirect_buf.buffer, indirect_offset);
             self.dispatches += 1;
         }
 
@@ -1142,7 +1161,7 @@ pub const VkCtx = struct {
                 .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
             };
             vk.vkCmdPipelineBarrier(
-                self.ctx.cmd_buf,
+                self.cmd_buf,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                 0,
@@ -1169,13 +1188,13 @@ pub const VkCtx = struct {
                 .dstOffset = dst_off,
                 .size = size,
             };
-            vk.vkCmdCopyBuffer(self.ctx.cmd_buf, src.buffer, dst.buffer, 1, &region);
+            vk.vkCmdCopyBuffer(self.cmd_buf, src.buffer, dst.buffer, 1, &region);
         }
 
         pub fn fillZero(self: *CmdBatch, dst: GpuBuf, off: u64, size: u64) void {
             if (size == 0 or off >= dst.size) return;
             const aligned = (size + 3) & ~@as(u64, 3);
-            vk.vkCmdFillBuffer(self.ctx.cmd_buf, dst.buffer, off, @min(aligned, dst.size - off), 0);
+            vk.vkCmdFillBuffer(self.cmd_buf, dst.buffer, off, @min(aligned, dst.size - off), 0);
         }
 
         pub fn barrierTransferToCompute(self: *CmdBatch) void {
@@ -1186,7 +1205,7 @@ pub const VkCtx = struct {
                 .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
             };
             vk.vkCmdPipelineBarrier(
-                self.ctx.cmd_buf,
+                self.cmd_buf,
                 vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
@@ -1208,7 +1227,7 @@ pub const VkCtx = struct {
                 .dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT,
             };
             vk.vkCmdPipelineBarrier(
-                self.ctx.cmd_buf,
+                self.cmd_buf,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
@@ -1230,7 +1249,7 @@ pub const VkCtx = struct {
                 .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
             };
             vk.vkCmdPipelineBarrier(
-                self.ctx.cmd_buf,
+                self.cmd_buf,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
@@ -1245,7 +1264,7 @@ pub const VkCtx = struct {
         }
 
         pub fn submitAsync(self: *CmdBatch) !void {
-            try vkCheck(vk.vkEndCommandBuffer(self.ctx.cmd_buf));
+            try vkCheck(vk.vkEndCommandBuffer(self.cmd_buf));
             const sub = vk.VkSubmitInfo{
                 .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 .pNext = null,
@@ -1253,7 +1272,7 @@ pub const VkCtx = struct {
                 .pWaitSemaphores = null,
                 .pWaitDstStageMask = null,
                 .commandBufferCount = 1,
-                .pCommandBuffers = &self.ctx.cmd_buf,
+                .pCommandBuffers = &self.cmd_buf,
                 .signalSemaphoreCount = 0,
                 .pSignalSemaphores = null,
             };
@@ -1271,6 +1290,47 @@ pub const VkCtx = struct {
     };
 
     pub fn batch(self: *const VkCtx) CmdBatch {
-        return CmdBatch{ .ctx = self };
+        return CmdBatch{ .ctx = self, .cmd_buf = self.cmd_buf };
+    }
+
+    pub fn batchFor(self: *const VkCtx, cb: vk.VkCommandBuffer) CmdBatch {
+        return CmdBatch{ .ctx = self, .cmd_buf = cb };
+    }
+
+    pub fn allocCmdBuf(self: *const VkCtx) !vk.VkCommandBuffer {
+        const cb_ai = vk.VkCommandBufferAllocateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .pNext = null,
+            .commandPool = self.cmd_pool,
+            .level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        var cb: vk.VkCommandBuffer = null;
+        try vkCheck(vk.vkAllocateCommandBuffers(self.device, &cb_ai, &cb));
+        return cb;
+    }
+
+    pub fn freeCmdBuf(self: *const VkCtx, cb: vk.VkCommandBuffer) void {
+        if (cb == null) return;
+        var arr = [_]vk.VkCommandBuffer{cb};
+        vk.vkFreeCommandBuffers(self.device, self.cmd_pool, 1, &arr);
+    }
+
+    pub fn submitReusableAndWait(self: *const VkCtx, cb: vk.VkCommandBuffer) !void {
+        try vkCheck(vk.vkResetFences(self.device, 1, &self.fence));
+        var cbs = [_]vk.VkCommandBuffer{cb};
+        const sub = vk.VkSubmitInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = null,
+            .waitSemaphoreCount = 0,
+            .pWaitSemaphores = null,
+            .pWaitDstStageMask = null,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cbs,
+            .signalSemaphoreCount = 0,
+            .pSignalSemaphores = null,
+        };
+        try vkCheck(vk.vkQueueSubmit(self.queue, 1, &sub, self.fence));
+        try vkCheck(vk.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, std.math.maxInt(u64)));
     }
 };
