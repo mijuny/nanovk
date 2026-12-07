@@ -81,6 +81,7 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_sh_gate_up_s2", .src = "src/backend/shaders/qwen4_sh_gate_up_s2.comp" },
     .{ .name = "spv_qwen4_sh_gate_up_s3", .src = "src/backend/shaders/qwen4_sh_gate_up_s3.comp" },
     .{ .name = "spv_qwen4_moe_group", .src = "src/backend/shaders/qwen4_moe_group.comp" },
+    .{ .name = "spv_qwen4_moe_group_xmx", .src = "src/backend/shaders/qwen4_moe_group_xmx.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_batched", .src = "src/backend/shaders/qwen4_moe_gate_up_batched.comp" },
     .{ .name = "spv_qwen4_moe_down_batched", .src = "src/backend/shaders/qwen4_moe_down_batched.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_gemm", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm.comp" },

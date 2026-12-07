@@ -64,6 +64,7 @@ const spv_sh_gate_up align(4) = @embedFile("spv_qwen4_sh_gate_up").*;
 const spv_sh_gate_up_s2 align(4) = @embedFile("spv_qwen4_sh_gate_up_s2").*;
 const spv_sh_gate_up_s3 align(4) = @embedFile("spv_qwen4_sh_gate_up_s3").*;
 const spv_moe_group align(4) = @embedFile("spv_qwen4_moe_group").*;
+const spv_moe_group_xmx align(4) = @embedFile("spv_qwen4_moe_group_xmx").*;
 const spv_moe_gate_up_batched align(4) = @embedFile("spv_qwen4_moe_gate_up_batched").*;
 const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*;
 const spv_moe_gate_up_gemm align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm").*;
@@ -851,6 +852,128 @@ const PleMmapTable = struct {
             }
         }
     }
+
+    /// Non-mutating asynchronous NVMe prefetch for up to 512 upcoming tokens (overlapped with GPU prefill!).
+    fn prefetchTokens(self: *const PleMmapTable, tokens: []const u32, prev: [2]u32) void {
+        if (self.warmed.load(.acquire) or tokens.len == 0) return;
+        const S = @min(tokens.len, 512);
+        const eos = EOS_TOKEN_ID;
+        const page_sz: usize = @intCast(@max(c_posix.getpagesize(), 4096));
+        const page_mask: usize = ~(page_sz - 1);
+
+        var p0 = prev[0];
+        var p1 = prev[1];
+        for (0..S) |t| {
+            const cur = tokens[t];
+            const t0: i64 = @intCast(cur);
+            const t1: i64 = @intCast(p1);
+            const t2: i64 = @intCast(if (p1 == eos) eos else p0);
+            p0 = p1;
+            p1 = cur;
+
+            const m0 = t0 * self.mults[0];
+            const h2: u64 = @bitCast(m0 ^ (t1 * self.mults[1]));
+            const h3: u64 = @bitCast((m0 ^ (t1 * self.mults[1])) ^ (t2 * self.mults[2]));
+
+            for (0..PLE_HEADS) |h| {
+                const hval = if (h < 8) h2 else h3;
+                const local_row = hval % @as(u64, @intCast(self.sizes[h]));
+                const global_row = @as(u64, @intCast(self.offsets[h])) + local_row;
+                const sid: usize = @intCast(global_row / PLE_ROWS_PER_SHARD);
+                const r_in: usize = @intCast(global_row % PLE_ROWS_PER_SHARD);
+                const sh = self.shards[sid];
+                const wa = @intFromPtr(sh.w_ptr + r_in * 16) & page_mask;
+                const sa = @intFromPtr(sh.s_ptr + r_in * 4) & page_mask;
+                const ba = @intFromPtr(sh.b_ptr + r_in * 4) & page_mask;
+                _ = c_posix.madvise(@ptrFromInt(wa), page_sz, c_posix.MADV_WILLNEED);
+                _ = c_posix.madvise(@ptrFromInt(sa), page_sz, c_posix.MADV_WILLNEED);
+                _ = c_posix.madvise(@ptrFromInt(ba), page_sz, c_posix.MADV_WILLNEED);
+            }
+        }
+    }
+
+    /// Full-chunk (S <= 512) PLE lookup: submits ONE deep MADV_WILLNEED wave across all S tokens
+    /// (maximizing NVMe queue depth on cold pages instead of 32 sequential 16-token stalls), then dequants.
+    fn lookupChunk512(
+        self: *const PleMmapTable,
+        tokens: []const u32,
+        prev: *[2]u32,
+        dst_bf16: [*]u16,
+    ) void {
+        const S = tokens.len;
+        std.debug.assert(S >= 1 and S <= 512);
+        const eos = EOS_TOKEN_ID;
+        const ws = self.weight_scale;
+        const page_sz: usize = @intCast(@max(c_posix.getpagesize(), 4096));
+        const page_mask: usize = ~(page_sz - 1);
+
+        var coords_sid: [512][PLE_HEADS]u16 = undefined;
+        var coords_rin: [512][PLE_HEADS]u32 = undefined;
+
+        const is_warm = self.warmed.load(.acquire);
+        var p0 = prev[0];
+        var p1 = prev[1];
+        for (0..S) |t| {
+            const cur = tokens[t];
+            const t0: i64 = @intCast(cur);
+            const t1: i64 = @intCast(p1);
+            const t2: i64 = @intCast(if (p1 == eos) eos else p0);
+            p0 = p1;
+            p1 = cur;
+
+            const m0 = t0 * self.mults[0];
+            const h2: u64 = @bitCast(m0 ^ (t1 * self.mults[1]));
+            const h3: u64 = @bitCast((m0 ^ (t1 * self.mults[1])) ^ (t2 * self.mults[2]));
+
+            for (0..PLE_HEADS) |h| {
+                const hval = if (h < 8) h2 else h3;
+                const local_row = hval % @as(u64, @intCast(self.sizes[h]));
+                const global_row = @as(u64, @intCast(self.offsets[h])) + local_row;
+                const sid: usize = @intCast(global_row / PLE_ROWS_PER_SHARD);
+                const r_in: usize = @intCast(global_row % PLE_ROWS_PER_SHARD);
+                coords_sid[t][h] = @intCast(sid);
+                coords_rin[t][h] = @intCast(r_in);
+
+                if (!is_warm) {
+                    const sh = self.shards[sid];
+                    const wa = @intFromPtr(sh.w_ptr + r_in * 16) & page_mask;
+                    const sa = @intFromPtr(sh.s_ptr + r_in * 4) & page_mask;
+                    const ba = @intFromPtr(sh.b_ptr + r_in * 4) & page_mask;
+                    _ = c_posix.madvise(@ptrFromInt(wa), page_sz, c_posix.MADV_WILLNEED);
+                    _ = c_posix.madvise(@ptrFromInt(sa), page_sz, c_posix.MADV_WILLNEED);
+                    _ = c_posix.madvise(@ptrFromInt(ba), page_sz, c_posix.MADV_WILLNEED);
+                }
+            }
+        }
+        prev[0] = p0;
+        prev[1] = p1;
+
+        for (0..S) |t| {
+            const out_row = dst_bf16 + t * DIM;
+            for (0..PLE_HEADS) |h| {
+                const sid: usize = coords_sid[t][h];
+                const r_in: usize = coords_rin[t][h];
+                const sh = self.shards[sid];
+                const w_row = sh.w_ptr + r_in * 16;
+                const s_row = sh.s_ptr + r_in * 4;
+                const b_row = sh.b_ptr + r_in * 4;
+                const dst_h = out_row + h * PLE_HEAD_DIM;
+
+                for (0..4) |g| {
+                    const sc = bf16ToF32(s_row[g]) * ws;
+                    const bi = bf16ToF32(b_row[g]) * ws;
+                    for (0..4) |wi| {
+                        const packed_w = w_row[g * 4 + wi];
+                        const base_d = g * 32 + wi * 8;
+                        inline for (0..8) |ni| {
+                            const nib: f32 = @floatFromInt((packed_w >> @intCast(ni * 4)) & 0xF);
+                            dst_h[base_d + ni] = f32ToBf16(nib * sc + bi);
+                        }
+                    }
+                }
+            }
+        }
+    }
 };
 
 fn bf16ToF32(b: u16) f32 {
@@ -1006,7 +1129,7 @@ pub const Pipelines = struct {
             .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s2 = try ctx.createPipeline(&spv_sh_gate_up_s2, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s3 = try ctx.createPipeline(&spv_sh_gate_up_s3, @sizeOf(ShGateUpPush)),
-            .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
+            .moe_group = try ctx.createPipeline(if (use_xmx) &spv_moe_group_xmx else &spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
             .moe_gate_up_gemm = if (use_cm16) try ctx.createPipeline(
@@ -1202,7 +1325,7 @@ const ScratchLayout = struct {
         l.top8_w = alloc(&off, B * TOP_K * 4);
         l.moe_tile_expert = alloc(&off, 512 * 4);
         l.moe_tile_count = alloc(&off, 512 * 4);
-        l.moe_tile_sk = alloc(&off, 512 * 16 * 4);
+        l.moe_tile_sk = alloc(&off, 512 * 32 * 4);
         l.moe_num_tiles = alloc(&off, 64);
         l.moe_mid = alloc(&off, B * TOP_K * MOE_INTER * 2);
         l.moe_down_tmp = alloc(&off, B * TOP_K * DIM * 2);
@@ -1517,6 +1640,7 @@ pub const Qwen4Model = struct {
 
     ple_prev_toks: [2]u32,
     ple_tok_hist: [2 + MAX_BATCH]u32,
+    ple_prefetch_next: ?[]const u32 = null,
     max_ctx: u32,
     kv_q8: bool = false,
     pos: u32,
@@ -3936,14 +4060,9 @@ pub const Qwen4Model = struct {
 
         const t_all0 = nowNs();
 
-        // 0. Zero-copy mmap PLE lookup in MAX_BATCH slices (batch-parallel MADV_WILLNEED)
+        // 0. Zero-copy mmap PLE lookup for the whole chunk (1 deep NVMe MADV_WILLNEED wave across all S tokens!)
         for (tokens, 0..) |t, i| tok_dst[i] = t;
-        var poff: usize = 0;
-        while (poff < tokens.len) {
-            const n: usize = @min(MAX_BATCH, tokens.len - poff);
-            self.ple_table.lookupBatch(tokens[poff .. poff + n], &self.ple_prev_toks, &self.ple_tok_hist, ple_emb_dst + poff * DIM);
-            poff += n;
-        }
+        self.ple_table.lookupChunk512(tokens, &self.ple_prev_toks, ple_emb_dst);
         const ple_ms = @as(f64, @floatFromInt(nowNs() - t_all0)) / 1e6;
 
         const recordTokenMixerAndMlpHc = struct {
@@ -4154,7 +4273,12 @@ pub const Qwen4Model = struct {
                 self.recordArgmaxFast(&b, out_base + out_l.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
             }
             const t_g0 = nowNs();
-            try b.submitAndWait();
+            try b.submitAsync();
+            if (self.ple_prefetch_next) |next_toks| {
+                self.ple_prefetch_next = null;
+                self.ple_table.prefetchTokens(next_toks, self.ple_prev_toks);
+            }
+            try b.wait();
             gpu_attn_ns = nowNs() - t_g0;
         } else {
             // 100% DRM-safe async Vulkan submit + persistent 1-thread Dual-ANE Session!
@@ -5124,7 +5248,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         defer ctx.freeBuf(tile_e);
         const tile_c = try ctx.allocBuf(512 * 4);
         defer ctx.freeBuf(tile_c);
-        const tile_sk = try ctx.allocBuf(512 * 16 * 4);
+        const tile_sk = try ctx.allocBuf(512 * 32 * 4);
         defer ctx.freeBuf(tile_sk);
         const num_tiles = try ctx.allocBuf(64);
         defer ctx.freeBuf(num_tiles);

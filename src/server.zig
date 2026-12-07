@@ -667,9 +667,10 @@ fn prefillWithCache(
         if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
             target_end = sys_end;
         }
-        // On UMA, short prompts / remainders <= 64 tokens are faster via S=16 stepBatch than S=512-tuned prefillChunk;
-        // on discrete PCIe GPUs, grouped Tensor Core MoE deduplication makes prefillChunk faster for all S > 16!
-        if (!st.ctx.info.is_discrete and target_end - off <= 64 and target_end - off > qwen4.MAX_BATCH) {
+        // On UMA without coopmat, short remainders <= 64 use S=16 stepBatch; with XMX/coopmat,
+        // prefillChunk is already much faster above 24 tokens (and on discrete PCIe GPUs above 16).
+        const uma_cutoff: usize = if (m.pipes.qmm_affine8_gemm != null) 24 else 64;
+        if (!st.ctx.info.is_discrete and target_end - off <= uma_cutoff and target_end - off > qwen4.MAX_BATCH) {
             target_end = off + qwen4.MAX_BATCH;
         }
         const chunk = prompt[off..target_end];
@@ -677,6 +678,8 @@ fn prefillWithCache(
         last_chunk_len = chunk.len;
 
         if (chunk.len > qwen4.MAX_BATCH) {
+            // Overlap next chunk's NVMe PLE prefetch on CPU while GPU executes this chunk!
+            m.ple_prefetch_next = if (target_end < total) prompt[target_end..@min(target_end + 512, total)] else null;
             const pr = try m.prefillChunk(chunk, is_last, false, ane_ptr);
             last_used_prefill_buf = true;
             if (is_last) last_greedy = pr.next_tok;

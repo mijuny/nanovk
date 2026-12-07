@@ -47,6 +47,15 @@ uint pack_bf16x2(float a, float b) {
     return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
 }
 
+uvec4 dequant_i8x8_unit_to_bf16v4(uint w0, uint w1) {
+    return uvec4(
+        pack_bf16x2(float(bitfieldExtract(int(w0),  0, 8)), float(bitfieldExtract(int(w0),  8, 8))),
+        pack_bf16x2(float(bitfieldExtract(int(w0), 16, 8)), float(bitfieldExtract(int(w0), 24, 8))),
+        pack_bf16x2(float(bitfieldExtract(int(w1),  0, 8)), float(bitfieldExtract(int(w1),  8, 8))),
+        pack_bf16x2(float(bitfieldExtract(int(w1), 16, 8)), float(bitfieldExtract(int(w1), 24, 8)))
+    );
+}
+
 uvec4 dequant_i8x8_to_bf16v4(uint w0, uint w1, float sc) {
     return uvec4(
         pack_bf16x2(float(bitfieldExtract(int(w0),  0, 8)) * sc, float(bitfieldExtract(int(w0),  8, 8)) * sc),
@@ -145,8 +154,8 @@ void main() {
             if (valid_k) {
                 if (is_q8) {
                     uvec4 kq = k_v4.v[k_q8_row_v4 + (d0 >> 1u) + l_c];
-                    sBuf[sk_dst + l_c * 2u + 0u] = dequant_i8x8_to_bf16v4(kq.x, kq.y, 1.0);
-                    sBuf[sk_dst + l_c * 2u + 1u] = dequant_i8x8_to_bf16v4(kq.z, kq.w, 1.0);
+                    sBuf[sk_dst + l_c * 2u + 0u] = dequant_i8x8_unit_to_bf16v4(kq.x, kq.y);
+                    sBuf[sk_dst + l_c * 2u + 1u] = dequant_i8x8_unit_to_bf16v4(kq.z, kq.w);
                 } else {
                     sBuf[sk_dst + l_c + 0u] = k_v4.v[k_row_v4 + d0 + l_c];
                     sBuf[sk_dst + l_c + 4u] = k_v4.v[k_row_v4 + d0 + l_c + 4u];
