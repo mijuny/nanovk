@@ -112,7 +112,7 @@ fn cmdInfo() !void {
         \\  maxStorageBufferRange   : {d} bytes ({d:.2} GiB)
         \\  maxPushConstantsSize    : {d} bytes
         \\  maxComputeSharedMemory  : {d} bytes
-        \\  subgroupSize            : {d}
+        \\  subgroupSize            : {d} (native {d}, force32={})
         \\  timestampPeriod         : {d:.3} ns
         \\  deviceLocal VRAM        : {d:.2} GiB (avail {d:.2} GiB)
         \\  hostVisible RAM         : {d:.2} GiB
@@ -132,6 +132,8 @@ fn cmdInfo() !void {
         inf.max_push_constants_size,
         inf.max_shared_memory_size,
         inf.subgroup_size,
+        inf.native_subgroup_size,
+        inf.force_subgroup_size_32,
         inf.timestamp_period_ns,
         @as(f64, @floatFromInt(inf.device_local_bytes)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(inf.device_local_avail_bytes)) / (1024.0 * 1024.0 * 1024.0),
