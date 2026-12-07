@@ -10,6 +10,7 @@ const qwen4_dflash2 = @import("models/qwen4_dflash2.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const server_mod = @import("server.zig");
+const prompt_lookup = @import("prompt_lookup.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("sys/stat.h");
@@ -772,6 +773,9 @@ fn cmdQwen4Mtp(
         var consec_acc: u32 = 0;
         var ngram_cooldown: u32 = 0;
         var ngram_miss_streak: u32 = 0;
+        var ngram_hit_streak: u32 = 0;
+        var lookup_idx = try prompt_lookup.PromptLookupIndex.init(allocator);
+        defer lookup_idx.deinit(allocator);
         var all_hist: std.ArrayList(u32) = .empty;
         defer all_hist.deinit(allocator);
         try all_hist.appendSlice(allocator, prompt_ids.items);
@@ -781,32 +785,14 @@ fn cmdQwen4Mtp(
             const rem: usize = max_tokens - gen_ids.items.len;
             const pos0 = model.pos;
 
-            // Optional zero-cost 6-Gram Prompt-Lookup Speculative Decoding (adaptive mode == 0, K=4..7, 0.00 ms draft!)
+            // Optional zero-cost Multi-Length Suffix Prompt-Lookup Speculative Decoding (adaptive mode == 0, K=4..11!)
             var ng_k: usize = 0;
             var ng_draft: [qwen4.MAX_BATCH]u32 = undefined;
             if (adaptive_mode and ngram_cooldown == 0 and rem >= 5 and all_hist.items.len >= 10) {
-                const hist = all_hist.items;
-                const L = hist.len;
-                const s0 = hist[L - 5];
-                const s1 = hist[L - 4];
-                const s2 = hist[L - 3];
-                const s3 = hist[L - 2];
-                const s4 = hist[L - 1];
-                const s5 = anchor;
-                const min_i: usize = if (L > 4096) L - 4096 else 0;
-                var idx: usize = L - 9;
-                while (idx > min_i) {
-                    idx -= 1;
-                    if (hist[idx] == s0 and hist[idx + 1] == s1 and hist[idx + 2] == s2 and hist[idx + 3] == s3 and hist[idx + 4] == s4 and hist[idx + 5] == s5) {
-                        const start = idx + 6;
-                        const avail = L - start;
-                        if (avail >= 4) {
-                            ng_k = @min(@as(usize, 7), @min(avail, rem - 1));
-                            for (0..ng_k) |j| ng_draft[j] = hist[start + j];
-                            break;
-                        }
-                    }
-                }
+                try lookup_idx.indexUpTo(allocator, all_hist.items);
+                const min_mlen: usize = if (ngram_hit_streak >= 2) 4 else if (ngram_hit_streak >= 1) 5 else 6;
+                const mres = lookup_idx.match(all_hist.items, anchor, min_mlen, 7, 11, rem, &ng_draft);
+                ng_k = mres.draft_len;
             }
             if (ngram_cooldown > 0) ngram_cooldown -= 1;
 
@@ -829,8 +815,10 @@ fn cmdQwen4Mtp(
                     const shift: u5 = @intCast(@min(ngram_miss_streak, 3));
                     ngram_cooldown = @as(u32, 8) << shift;
                     ngram_miss_streak += 1;
+                    ngram_hit_streak = 0;
                 } else {
                     ngram_miss_streak = 0;
+                    ngram_hit_streak += 1;
                 }
 
                 try all_hist.append(allocator, anchor);
@@ -1313,6 +1301,7 @@ fn cmdQwen4Dflash2(allocator: std.mem.Allocator, model_dir: []const u8, dflash2_
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
     model.startPleBackgroundWarmup();
+    if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
 
     var drafter = try qwen4_dflash2.DFlash2Drafter.load(allocator, &ctx, dflash2_dir, 4096);
     defer drafter.deinit();
@@ -1439,6 +1428,7 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
     model.startPleBackgroundWarmup();
+    if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
     model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
 
@@ -1817,6 +1807,8 @@ pub fn main(init: std.process.Init) !void {
                 cfg.anec_dir = args[i];
             } else if (std.mem.eql(u8, a, "--no-mtp")) {
                 cfg.use_mtp = false;
+            } else if (std.mem.eql(u8, a, "--kv-q8")) {
+                cfg.kv_q8 = true;
             }
         }
         try server_mod.runServer(allocator, cfg);

@@ -2,6 +2,9 @@ const std = @import("std");
 const vk_ctx = @import("../backend/vk_ctx.zig");
 const safetensors = @import("../safetensors.zig");
 const qwen4 = @import("qwen4.zig");
+const c_madv = @cImport({
+    @cInclude("sys/mman.h");
+});
 
 const spv_bf16_gemm_s8 align(4) = @embedFile("spv_bf16_gemm_s8").*;
 const spv_rms_norm align(4) = @embedFile("spv_rms_norm").*;
@@ -187,8 +190,8 @@ const ScratchLayout = struct {
         l.tap_buf = alloc(&off, @as(u64, MAX_TAP_S) * TAP_DIM * 2);
         l.ctx_h = alloc(&off, @as(u64, MAX_TAP_S) * DIM * 2);
         l.ctx_h_norm = alloc(&off, @as(u64, MAX_TAP_S) * DIM * 2);
-        l.ctx_k = alloc(&off, @as(u64, MAX_TAP_S) * NKV * HD * 2);
-        l.ctx_v = alloc(&off, @as(u64, MAX_TAP_S) * NKV * HD * 2);
+        l.ctx_k = alloc(&off, NUM_LAYERS * @as(u64, MAX_TAP_S) * NKV * HD * 2);
+        l.ctx_v = alloc(&off, NUM_LAYERS * @as(u64, MAX_TAP_S) * NKV * HD * 2);
 
         l.tok_ids = alloc(&off, BLOCK_SIZE * 4);
         l.hidden_a = alloc(&off, BLOCK_SIZE * DIM * 2);
@@ -371,6 +374,9 @@ pub const DFlash2Drafter = struct {
         const pipes = try Pipelines.init(ctx);
         errdefer pipes.deinit(ctx);
 
+        // Prefetch mmap'd predecessor/successor codebooks (~254 MiB) so CPU selector walk hits RAM (~0.02 ms/rd vs 0.68 ms!)
+        _ = c_madv.madvise(@constCast(@ptrCast(sf.mapped.ptr)), sf.mapped.len, c_madv.MADV_WILLNEED);
+
         std.debug.print("DFlash2 loaded 5 layers ({d:.1} MiB Vulkan weights, {d:.1} MiB KV, 254 MiB mmap codebooks)\n", .{
             @as(f64, @floatFromInt(total_gpu_bytes)) / (1024.0 * 1024.0),
             @as(f64, @floatFromInt(NUM_LAYERS * 2 * one_kv_sz)) / (1024.0 * 1024.0),
@@ -466,18 +472,26 @@ pub const DFlash2Drafter = struct {
         b.dispatch(self.pipes.rms_norm, &hn_pc, n_tokens, 1, 1);
         b.barrier();
 
-        // 3. Project & inject K/V into all 5 draft layers' persistent KV caches
+        // 3. Project & inject K/V into all 5 draft layers CONCURRENTLY (2 barriers instead of 10!)
+        const kv_layer_stride: u64 = @as(u64, MAX_TAP_S) * NKV * HD * 2;
+        for (0..NUM_LAYERS) |l| {
+            const lw = self.layers[l];
+            const ck = self.sAddr(self.sl.ctx_k) + @as(u64, l) * kv_layer_stride;
+            const cv = self.sAddr(self.sl.ctx_v) + @as(u64, l) * kv_layer_stride;
+            self.dispatchGemm(b, self.sAddr(self.sl.ctx_h_norm), lw.k_proj, ck, NKV * HD, DIM, n_tokens, 0);
+            self.dispatchGemm(b, self.sAddr(self.sl.ctx_h_norm), lw.v_proj, cv, NKV * HD, DIM, n_tokens, 0);
+        }
+        b.barrier();
+
         for (0..NUM_LAYERS) |l| {
             const lw = self.layers[l];
             const kv = self.kv_caches[l];
-            self.dispatchGemm(b, self.sAddr(self.sl.ctx_h_norm), lw.k_proj, self.sAddr(self.sl.ctx_k), NKV * HD, DIM, n_tokens, 0);
-            self.dispatchGemm(b, self.sAddr(self.sl.ctx_h_norm), lw.v_proj, self.sAddr(self.sl.ctx_v), NKV * HD, DIM, n_tokens, 0);
-            b.barrier();
-
+            const ck = self.sAddr(self.sl.ctx_k) + @as(u64, l) * kv_layer_stride;
+            const cv = self.sAddr(self.sl.ctx_v) + @as(u64, l) * kv_layer_stride;
             const rk_pc = Dflash2RopeKvPush{
                 .q_in_addr = 0,
-                .k_in_addr = self.sAddr(self.sl.ctx_k),
-                .v_in_addr = self.sAddr(self.sl.ctx_v),
+                .k_in_addr = ck,
+                .v_in_addr = cv,
                 .q_norm_addr = 0,
                 .k_norm_addr = lw.k_norm,
                 .q_out_addr = 0,
@@ -492,8 +506,8 @@ pub const DFlash2Drafter = struct {
                 .mode = 0,
             };
             b.dispatch(self.pipes.rope_kv, &rk_pc, NKV, n_tokens, 1);
-            b.barrier();
         }
+        b.barrier();
     }
 
     pub fn inject(self: *const DFlash2Drafter, pos0: u32, n_tokens: u32) !void {
@@ -716,7 +730,15 @@ pub const DFlash2Drafter = struct {
             .group_size = 64,
             .S = n_lm,
         };
-        b.dispatch(target.pipes.qmm_affine6, &lm_pc, (qwen4.VOCAB + 3) / 4, 1, 1);
+        if (n_lm == 1) {
+            b.dispatch(target.pipes.qmm_affine6_s12, &lm_pc, (qwen4.VOCAB + 3) / 4, 1, 1);
+        } else if (n_lm == 2) {
+            b.dispatch(target.pipes.qmm_affine6_s2, &lm_pc, (qwen4.VOCAB + 3) / 4, 1, 1);
+        } else if (n_lm == 3) {
+            b.dispatch(target.pipes.qmm_affine6_s3, &lm_pc, (qwen4.VOCAB + 3) / 4, 1, 1);
+        } else {
+            b.dispatch(target.pipes.qmm_affine6, &lm_pc, (qwen4.VOCAB + 3) / 4, 1, 1);
+        }
         self.dispatchGemm(b, rows1_7_addr, self.sel_hidden_proj, self.sAddr(self.sl.sel_gate), SEL_RANK, DIM, n_lm, 1);
         b.barrier();
 

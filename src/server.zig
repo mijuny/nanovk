@@ -6,6 +6,7 @@ const qwen4_ane = @import("models/qwen4_ane.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const sampler = @import("sampler.zig");
+const prompt_lookup = @import("prompt_lookup.zig");
 
 const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -29,6 +30,7 @@ pub const ServeConfig = struct {
     default_top_k: u32 = 20,
     default_max_tokens: u32 = 8192,
     use_mtp: bool = true,
+    kv_q8: bool = false,
 };
 
 fn nowNs() u64 {
@@ -277,10 +279,12 @@ const ServerState = struct {
     ane_lib: ?ane_ctx.AneLib = null,
     ane_bank: ?qwen4_ane.AneSharedExpertBank = null,
     prefix_cache: PrefixCache,
+    lookup_idx: prompt_lookup.PromptLookupIndex,
     req_counter: u64 = 0,
     started_at: i64,
 
     fn deinit(self: *ServerState) void {
+        self.lookup_idx.deinit(self.allocator);
         self.prefix_cache.deinit();
         if (self.ane_bank) |*b| b.deinit();
         if (self.ane_lib) |*l| l.close();
@@ -864,7 +868,9 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     var consec_acc: u32 = 0;
     var ngram_cooldown: u32 = 0;
     var ngram_miss_streak: u32 = 0;
+    var ngram_hit_streak: u32 = 0;
     var has_cur_draft = false;
+    st.lookup_idx.reset();
 
     if (use_mtp and !stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
         var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
@@ -890,32 +896,14 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
             const pos0 = st.model.pos;
             const rem_budget: usize = max_tokens - completion_tokens;
 
-            // A. Zero-cost 6-Gram Prompt-Lookup Speculative Decoding (K=4..7, 0.00 ms draft, disabled inside <think> prose!)
+            // A. Zero-cost Multi-Length Suffix Prompt-Lookup (full 64K-96K context in ~1 us, K=4..11, disabled in <think>!)
             var ng_k: usize = 0;
             var ng_draft: [qwen4.MAX_BATCH]u32 = undefined;
-            if (parser.state != .reasoning and ngram_cooldown == 0 and rem_budget >= 5 and all_tokens.items.len >= 10 and pos0 + 9 < st.model.max_ctx) {
-                const hist = all_tokens.items;
-                const L = hist.len;
-                const s0 = hist[L - 5];
-                const s1 = hist[L - 4];
-                const s2 = hist[L - 3];
-                const s3 = hist[L - 2];
-                const s4 = hist[L - 1];
-                const s5 = cur_tok;
-                const min_i: usize = if (L > 4096) L - 4096 else 0;
-                var idx: usize = L - 9;
-                while (idx > min_i) {
-                    idx -= 1;
-                    if (hist[idx] == s0 and hist[idx + 1] == s1 and hist[idx + 2] == s2 and hist[idx + 3] == s3 and hist[idx + 4] == s4 and hist[idx + 5] == s5) {
-                        const start = idx + 6;
-                        const avail = L - start;
-                        if (avail >= 4) {
-                            ng_k = @min(@as(usize, 7), @min(avail, rem_budget - 1));
-                            for (0..ng_k) |j| ng_draft[j] = hist[start + j];
-                            break;
-                        }
-                    }
-                }
+            if (parser.state != .reasoning and ngram_cooldown == 0 and rem_budget >= 5 and all_tokens.items.len >= 10 and pos0 + 14 < st.model.max_ctx) {
+                st.lookup_idx.indexUpTo(allocator, all_tokens.items) catch {};
+                const min_mlen: usize = if (ngram_hit_streak >= 2) 4 else if (ngram_hit_streak >= 1) 5 else 6;
+                const mres = st.lookup_idx.match(all_tokens.items, cur_tok, min_mlen, 7, 11, rem_budget, &ng_draft);
+                ng_k = mres.draft_len;
             }
             if (ngram_cooldown > 0) ngram_cooldown -= 1;
 
@@ -958,8 +946,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     const shift: u5 = @intCast(@min(ngram_miss_streak, 3));
                     ngram_cooldown = @as(u32, 8) << shift;
                     ngram_miss_streak += 1;
+                    ngram_hit_streak = 0;
                 } else {
                     ngram_miss_streak = 0;
+                    ngram_hit_streak += 1;
                 }
 
                 all_tokens.append(allocator, cur_tok) catch {};
@@ -1432,7 +1422,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     var tok = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
     errdefer tok.deinit();
 
-    var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp);
+    var model = try qwen4.Qwen4Model.initOptsFull(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp, cfg.kv_q8);
     errdefer model.deinit();
 
     var ane_lib: ?ane_ctx.AneLib = null;
@@ -1459,15 +1449,17 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         .ane_lib = ane_lib,
         .ane_bank = ane_bank,
         .prefix_cache = PrefixCache.init(allocator),
+        .lookup_idx = try prompt_lookup.PromptLookupIndex.init(allocator),
         .started_at = unixSec(),
     };
     defer state.deinit();
     state.model.startPleBackgroundWarmup();
 
     const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
-    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, kv={s}, mtp={}, dual_ane={}, gdn_z={})\n", .{
         load_s,
         cfg.max_ctx,
+        if (state.model.kv_q8) "Q8_0" else "BF16",
         state.model.mtp != null,
         state.ane_bank != null,
         if (state.ane_bank) |b| b.has_gdn_z else false,

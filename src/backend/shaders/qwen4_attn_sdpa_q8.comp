@@ -1,0 +1,125 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 FullAttention Causal GQA SDPA (8-subgroup Split-K FlashDecoding) for Symmetric Q8_0 KV Cache!
+// - Vectorized 128-bit Q load (uvec4 = 8 bf16/lane) + 64-bit K/V loads (uvec2 = 8 int8/lane)!
+// - ZERO per-element dequant multiply: 1 scalar k_scale after subgroupAdd(dot) and 1 scalar bv = beta * v_scale!
+// - Halves KV DRAM bandwidth 2x vs BF16 (64K-96K context decode!).
+// Dispatch: (16, S, 1) with local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t q_addr;         // bf16 [S, 16, 256]
+    uint64_t qg_addr;        // bf16 [S, 16, 512]
+    uint64_t k_cache_addr;   // i8   [2, max_ctx, 256] as uvec2[2, max_ctx, 32]
+    uint64_t v_cache_addr;   // i8   [2, max_ctx, 256] as uvec2[2, max_ctx, 32]
+    uint64_t k_scale_addr;   // f32  [2, max_ctx]
+    uint64_t v_scale_addr;   // f32  [2, max_ctx]
+    uint64_t out_addr;       // bf16 [S, 16, 256]
+    uint pos0;
+    uint max_ctx;
+    float scale;             // 0.0625
+    uint _pad;
+} p;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_a[8][256];
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31 (owns contiguous dims lane*8 .. lane*8+7!)
+    uint kv_h = hq >> 3u;
+    uint my_pos = p.pos0 + s;
+
+    uvec4 qv = Uvec4BufRO(p.q_addr).v[s * 512u + hq * 32u + lane];
+    float q0 = uintBitsToFloat((qv.x & 0xFFFFu) << 16u);
+    float q1 = uintBitsToFloat(qv.x & 0xFFFF0000u);
+    float q2 = uintBitsToFloat((qv.y & 0xFFFFu) << 16u);
+    float q3 = uintBitsToFloat(qv.y & 0xFFFF0000u);
+    float q4 = uintBitsToFloat((qv.z & 0xFFFFu) << 16u);
+    float q5 = uintBitsToFloat(qv.z & 0xFFFF0000u);
+    float q6 = uintBitsToFloat((qv.w & 0xFFFFu) << 16u);
+    float q7 = uintBitsToFloat(qv.w & 0xFFFF0000u);
+
+    Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr);
+    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
+    F32BufRO k_sc = F32BufRO(p.k_scale_addr);
+    F32BufRO v_sc = F32BufRO(p.v_scale_addr);
+    uint sc_base = kv_h * p.max_ctx;
+    uint kv_base_v2 = sc_base * 32u;
+
+    float m = -1e30;
+    float l = 0.0;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    for (uint kp = sg; kp <= my_pos; kp += 8u) {
+        uint off_v2 = kv_base_v2 + kp * 32u + lane;
+        uvec2 kv = k_v2.v[off_v2];
+        int kx = int(kv.x);
+        int ky = int(kv.y);
+        float dot_p = q0 * float(bitfieldExtract(kx,  0, 8))
+                    + q1 * float(bitfieldExtract(kx,  8, 8))
+                    + q2 * float(bitfieldExtract(kx, 16, 8))
+                    + q3 * float(bitfieldExtract(kx, 24, 8))
+                    + q4 * float(bitfieldExtract(ky,  0, 8))
+                    + q5 * float(bitfieldExtract(ky,  8, 8))
+                    + q6 * float(bitfieldExtract(ky, 16, 8))
+                    + q7 * float(bitfieldExtract(ky, 24, 8));
+        float score = subgroupAdd(dot_p) * (k_sc.v[sc_base + kp] * p.scale);
+
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float beta = exp(score - m_new);
+        float bv = beta * v_sc.v[sc_base + kp];
+
+        uvec2 vv = v_v2.v[off_v2];
+        int vx = int(vv.x);
+        int vy = int(vv.y);
+        a0 = fma(a0, alpha, bv * float(bitfieldExtract(vx,  0, 8)));
+        a1 = fma(a1, alpha, bv * float(bitfieldExtract(vx,  8, 8)));
+        a2 = fma(a2, alpha, bv * float(bitfieldExtract(vx, 16, 8)));
+        a3 = fma(a3, alpha, bv * float(bitfieldExtract(vx, 24, 8)));
+        a4 = fma(a4, alpha, bv * float(bitfieldExtract(vy,  0, 8)));
+        a5 = fma(a5, alpha, bv * float(bitfieldExtract(vy,  8, 8)));
+        a6 = fma(a6, alpha, bv * float(bitfieldExtract(vy, 16, 8)));
+        a7 = fma(a7, alpha, bv * float(bitfieldExtract(vy, 24, 8)));
+        l = fma(l, alpha, beta);
+        m = m_new;
+    }
+
+    if (lane == 0u) {
+        s_m[sg] = m;
+        s_l[sg] = l;
+    }
+    uint d_base = lane * 8u;
+    s_a[sg][d_base + 0u] = a0;
+    s_a[sg][d_base + 1u] = a1;
+    s_a[sg][d_base + 2u] = a2;
+    s_a[sg][d_base + 3u] = a3;
+    s_a[sg][d_base + 4u] = a4;
+    s_a[sg][d_base + 5u] = a5;
+    s_a[sg][d_base + 6u] = a6;
+    s_a[sg][d_base + 7u] = a7;
+    barrier();
+
+    uint tid = gl_LocalInvocationID.x;
+    float m_max = s_m[0];
+    for (uint k = 1u; k < 8u; ++k) m_max = max(m_max, s_m[k]);
+    float l_tot = 0.0;
+    float v_tot = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        float ls = s_l[k];
+        if (ls > 0.0) {
+            float w = exp(s_m[k] - m_max);
+            l_tot = fma(ls, w, l_tot);
+            v_tot = fma(s_a[k][tid], w, v_tot);
+        }
+    }
+    float o_val = v_tot / l_tot;
+    float g_val = bf16_to_f32(U16BufRO(p.qg_addr).v[s * 8192u + hq * 512u + 256u + tid]);
+    U16BufWO(p.out_addr).v[s * 4096u + hq * 256u + tid] = f32_to_bf16(o_val / (1.0 + exp(-g_val)));
+}
