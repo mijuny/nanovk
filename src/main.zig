@@ -1217,7 +1217,7 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     var model = try qwen4.Qwen4Model.init(allocator, &ctx, model_dir, 4096);
     defer model.deinit();
     model.startPleBackgroundWarmup();
-    model.waitPleWarmup();
+    if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
 
     var ane_lib_opt: ?ane_ctx.AneLib = null;

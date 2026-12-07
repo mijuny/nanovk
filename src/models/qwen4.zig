@@ -1090,7 +1090,11 @@ const AttnCacheEntry = struct {
 /// into GDDR6X VRAM via ONE vkCmdCopyBuffer batch with 2x hysteresis + exponential aging.
 const HotExpertCache = struct {
     const SLOT_BYTES: u64 = 0x1B0000; // 1,769,472 bytes (1.6875 MiB)
-    const MAX_TOTAL_SLOTS: usize = 2048;
+    const MAX_POOLS: usize = 8;
+    const MAX_SLOTS_PER_POOL: usize = 2048; // 3.38 GiB/slab (< 4 GiB RADV maxBufferSize!)
+    const MAX_TOTAL_SLOTS: usize = NUM_LAYERS * NUM_EXPERTS; // 10,240 (100% of all 40x256 experts!)
+    const SLOTS_BYTES: u64 = NUM_LAYERS * NUM_EXPERTS * 8; // u64 direct BDA address (0 = RAM miss)
+    const HITS_BYTES: u64 = NUM_LAYERS * NUM_EXPERTS * 4;
     const SLICE_SIZES = [9]u64{ 524288, 32768, 32768, 524288, 32768, 32768, 524288, 32768, 32768 };
     const SLICE_OFFS = [9]u64{ 0x000000, 0x080000, 0x088000, 0x090000, 0x110000, 0x118000, 0x120000, 0x1A0000, 0x1A8000 };
     const SLICE_NAMES = [9][]const u8{
@@ -1101,41 +1105,78 @@ const HotExpertCache = struct {
 
     const SrcSlice = struct { buf: vk_ctx.GpuBuf, off: u64 };
     const Resident = struct { l: u8, e: u16 }; // l == 0xFF -> free slot
+    const PoolLoc = struct { pool_idx: u8, off: u64, addr: u64 };
 
-    pool_vram: vk_ctx.GpuBuf,
-    meta_buf: vk_ctx.GpuBuf, // [0..40*256*4): slots u32 (0xFFFFFFFF=miss); [40*256*4..80*256*4): hits u32
+    pools: [MAX_POOLS]vk_ctx.GpuBuf,
+    pool_slot_counts: [MAX_POOLS]u32,
+    num_pools: usize,
+    total_vram_bytes: u64,
+    meta_buf: vk_ctx.GpuBuf, // [0..SLOTS_BYTES): u64 slot_addrs (0=miss); [SLOTS_BYTES..): u32 hits
     total_slots: u32,
     resident: [MAX_TOTAL_SLOTS]Resident,
     layer_src: [NUM_LAYERS][9]SrcSlice,
 
+    fn slotLoc(self: *const HotExpertCache, global_slot: u32) PoolLoc {
+        var rem = global_slot;
+        for (0..self.num_pools) |pi| {
+            const cnt = self.pool_slot_counts[pi];
+            if (rem < cnt) {
+                const off = @as(u64, rem) * SLOT_BYTES;
+                return .{ .pool_idx = @intCast(pi), .off = off, .addr = self.pools[pi].addr + off };
+            }
+            rem -= cnt;
+        }
+        unreachable;
+    }
+
     fn init(ctx: *const vk_ctx.VkCtx, store: *const weights.WeightStore) !?HotExpertCache {
         if (!ctx.info.is_discrete) return null;
         const avail = store.remainingVramBudget();
-        var n_slots: usize = @intCast(@min(avail / SLOT_BYTES, MAX_TOTAL_SLOTS));
-        if (n_slots == 0) return null;
+        var want_slots: usize = @intCast(@min(avail / SLOT_BYTES, MAX_TOTAL_SLOTS));
+        if (want_slots == 0) return null;
 
-        var pool_opt: ?vk_ctx.GpuBuf = null;
-        while (n_slots > 0) : (n_slots -|= 16) {
-            if (ctx.allocDeviceBuf(@as(u64, n_slots) * SLOT_BYTES)) |buf| {
-                pool_opt = buf;
-                break;
-            } else |_| {}
+        var pools: [MAX_POOLS]vk_ctx.GpuBuf = undefined;
+        var pool_slot_counts: [MAX_POOLS]u32 = [_]u32{0} ** MAX_POOLS;
+        var num_pools: usize = 0;
+        var total_slots: usize = 0;
+        var total_vram_bytes: u64 = 0;
+        errdefer for (0..num_pools) |pi| ctx.freeBuf(pools[pi]);
+
+        while (want_slots > 0 and num_pools < MAX_POOLS) {
+            var chunk: usize = @min(want_slots, MAX_SLOTS_PER_POOL);
+            var got: ?vk_ctx.GpuBuf = null;
+            while (chunk > 0) : (chunk -|= 16) {
+                if (ctx.allocDeviceBuf(@as(u64, chunk) * SLOT_BYTES)) |buf| {
+                    got = buf;
+                    break;
+                } else |_| {}
+            }
+            const buf = got orelse break;
+            pools[num_pools] = buf;
+            pool_slot_counts[num_pools] = @intCast(chunk);
+            num_pools += 1;
+            total_slots += chunk;
+            total_vram_bytes += buf.size;
+            want_slots -= chunk;
+            if (chunk < MAX_SLOTS_PER_POOL and want_slots > 0) break; // hit VRAM limit on partial slab
         }
-        const pool_vram = pool_opt orelse return null;
-        errdefer ctx.freeBuf(pool_vram);
+        if (total_slots == 0) return null;
 
-        const meta_sz: u64 = NUM_LAYERS * NUM_EXPERTS * 4 * 2; // 80 KiB
+        const meta_sz: u64 = SLOTS_BYTES + HITS_BYTES; // 120 KiB
         const meta_buf = try ctx.allocBuf(meta_sz);
         errdefer ctx.freeBuf(meta_buf);
-        const slots_ptr: [*]u32 = @ptrCast(@alignCast(meta_buf.mapped));
-        for (0..NUM_LAYERS * NUM_EXPERTS) |i| slots_ptr[i] = 0xFFFFFFFF;
-        const hits_ptr: [*]u32 = slots_ptr + NUM_LAYERS * NUM_EXPERTS;
+        const slots_ptr: [*]u64 = @ptrCast(@alignCast(meta_buf.mapped));
+        for (0..NUM_LAYERS * NUM_EXPERTS) |i| slots_ptr[i] = 0;
+        const hits_ptr: [*]u32 = @ptrCast(@alignCast(meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
         for (0..NUM_LAYERS * NUM_EXPERTS) |i| hits_ptr[i] = 0;
 
         var hc = HotExpertCache{
-            .pool_vram = pool_vram,
+            .pools = pools,
+            .pool_slot_counts = pool_slot_counts,
+            .num_pools = num_pools,
+            .total_vram_bytes = total_vram_bytes,
             .meta_buf = meta_buf,
-            .total_slots = @intCast(n_slots),
+            .total_slots = @intCast(total_slots),
             .resident = [_]Resident{.{ .l = 0xFF, .e = 0 }} ** MAX_TOTAL_SLOTS,
             .layer_src = undefined,
         };
@@ -1153,26 +1194,26 @@ const HotExpertCache = struct {
 
     fn deinit(self: *const HotExpertCache, ctx: *const vk_ctx.VkCtx) void {
         ctx.freeBuf(self.meta_buf);
-        ctx.freeBuf(self.pool_vram);
+        for (0..self.num_pools) |pi| ctx.freeBuf(self.pools[pi]);
     }
 
     fn slotsAddr(self: *const HotExpertCache, l: usize) u64 {
-        return self.meta_buf.addr + @as(u64, l) * NUM_EXPERTS * 4;
+        return self.meta_buf.addr + @as(u64, l) * NUM_EXPERTS * 8;
     }
 
     fn hitsAddr(self: *const HotExpertCache, l: usize) u64 {
-        return self.meta_buf.addr + (NUM_LAYERS + @as(u64, l)) * NUM_EXPERTS * 4;
+        return self.meta_buf.addr + SLOTS_BYTES + @as(u64, l) * NUM_EXPERTS * 4;
     }
 
-    fn poolAddr(self: *const HotExpertCache, _: usize) u64 {
-        return self.pool_vram.addr;
+    fn poolAddr(_: *const HotExpertCache, _: usize) u64 {
+        return 0;
     }
 
     /// Promotes the hottest global (layer, expert) pairs into VRAM in ONE batched GPU transfer (2x hysteresis + aging).
     fn sync(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx) !u32 {
         const n_slots: usize = self.total_slots;
-        const slots_all: [*]u32 = @ptrCast(@alignCast(self.meta_buf.mapped));
-        const hits_all: [*]u32 = slots_all + NUM_LAYERS * NUM_EXPERTS;
+        const slots_all: [*]u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]u32 = @ptrCast(@alignCast(self.meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
 
         // Exponential aging: keep hit counts bounded <= 128 so long prefills never freeze decode expert promotion!
         var max_hit: u32 = 0;
@@ -1192,7 +1233,7 @@ const HotExpertCache = struct {
             const base = l * NUM_EXPERTS;
             for (0..NUM_EXPERTS) |e| {
                 const h = hits_all[base + e];
-                if (h > 0 and slots_all[base + e] == 0xFFFFFFFF) {
+                if (h > 0 and slots_all[base + e] == 0) {
                     cands[n_cands] = .{ .l = @intCast(l), .e = @intCast(e), .hits = h };
                     n_cands += 1;
                 }
@@ -1237,31 +1278,33 @@ const HotExpertCache = struct {
         var b = ctx.batch();
         try b.begin();
         for (promos[0..n_promos]) |pr| {
-            const dst_base = @as(u64, pr.slot) * SLOT_BYTES;
+            const loc = self.slotLoc(pr.slot);
+            const dst_buf = self.pools[loc.pool_idx];
             for (0..9) |si| {
                 const src = self.layer_src[pr.new_l][si];
                 const sz = SLICE_SIZES[si];
-                b.copyBuf(src.buf, src.off + @as(u64, pr.new_e) * sz, self.pool_vram, dst_base + SLICE_OFFS[si], sz);
+                b.copyBuf(src.buf, src.off + @as(u64, pr.new_e) * sz, dst_buf, loc.off + SLICE_OFFS[si], sz);
             }
         }
         try b.submitAndWait();
 
         for (promos[0..n_promos]) |pr| {
-            if (pr.old_l != 0xFF) slots_all[@as(usize, pr.old_l) * NUM_EXPERTS + pr.old_e] = 0xFFFFFFFF;
-            slots_all[@as(usize, pr.new_l) * NUM_EXPERTS + pr.new_e] = pr.slot;
+            const loc = self.slotLoc(pr.slot);
+            if (pr.old_l != 0xFF) slots_all[@as(usize, pr.old_l) * NUM_EXPERTS + pr.old_e] = 0;
+            slots_all[@as(usize, pr.new_l) * NUM_EXPERTS + pr.new_e] = loc.addr;
             self.resident[pr.slot] = .{ .l = pr.new_l, .e = pr.new_e };
         }
         return @intCast(n_promos);
     }
 
     fn hitRatePct(self: *const HotExpertCache) f64 {
-        const slots_all: [*]const u32 = @ptrCast(@alignCast(self.meta_buf.mapped));
-        const hits_all: [*]const u32 = slots_all + NUM_LAYERS * NUM_EXPERTS;
+        const slots_all: [*]const u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]const u32 = @ptrCast(@alignCast(self.meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
         var total: u64 = 0;
         var cached: u64 = 0;
         for (0..NUM_LAYERS * NUM_EXPERTS) |i| {
             total += hits_all[i];
-            if (slots_all[i] != 0xFFFFFFFF) cached += hits_all[i];
+            if (slots_all[i] != 0) cached += hits_all[i];
         }
         if (total == 0) return 0.0;
         return @as(f64, @floatFromInt(cached)) * 100.0 / @as(f64, @floatFromInt(total));
@@ -1583,9 +1626,10 @@ pub const Qwen4Model = struct {
         const hot_cache = try HotExpertCache.init(ctx, &store);
         errdefer if (hot_cache) |*hc| hc.deinit(ctx);
         if (hot_cache) |hc| {
-            std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM pool; KV={s})\n", .{
+            std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM across {d} slabs; KV={s})\n", .{
                 hc.total_slots,
-                @as(f64, @floatFromInt(hc.pool_vram.size)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(hc.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                hc.num_pools,
                 if (kv_q8) "Q8" else "BF16",
             });
         }
@@ -2467,6 +2511,10 @@ pub const Qwen4Model = struct {
     /// `seed_tokens` (len 1 normally: `[anchor]`, or len 2 on all-accept: `[prev_last_draft, anchor]`)
     /// is paired with `mtp_hidden_in[0..seed_tokens.len]`.
     pub fn startPleBackgroundWarmup(self: *Qwen4Model) void {
+        // On discrete GPUs, ~18 GiB of MoE weights are already pinned in host RAM; avoid prefaulting
+        // another 14 GiB of PLE shards in the background (prevents swap thrashing on 64 GiB hosts)
+        // unless explicitly requested via NANOVK_WAIT_PLE=1.
+        if (self.ctx.info.is_discrete and std.c.getenv("NANOVK_WAIT_PLE") == null) return;
         self.ple_table.startBackgroundWarmup();
     }
 

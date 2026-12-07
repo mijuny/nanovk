@@ -46,9 +46,8 @@ void main() {
     uint wpr = p.K >> 3u;               // 256 uvec4/row
     uint gpr = p.K >> 6u;               // 32 groups/row
 
-    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
-    bool in_vram = (cslot != 0xFFFFFFFFu);
-    uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+    bool in_vram = (sb != 0ul);
     uint row = in_vram ? j : (expert * p.H + j);
     uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row
     uint g_base = row * gpr;

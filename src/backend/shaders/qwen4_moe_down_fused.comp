@@ -27,9 +27,8 @@ layout(push_constant) uniform Params {
 } p;
 
 void load_down_q4(uint expert, uint m, uint lane, uint g, uint gpr, out uvec2 pw, out float sc, out float bi) {
-    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
-    if (cslot != 0xFFFFFFFFu) {
-        uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+    if (sb != 0ul) {
         pw = Uvec2BufRO(sb + 0x120000ul).v[m * 32u + lane];
         sc = bf16_to_f32(U16BufRO(sb + 0x1A0000ul).v[m * gpr + g]);
         bi = bf16_to_f32(U16BufRO(sb + 0x1A8000ul).v[m * gpr + g]);

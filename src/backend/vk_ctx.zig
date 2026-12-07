@@ -440,7 +440,17 @@ pub const VkCtx = struct {
                 }
             }
         }
-        // Prefer HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL (avoids 256 MiB BAR1 on dGPU)
+        // Prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED without DEVICE_LOCAL
+        // (avoids 256 MiB BAR1 on dGPU and avoids slow uncached WC CPU reads on AMD/NVIDIA).
+        const cached_host = fallback | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (0..self.mem_props.memoryTypeCount) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            const flags = self.mem_props.memoryTypes[i].propertyFlags;
+            if ((type_bits & bit) != 0 and (flags & cached_host) == cached_host and (flags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+                return @intCast(i);
+            }
+        }
+        // Fallback: HOST_VISIBLE | HOST_COHERENT without DEVICE_LOCAL
         for (0..self.mem_props.memoryTypeCount) |i| {
             const bit = @as(u32, 1) << @intCast(i);
             const flags = self.mem_props.memoryTypes[i].propertyFlags;
@@ -946,6 +956,28 @@ pub const VkCtx = struct {
                 .size = size,
             };
             vk.vkCmdCopyBuffer(self.ctx.cmd_buf, src.buffer, dst.buffer, 1, &region);
+        }
+
+        pub fn barrierTransferToCompute(self: *CmdBatch) void {
+            const mem_barrier = vk.VkMemoryBarrier{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = null,
+                .srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            vk.vkCmdPipelineBarrier(
+                self.ctx.cmd_buf,
+                vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &mem_barrier,
+                0,
+                null,
+                0,
+                null,
+            );
+            self.barriers += 1;
         }
 
         pub fn barrierComputeToTransfer(self: *CmdBatch) void {
