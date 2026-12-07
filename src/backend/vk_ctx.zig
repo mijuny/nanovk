@@ -53,6 +53,9 @@ pub const DeviceInfo = struct {
     max_push_constants_size: u32,
     max_shared_memory_size: u32,
     subgroup_size: u32,
+    native_subgroup_size: u32,
+    force_subgroup_size_32: bool,
+    has_compute_full_subgroups: bool,
     timestamp_period_ns: f32,
     heap0_bytes: u64,
     device_local_bytes: u64,
@@ -138,9 +141,13 @@ pub const VkCtx = struct {
             }
         }
 
-        // Query properties + subgroup properties
+        // Query properties + subgroup properties + subgroup size control properties (Vulkan 1.3 core)
+        var sg_ctrl_props = std.mem.zeroes(vk.VkPhysicalDeviceSubgroupSizeControlProperties);
+        sg_ctrl_props.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+
         var subgroup_props = std.mem.zeroes(vk.VkPhysicalDeviceSubgroupProperties);
         subgroup_props.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        subgroup_props.pNext = &sg_ctrl_props;
 
         var props2 = std.mem.zeroes(vk.VkPhysicalDeviceProperties2);
         props2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -225,6 +232,8 @@ pub const VkCtx = struct {
         if (enable_coop) en13.pNext = &en_coop;
         en13.synchronization2 = f13.synchronization2;
         en13.maintenance4 = f13.maintenance4;
+        en13.subgroupSizeControl = f13.subgroupSizeControl;
+        en13.computeFullSubgroups = f13.computeFullSubgroups;
 
         var en12 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan12Features);
         en12.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -349,6 +358,12 @@ pub const VkCtx = struct {
         }
         if (host_visible_bytes == 0) host_visible_bytes = device_local_bytes;
 
+        const can_force_sg32 = (f13.subgroupSizeControl == vk.VK_TRUE) and
+            (sg_ctrl_props.minSubgroupSize <= 32) and
+            (sg_ctrl_props.maxSubgroupSize >= 32) and
+            ((sg_ctrl_props.requiredSubgroupSizeStages & vk.VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+        const force_sg32 = (subgroup_props.subgroupSize != 32) and can_force_sg32;
+
         var info = DeviceInfo{
             .name = undefined,
             .name_len = 0,
@@ -358,7 +373,10 @@ pub const VkCtx = struct {
             .max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange,
             .max_push_constants_size = props2.properties.limits.maxPushConstantsSize,
             .max_shared_memory_size = props2.properties.limits.maxComputeSharedMemorySize,
-            .subgroup_size = subgroup_props.subgroupSize,
+            .subgroup_size = if (force_sg32) 32 else subgroup_props.subgroupSize,
+            .native_subgroup_size = subgroup_props.subgroupSize,
+            .force_subgroup_size_32 = force_sg32,
+            .has_compute_full_subgroups = f13.computeFullSubgroups == vk.VK_TRUE,
             .timestamp_period_ns = props2.properties.limits.timestampPeriod,
             .heap0_bytes = if (mem_props.memoryHeapCount > 0) mem_props.memoryHeaps[0].size else 0,
             .device_local_bytes = device_local_bytes,
@@ -691,14 +709,24 @@ pub const VkCtx = struct {
         try vkCheck(vk.vkCreatePipelineLayout(self.device, &layout_ci, null, &layout));
         errdefer vk.vkDestroyPipelineLayout(self.device, layout, null);
 
+        var req_sg = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .pNext = null,
+            .requiredSubgroupSize = 32,
+        };
+        const stage_flags: vk.VkPipelineShaderStageCreateFlags = if (self.info.force_subgroup_size_32 and self.info.has_compute_full_subgroups)
+            vk.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+        else
+            0;
+
         const pipe_ci = vk.VkComputePipelineCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = null,
             .flags = 0,
             .stage = vk.VkPipelineShaderStageCreateInfo{
                 .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = null,
-                .flags = 0,
+                .pNext = if (self.info.force_subgroup_size_32) @ptrCast(&req_sg) else null,
+                .flags = stage_flags,
                 .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = shader_mod,
                 .pName = "main",
