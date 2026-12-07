@@ -504,6 +504,7 @@ pub const Inkling2Model = struct {
     store: weights.WeightStore,
     pipes: Pipelines,
     scratch: vk_ctx.GpuBuf,
+    vram_scratch: ?vk_ctx.GpuBuf,
     sl: ScratchLayout,
     kv_slab: vk_ctx.GpuBuf,
     conv_slab: vk_ctx.GpuBuf,
@@ -545,27 +546,55 @@ pub const Inkling2Model = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_full_ctx: u32) !Inkling2Model {
-        var store = weights.WeightStore.init(allocator, ctx);
+        // Reserve VRAM for Inkling2 KV cache, conv states, scratch, and MTP drafter (~768 MiB headroom)
+        const sl = ScratchLayout.compute();
+        const full_visits: u64 = 8; // visits hitting layers 5, 11 (x3), 17 (x3), 23
+        const local_visits: u64 = NUM_VISITS - full_visits;
+        const est_kv: u64 = full_visits * 2 * NUM_KV_HEADS * max_full_ctx * HEAD_DIM * 2 +
+            local_visits * 2 * NUM_KV_HEADS * SLIDING_RING * HEAD_DIM * 2;
+        const vram_reserve: u64 = est_kv + sl.total_size + 768 * 1024 * 1024;
+        var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
         errdefer store.deinit();
 
         const loaded = try store.loadShardedDir(model_dir, "model.vision_tower.");
-        std.debug.print("Inkling2 loaded {d} text tensors ({d:.2} GiB across {d} UMA slabs)\n", .{
-            loaded,
-            @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
-            store.slabs.items.len,
-        });
+        if (ctx.info.is_discrete) {
+            std.debug.print("Inkling2 loaded {d} text tensors ({d:.2} GiB total: {d:.2} GiB VRAM [{d} slabs] + {d:.2} GiB host RAM [{d} slabs])\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(store.vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.vram_slabs.items.len,
+                @as(f64, @floatFromInt(store.host_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.slabs.items.len,
+            });
+        } else {
+            std.debug.print("Inkling2 loaded {d} text tensors ({d:.2} GiB across {d} UMA slabs)\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                store.slabs.items.len,
+            });
+        }
 
         const pipes = try Pipelines.init(ctx);
         errdefer pipes.deinit(ctx);
 
-        const sl = ScratchLayout.compute();
         const scratch = try ctx.allocBuf(sl.total_size);
         errdefer ctx.freeBuf(scratch);
         @memset(scratch.slice(), 0);
 
+        var vram_scratch: ?vk_ctx.GpuBuf = null;
+        if (ctx.info.is_discrete) {
+            if (ctx.allocDeviceBuf(sl.total_size)) |vs| {
+                try ctx.zeroBuf(vs, 0, vs.size);
+                vram_scratch = vs;
+            } else |_| {}
+        }
+        errdefer if (vram_scratch) |vs| ctx.freeBuf(vs);
+
         const rel_proj_one_bytes: u64 = REL_EXTENT * D_REL * 2;
-        const rel_proj_slab = try ctx.allocBuf(NUM_LAYERS * rel_proj_one_bytes);
+        const rel_proj_slab = try ctx.allocDeviceBuf(NUM_LAYERS * rel_proj_one_bytes);
         errdefer ctx.freeBuf(rel_proj_slab);
+        const rel_tmp = try allocator.alloc(u8, @intCast(NUM_LAYERS * rel_proj_one_bytes));
+        defer allocator.free(rel_tmp);
 
         const embed_tokens = try loadAffine4(&store, "model.language_model.embed_tokens", .{});
         const embed_norm = (try store.require("model.language_model.embed_norm.weight")).addr;
@@ -634,7 +663,7 @@ pub const Inkling2Model = struct {
                 return error.MissingWeight;
             };
             const dst_off: usize = i * @as(usize, @intCast(rel_proj_one_bytes));
-            const dst_ptr: [*]u16 = @ptrCast(@alignCast(rel_proj_slab.mapped + dst_off));
+            const dst_ptr: [*]u16 = @ptrCast(@alignCast(rel_tmp.ptr + dst_off));
             for (0..REL_EXTENT) |dist_i| {
                 for (0..D_REL) |dr| {
                     dst_ptr[dist_i * D_REL + dr] = src_ptr[dr * REL_EXTENT + dist_i];
@@ -667,6 +696,7 @@ pub const Inkling2Model = struct {
 
             layers[i] = lw;
         }
+        try ctx.uploadBuf(rel_proj_slab, 0, rel_tmp);
 
         // Allocate KV cache slab, conv state slab, and conv rollback history slab for all 48 visits
         var kv_total: u64 = 0;
@@ -705,17 +735,17 @@ pub const Inkling2Model = struct {
             hist_total += 2 * h_kv_sz + 2 * h_h_sz;
         }
 
-        const kv_slab = try ctx.allocBuf(kv_total);
+        const kv_slab = try ctx.allocDeviceBuf(kv_total);
         errdefer ctx.freeBuf(kv_slab);
-        @memset(kv_slab.slice(), 0);
+        try ctx.zeroBuf(kv_slab, 0, kv_slab.size);
 
-        const conv_slab = try ctx.allocBuf(conv_total);
+        const conv_slab = try ctx.allocDeviceBuf(conv_total);
         errdefer ctx.freeBuf(conv_slab);
-        @memset(conv_slab.slice(), 0);
+        try ctx.zeroBuf(conv_slab, 0, conv_slab.size);
 
-        const conv_hist_slab = try ctx.allocBuf(hist_total);
+        const conv_hist_slab = try ctx.allocDeviceBuf(hist_total);
         errdefer ctx.freeBuf(conv_hist_slab);
-        @memset(conv_hist_slab.slice(), 0);
+        try ctx.zeroBuf(conv_hist_slab, 0, conv_hist_slab.size);
 
         var caches: [NUM_VISITS]VisitCache = undefined;
         var kv_off: u64 = 0;
@@ -786,6 +816,7 @@ pub const Inkling2Model = struct {
             .store = store,
             .pipes = pipes,
             .scratch = scratch,
+            .vram_scratch = vram_scratch,
             .sl = sl,
             .kv_slab = kv_slab,
             .conv_slab = conv_slab,
@@ -809,19 +840,20 @@ pub const Inkling2Model = struct {
         self.ctx.freeBuf(self.conv_hist_slab);
         self.ctx.freeBuf(self.conv_slab);
         self.ctx.freeBuf(self.kv_slab);
+        if (self.vram_scratch) |vs| self.ctx.freeBuf(vs);
         self.ctx.freeBuf(self.scratch);
         self.pipes.deinit(self.ctx);
         self.store.deinit();
     }
 
     pub fn resetCache(self: *Inkling2Model) void {
-        @memset(self.kv_slab.slice(), 0);
-        @memset(self.conv_slab.slice(), 0);
+        self.ctx.zeroBuf(self.kv_slab, 0, self.kv_slab.size) catch {};
+        self.ctx.zeroBuf(self.conv_slab, 0, self.conv_slab.size) catch {};
         self.pos = 0;
     }
 
     /// Rewinds KV position and all 48x4 convolution states after a speculative `stepBatch` of `S` tokens
-    /// when only `keep` (`1 <= keep <= S`) tokens were accepted. O(1) for KV + <0.15 ms UMA memcpy for convs!
+    /// when only `keep` (`1 <= keep <= S`) tokens were accepted. O(1) for KV + <0.15 ms copy for convs!
     pub fn rewindTo(self: *Inkling2Model, pos0: u32, S: u32, keep: u32) void {
         self.pos = pos0 + keep;
         if (keep >= S) return;
@@ -830,23 +862,39 @@ pub const Inkling2Model = struct {
         const h_row_bytes: usize = DIM * 4;
         const k_src_shift: usize = @as(usize, keep) * kv_row_bytes;
         const h_src_shift: usize = @as(usize, keep) * h_row_bytes;
-        const dst_base = self.conv_slab.mapped;
-        const src_base = self.conv_hist_slab.mapped;
+        if (self.conv_slab.is_host_visible and self.conv_hist_slab.is_host_visible) {
+            const dst_base = self.conv_slab.mapped;
+            const src_base = self.conv_hist_slab.mapped;
 
-        for (self.caches) |vc| {
-            @memcpy(dst_base[vc.conv_k_off .. vc.conv_k_off + 3 * kv_row_bytes], src_base[vc.hist_k_off + k_src_shift .. vc.hist_k_off + k_src_shift + 3 * kv_row_bytes]);
-            @memcpy(dst_base[vc.conv_v_off .. vc.conv_v_off + 3 * kv_row_bytes], src_base[vc.hist_v_off + k_src_shift .. vc.hist_v_off + k_src_shift + 3 * kv_row_bytes]);
-            @memcpy(dst_base[vc.conv_attn_off .. vc.conv_attn_off + 3 * h_row_bytes], src_base[vc.hist_attn_off + h_src_shift .. vc.hist_attn_off + h_src_shift + 3 * h_row_bytes]);
-            @memcpy(dst_base[vc.conv_mlp_off .. vc.conv_mlp_off + 3 * h_row_bytes], src_base[vc.hist_mlp_off + h_src_shift .. vc.hist_mlp_off + h_src_shift + 3 * h_row_bytes]);
+            for (self.caches) |vc| {
+                @memcpy(dst_base[vc.conv_k_off .. vc.conv_k_off + 3 * kv_row_bytes], src_base[vc.hist_k_off + k_src_shift .. vc.hist_k_off + k_src_shift + 3 * kv_row_bytes]);
+                @memcpy(dst_base[vc.conv_v_off .. vc.conv_v_off + 3 * kv_row_bytes], src_base[vc.hist_v_off + k_src_shift .. vc.hist_v_off + k_src_shift + 3 * kv_row_bytes]);
+                @memcpy(dst_base[vc.conv_attn_off .. vc.conv_attn_off + 3 * h_row_bytes], src_base[vc.hist_attn_off + h_src_shift .. vc.hist_attn_off + h_src_shift + 3 * h_row_bytes]);
+                @memcpy(dst_base[vc.conv_mlp_off .. vc.conv_mlp_off + 3 * h_row_bytes], src_base[vc.hist_mlp_off + h_src_shift .. vc.hist_mlp_off + h_src_shift + 3 * h_row_bytes]);
+            }
+        } else {
+            var b = self.ctx.batch();
+            b.begin() catch return;
+            for (self.caches) |vc| {
+                b.copyBuf(self.conv_hist_slab, vc.hist_k_off + k_src_shift, self.conv_slab, vc.conv_k_off, 3 * kv_row_bytes);
+                b.copyBuf(self.conv_hist_slab, vc.hist_v_off + k_src_shift, self.conv_slab, vc.conv_v_off, 3 * kv_row_bytes);
+                b.copyBuf(self.conv_hist_slab, vc.hist_attn_off + h_src_shift, self.conv_slab, vc.conv_attn_off, 3 * h_row_bytes);
+                b.copyBuf(self.conv_hist_slab, vc.hist_mlp_off + h_src_shift, self.conv_slab, vc.conv_mlp_off, 3 * h_row_bytes);
+            }
+            b.submitAndWait() catch {};
         }
     }
 
+    fn scratchBuf(self: *const Inkling2Model) vk_ctx.GpuBuf {
+        return self.vram_scratch orelse self.scratch;
+    }
+
     pub fn tapsAddr(self: *const Inkling2Model) u64 {
-        return self.scratch.addr + self.sl.taps_bf16;
+        return self.sAddr(self.sl.taps_bf16);
     }
 
     fn sAddr(self: *const Inkling2Model, off: u64) u64 {
-        return self.scratch.addr + off;
+        return self.scratchBuf().addr + off;
     }
 
     fn recordMsgGate(
@@ -1179,13 +1227,16 @@ pub const Inkling2Model = struct {
 
         // 9. post_attention_convolution + block boundary / residual update
         if (lw.is_block_boundary) {
+            const sbuf = self.scratchBuf();
+            b.barrierComputeToTransfer();
             b.copyBuf(
-                self.scratch,
+                sbuf,
                 self.sl.normed_res,
-                self.scratch,
+                sbuf,
                 self.sl.block_states + @as(u64, num_blocks.*) * s_dim_f32,
                 s_dim_f32,
             );
+            b.barrierTransferToCompute();
             num_blocks.* += 1;
         }
         const pa_pc = SconvPush{
@@ -1404,12 +1455,18 @@ pub const Inkling2Model = struct {
         std.debug.assert(tokens.len >= 1 and tokens.len <= MAX_BATCH);
         const S: u32 = @intCast(tokens.len);
 
-        // Write token IDs into UMA scratch
+        // Write token IDs into host staging scratch
         const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
         for (tokens, 0..) |t, idx| tok_dst[idx] = t;
 
         var b = self.ctx.batch();
         try b.begin();
+
+        const sbuf = self.scratchBuf();
+        if (self.vram_scratch != null) {
+            b.copyBuf(self.scratch, self.sl.tok_ids, sbuf, self.sl.tok_ids, @as(u64, S) * 4);
+            b.barrierTransferToCompute();
+        }
 
         const s_dim_f32: u64 = @as(u64, S) * DIM * 4;
         const s_dim_bf16: u64 = @as(u64, S) * DIM * 2;
@@ -1438,23 +1495,27 @@ pub const Inkling2Model = struct {
         // 2. Prelude: layers 0..5
         for (0..CORE_START) |l| {
             if (capture_taps and visit == 5) {
-                b.copyBuf(self.scratch, self.sl.hidden_bf16, self.scratch, self.sl.taps_bf16 + 0 * s_dim_bf16, s_dim_bf16);
+                b.barrierComputeToTransfer();
+                b.copyBuf(sbuf, self.sl.hidden_bf16, sbuf, self.sl.taps_bf16 + 0 * s_dim_bf16, s_dim_bf16);
+                b.barrierTransferToCompute();
             }
             self.recordLayer(&b, l, visit, &num_blocks, false, 0, S, save_conv_hist);
             visit += 1;
         }
         const prelude_blocks = num_blocks;
-        b.copyBuf(self.scratch, self.sl.hidden_f32, self.scratch, self.sl.prelude_f32, s_dim_f32);
-        b.barrier();
+        b.barrierComputeToTransfer();
+        b.copyBuf(sbuf, self.sl.hidden_f32, sbuf, self.sl.prelude_f32, s_dim_f32);
+        b.barrierTransferToCompute();
 
         // 3. Looped Core: 3 passes over layers 6..17
         for (0..NUM_PASSES) |pass| {
             const has_msg = (pass > 0);
             if (has_msg) {
+                b.barrierComputeToTransfer();
                 b.copyBuf(
-                    self.scratch,
+                    sbuf,
                     self.sl.block_states + @as(u64, prelude_blocks + 1) * s_dim_f32,
-                    self.scratch,
+                    sbuf,
                     self.sl.bank_block,
                     s_dim_f32,
                 );
@@ -1468,15 +1529,20 @@ pub const Inkling2Model = struct {
                 };
                 b.dispatch(self.pipes.rms_norm, &bp_pc, S, 1, 1);
                 b.barrier();
-                b.copyBuf(self.scratch, self.sl.prelude_f32, self.scratch, self.sl.hidden_f32, s_dim_f32);
-                b.barrier();
+                b.barrierComputeToTransfer();
+                b.copyBuf(sbuf, self.sl.prelude_f32, sbuf, self.sl.hidden_f32, s_dim_f32);
+                b.barrierTransferToCompute();
                 num_blocks = prelude_blocks;
             }
             for (CORE_START..CORE_END, 0..) |l, rel_i| {
                 if (capture_taps and visit == 23) {
-                    b.copyBuf(self.scratch, self.sl.hidden_bf16, self.scratch, self.sl.taps_bf16 + 1 * s_dim_bf16, s_dim_bf16);
+                    b.barrierComputeToTransfer();
+                    b.copyBuf(sbuf, self.sl.hidden_bf16, sbuf, self.sl.taps_bf16 + 1 * s_dim_bf16, s_dim_bf16);
+                    b.barrierTransferToCompute();
                 } else if (capture_taps and visit == 41) {
-                    b.copyBuf(self.scratch, self.sl.hidden_bf16, self.scratch, self.sl.taps_bf16 + 2 * s_dim_bf16, s_dim_bf16);
+                    b.barrierComputeToTransfer();
+                    b.copyBuf(sbuf, self.sl.hidden_bf16, sbuf, self.sl.taps_bf16 + 2 * s_dim_bf16, s_dim_bf16);
+                    b.barrierTransferToCompute();
                 }
                 self.recordLayer(&b, l, visit, &num_blocks, has_msg, rel_i, S, save_conv_hist);
                 visit += 1;
@@ -1507,7 +1573,9 @@ pub const Inkling2Model = struct {
             b.barrier();
 
             if (capture_taps) {
-                b.copyBuf(self.scratch, self.sl.final_norm_bf16, self.scratch, self.sl.taps_bf16 + 3 * s_dim_bf16, s_dim_bf16);
+                b.barrierComputeToTransfer();
+                b.copyBuf(sbuf, self.sl.final_norm_bf16, sbuf, self.sl.taps_bf16 + 3 * s_dim_bf16, s_dim_bf16);
+                b.barrierTransferToCompute();
             }
 
             if (compute_logits) {
@@ -1535,6 +1603,14 @@ pub const Inkling2Model = struct {
                     .softcap = 30.0,
                 };
                 b.dispatch(self.pipes.argmax_softcap, &arg_pc, S, 1, 1);
+                if (self.vram_scratch != null) {
+                    b.barrierComputeToTransfer();
+                    b.copyBuf(sbuf, self.sl.out_tok, self.scratch, self.sl.out_tok, @as(u64, S) * 4);
+                    b.copyBuf(sbuf, self.sl.out_val, self.scratch, self.sl.out_val, @as(u64, S) * 4);
+                    if (write_logits_f32 and S == 1) {
+                        b.copyBuf(sbuf, self.sl.logits_f32, self.scratch, self.sl.logits_f32, @as(u64, VOCAB_UNPADDED) * 4);
+                    }
+                }
             }
         }
 
