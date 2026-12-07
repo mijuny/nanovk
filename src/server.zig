@@ -508,21 +508,9 @@ fn prefillWithCache(
             last_used_prefill_buf = true;
             if (is_last) last_greedy = pr.next_tok;
 
-            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache!
+            // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache in ONE single GPU submit!
             if (use_mtp and m.mtp != null) {
-                var sub: usize = 0;
-                while (sub < chunk.len) {
-                    const n: usize = @min(qwen4.MAX_BATCH, chunk.len - sub);
-                    if (off == 0 and sub == 0) {
-                        m.copyPrefillMtpChunk(0, 0, n - 1, n - 1);
-                        if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
-                    } else {
-                        m.copyTailToMtpIn(0);
-                        m.copyPrefillMtpChunk(sub, 1, n - 1, sub + n - 1);
-                        try m.mtpObserveBatch(chunk[sub .. sub + n]);
-                    }
-                    sub += n;
-                }
+                try m.mtpObservePrefillChunk(chunk.len, off == 0);
             }
         } else {
             const r = try m.stepBatch(chunk, is_last, false, false);
@@ -708,6 +696,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         return;
     };
     const prefill_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    if (st.req_counter == 1) _ = st.model.syncHotExperts();
 
     // Track seen token counts (for optional repetition/presence/frequency penalties)
     var seen_counts: std.AutoHashMapUnmanaged(u32, u32) = .{};
@@ -1000,15 +989,16 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         writeAll(fd, "data: [DONE]\n\n") catch {};
     }
 
-    // Flush final deferred MTP commit & save end-of-turn prefix checkpoint AFTER streaming [DONE] to client!
+    // Flush final deferred MTP commit, save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
     if (pending_commit) |pc| {
         st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
     }
     if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
         st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
     }
+    _ = st.model.syncHotExperts();
 
-    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%) | finish={s}\n", .{
+    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%, hot_vram={d:.1}%) | finish={s}\n", .{
         st.req_counter,
         prompt_ids.len,
         cached_tokens,
@@ -1016,6 +1006,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         completion_tokens,
         gen_tok_s,
         acc_pct,
+        st.model.hotExpertHitRatePct(),
         finish_reason,
     });
 

@@ -27,6 +27,8 @@ layout(push_constant) uniform Params {
     uint64_t out_addr;         // bf16 [S * top_k, H]
     uint H;                    // 512
     uint K;                    // 2048
+    uint64_t cache_slot_addr;  // unused on UMA
+    uint64_t cache_pool_addr;  // unused on UMA
 } p;
 
 const uint SX_STRIDE = 36u;

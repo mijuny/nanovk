@@ -251,6 +251,8 @@ const MoeGateUpPush = extern struct {
     K: u32,
     top_k: u32,
     group_size: u32,
+    cache_slot_addr: u64 = 0,
+    cache_pool_addr: u64 = 0,
 };
 
 const MoeDownCombinePush = extern struct {
@@ -309,6 +311,10 @@ const MoeDownFusedPush = extern struct {
     hyper_addr: u64,
     M: u32,
     K: u32,
+    S: u32 = 1,
+    _pad: u32 = 0,
+    cache_slot_addr: u64 = 0,
+    cache_pool_addr: u64 = 0,
 };
 
 const ShGateUpPush = extern struct {
@@ -395,6 +401,8 @@ const MoeGateUpBatchedPush = extern struct {
     out_addr: u64,
     H: u32,
     K: u32,
+    cache_slot_addr: u64 = 0,
+    cache_pool_addr: u64 = 0,
 };
 
 const MoeDownBatchedPush = extern struct {
@@ -409,6 +417,8 @@ const MoeDownBatchedPush = extern struct {
     out_addr: u64,
     M: u32,
     K: u32,
+    cache_slot_addr: u64 = 0,
+    cache_pool_addr: u64 = 0,
 };
 
 const ArgmaxPush = extern struct {
@@ -1062,6 +1072,212 @@ const AttnCacheEntry = struct {
     kv_stride: u32,
 };
 
+/// Online self-populating per-layer Hot-Expert VRAM Cache for discrete GPUs!
+/// Each VRAM slot packs all 9 tensors of one expert contiguously (1.6875 MiB = 0x1B0000 B):
+///   gate.{w,s,b} (512K+32K+32K), up.{w,s,b} (512K+32K+32K), down.{w,s,b} (512K+32K+32K).
+/// Router phase=1 atomically counts hits[40][256] at zero cost; sync() promotes top hot experts
+/// into GDDR6X VRAM via ONE vkCmdCopyBuffer batch with 2x hysteresis (zero thrashing).
+const HotExpertCache = struct {
+    const SLOT_BYTES: u64 = 0x1B0000; // 1,769,472 bytes (1.6875 MiB)
+    const MAX_SLOTS_PER_LAYER: usize = 64;
+    const SLICE_SIZES = [9]u64{ 524288, 32768, 32768, 524288, 32768, 32768, 524288, 32768, 32768 };
+    const SLICE_OFFS = [9]u64{ 0x000000, 0x080000, 0x088000, 0x090000, 0x110000, 0x118000, 0x120000, 0x1A0000, 0x1A8000 };
+    const SLICE_NAMES = [9][]const u8{
+        "gate_proj.weight", "gate_proj.scales", "gate_proj.biases",
+        "up_proj.weight",   "up_proj.scales",   "up_proj.biases",
+        "down_proj.weight", "down_proj.scales", "down_proj.biases",
+    };
+
+    const SrcSlice = struct { buf: vk_ctx.GpuBuf, off: u64 };
+
+    pool_vram: vk_ctx.GpuBuf,
+    meta_buf: vk_ctx.GpuBuf, // [0..40*256*4): slots u32 (0xFFFFFFFF=miss); [40*256*4..80*256*4): hits u32
+    slots_per_layer: u32,
+    layer_pool_stride: u64,
+    resident: [NUM_LAYERS][MAX_SLOTS_PER_LAYER]u16,
+    layer_src: [NUM_LAYERS][9]SrcSlice,
+
+    fn init(ctx: *const vk_ctx.VkCtx, store: *const weights.WeightStore) !?HotExpertCache {
+        if (!ctx.info.is_discrete) return null;
+        const avail = store.remainingVramBudget();
+        const per_slot_all_layers: u64 = NUM_LAYERS * SLOT_BYTES; // 40 * 1.6875 MiB = 67.5 MiB
+        var spl: usize = @intCast(@min(avail / per_slot_all_layers, MAX_SLOTS_PER_LAYER));
+        if (spl == 0) return null;
+
+        var pool_opt: ?vk_ctx.GpuBuf = null;
+        while (spl > 0) : (spl -= 1) {
+            if (ctx.allocDeviceBuf(@as(u64, spl) * per_slot_all_layers)) |buf| {
+                pool_opt = buf;
+                break;
+            } else |_| {}
+        }
+        const pool_vram = pool_opt orelse return null;
+        errdefer ctx.freeBuf(pool_vram);
+
+        const meta_sz: u64 = NUM_LAYERS * NUM_EXPERTS * 4 * 2; // 80 KiB
+        const meta_buf = try ctx.allocBuf(meta_sz);
+        errdefer ctx.freeBuf(meta_buf);
+        const slots_ptr: [*]u32 = @ptrCast(@alignCast(meta_buf.mapped));
+        for (0..NUM_LAYERS * NUM_EXPERTS) |i| slots_ptr[i] = 0xFFFFFFFF;
+        const hits_ptr: [*]u32 = slots_ptr + NUM_LAYERS * NUM_EXPERTS;
+        for (0..NUM_LAYERS * NUM_EXPERTS) |i| hits_ptr[i] = 0;
+
+        var hc = HotExpertCache{
+            .pool_vram = pool_vram,
+            .meta_buf = meta_buf,
+            .slots_per_layer = @intCast(spl),
+            .layer_pool_stride = @as(u64, spl) * SLOT_BYTES,
+            .resident = undefined,
+            .layer_src = undefined,
+        };
+        for (0..NUM_LAYERS) |l| {
+            for (0..MAX_SLOTS_PER_LAYER) |s| hc.resident[l][s] = 0xFFFF;
+            var name_buf: [160]u8 = undefined;
+            for (0..9) |si| {
+                const full = try std.fmt.bufPrint(&name_buf, "language_model.model.layers.{d}.mlp.switch_mlp.{s}", .{ l, SLICE_NAMES[si] });
+                const t = try store.require(full);
+                const bo = store.bufAndOff(t);
+                hc.layer_src[l][si] = .{ .buf = bo.buf, .off = bo.off };
+            }
+        }
+        return hc;
+    }
+
+    fn deinit(self: *const HotExpertCache, ctx: *const vk_ctx.VkCtx) void {
+        ctx.freeBuf(self.meta_buf);
+        ctx.freeBuf(self.pool_vram);
+    }
+
+    fn slotsAddr(self: *const HotExpertCache, l: usize) u64 {
+        return self.meta_buf.addr + @as(u64, l) * NUM_EXPERTS * 4;
+    }
+
+    fn hitsAddr(self: *const HotExpertCache, l: usize) u64 {
+        return self.meta_buf.addr + (NUM_LAYERS + @as(u64, l)) * NUM_EXPERTS * 4;
+    }
+
+    fn poolAddr(self: *const HotExpertCache, l: usize) u64 {
+        return self.pool_vram.addr + @as(u64, l) * self.layer_pool_stride;
+    }
+
+    /// Promotes the hottest experts per layer into VRAM in ONE batched GPU transfer (2x eviction hysteresis + aging).
+    fn sync(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx) !u32 {
+        const spl: usize = self.slots_per_layer;
+        const slots_all: [*]u32 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]u32 = slots_all + NUM_LAYERS * NUM_EXPERTS;
+
+        // Exponential aging: if any expert exceeds 512 hits, halve all counts so the cache adapts cleanly across topics!
+        var max_hit: u32 = 0;
+        for (0..NUM_LAYERS * NUM_EXPERTS) |i| {
+            if (hits_all[i] > max_hit) max_hit = hits_all[i];
+        }
+        if (max_hit > 512) {
+            for (0..NUM_LAYERS * NUM_EXPERTS) |i| hits_all[i] >>= 1;
+        }
+
+        const Promo = struct { l: u8, slot: u8, old_e: u16, new_e: u16 };
+        var promos: [NUM_LAYERS * MAX_SLOTS_PER_LAYER]Promo = undefined;
+        var n_promos: usize = 0;
+
+        for (0..NUM_LAYERS) |l| {
+            const l_slots = slots_all + l * NUM_EXPERTS;
+            const l_hits = hits_all + l * NUM_EXPERTS;
+
+            // Find top `spl` non-resident candidates by hit count (partial insertion into tiny array)
+            var top_e: [MAX_SLOTS_PER_LAYER]u16 = undefined;
+            var top_h: [MAX_SLOTS_PER_LAYER]u32 = undefined;
+            var n_top: usize = 0;
+            for (0..NUM_EXPERTS) |e| {
+                const h = l_hits[e];
+                if (h == 0 or l_slots[e] != 0xFFFFFFFF) continue;
+                if (n_top < spl) {
+                    var pos = n_top;
+                    while (pos > 0 and top_h[pos - 1] < h) : (pos -= 1) {
+                        top_h[pos] = top_h[pos - 1];
+                        top_e[pos] = top_e[pos - 1];
+                    }
+                    top_h[pos] = h;
+                    top_e[pos] = @intCast(e);
+                    n_top += 1;
+                } else if (h > top_h[spl - 1]) {
+                    var pos = spl - 1;
+                    while (pos > 0 and top_h[pos - 1] < h) : (pos -= 1) {
+                        top_h[pos] = top_h[pos - 1];
+                        top_e[pos] = top_e[pos - 1];
+                    }
+                    top_h[pos] = h;
+                    top_e[pos] = @intCast(e);
+                }
+            }
+            if (n_top == 0) continue;
+
+            // Match candidates to free slots first, then lowest-hit victims with 2x hysteresis
+            var used_slot = [_]bool{false} ** MAX_SLOTS_PER_LAYER;
+            for (0..n_top) |ci| {
+                const cand_e = top_e[ci];
+                const cand_h = top_h[ci];
+                var target_slot: ?usize = null;
+                var victim_h: u32 = std.math.maxInt(u32);
+
+                for (0..spl) |s| {
+                    if (used_slot[s]) continue;
+                    const re = self.resident[l][s];
+                    if (re == 0xFFFF) {
+                        target_slot = s;
+                        victim_h = 0;
+                        break;
+                    }
+                    const rh = l_hits[re];
+                    if (rh < victim_h) {
+                        victim_h = rh;
+                        target_slot = s;
+                    }
+                }
+                const ts = target_slot orelse break;
+                const old_e = self.resident[l][ts];
+                if (old_e != 0xFFFF and cand_h < victim_h * 2 + 2) break;
+                used_slot[ts] = true;
+                promos[n_promos] = .{ .l = @intCast(l), .slot = @intCast(ts), .old_e = old_e, .new_e = cand_e };
+                n_promos += 1;
+            }
+        }
+        if (n_promos == 0) return 0;
+
+        var b = ctx.batch();
+        try b.begin();
+        for (promos[0..n_promos]) |pr| {
+            const dst_base = @as(u64, pr.l) * self.layer_pool_stride + @as(u64, pr.slot) * SLOT_BYTES;
+            for (0..9) |si| {
+                const src = self.layer_src[pr.l][si];
+                const sz = SLICE_SIZES[si];
+                b.copyBuf(src.buf, src.off + @as(u64, pr.new_e) * sz, self.pool_vram, dst_base + SLICE_OFFS[si], sz);
+            }
+        }
+        try b.submitAndWait();
+
+        for (promos[0..n_promos]) |pr| {
+            const l_slots = slots_all + @as(usize, pr.l) * NUM_EXPERTS;
+            if (pr.old_e != 0xFFFF) l_slots[pr.old_e] = 0xFFFFFFFF;
+            l_slots[pr.new_e] = pr.slot;
+            self.resident[pr.l][pr.slot] = pr.new_e;
+        }
+        return @intCast(n_promos);
+    }
+
+    fn hitRatePct(self: *const HotExpertCache) f64 {
+        const slots_all: [*]const u32 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]const u32 = slots_all + NUM_LAYERS * NUM_EXPERTS;
+        var total: u64 = 0;
+        var cached: u64 = 0;
+        for (0..NUM_LAYERS * NUM_EXPERTS) |i| {
+            total += hits_all[i];
+            if (slots_all[i] != 0xFFFFFFFF) cached += hits_all[i];
+        }
+        if (total == 0) return 0.0;
+        return @as(f64, @floatFromInt(cached)) * 100.0 / @as(f64, @floatFromInt(total));
+    }
+};
+
 pub const Qwen4Model = struct {
     allocator: std.mem.Allocator,
     ctx: *const vk_ctx.VkCtx,
@@ -1086,6 +1302,7 @@ pub const Qwen4Model = struct {
     mtp_kv_cache: AttnCacheEntry,
     mtp: ?MtpWeights,
     mtp_pos: u32,
+    hot_cache: ?HotExpertCache,
 
     embed_tokens: QuantLinear,
     final_mixer: HcWeights,
@@ -1135,11 +1352,13 @@ pub const Qwen4Model = struct {
     }
 
     pub fn initOpts(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_ctx: u32, load_mtp: bool) !Qwen4Model {
-        // Reserve exact VRAM for KV caches + GDN state/conv (138 MiB) + decode/prefill scratch (136 MiB) + driver headroom (384 MiB).
+        // Reserve exact VRAM for KV caches + GDN state/conv (138 MiB) + decode/prefill scratch (136 MiB) + driver headroom (256 MiB).
         const kv_layers: u64 = NUM_ATTN_LAYERS + (if (load_mtp) @as(u64, 1) else 0);
         const kv_bytes: u64 = kv_layers * 2 * ATTN_NKV * max_ctx * ATTN_HD * 2;
-        const vram_reserve: u64 = kv_bytes + (300 + 384) * 1024 * 1024;
+        const vram_reserve: u64 = kv_bytes + (288 + 256) * 1024 * 1024;
         var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
+        // On discrete GPUs, keep routed switch_mlp (trunk + MTP) in pinned RAM so ALL remaining VRAM fuels HotExpertCache!
+        store.keep_trunk_moe_in_ram = ctx.info.is_discrete;
         errdefer store.deinit();
 
         // Skip vision tower, 11.9 GiB PLE shards (zero-copy mmap'd!), and optionally built-in MTP head
@@ -1365,6 +1584,16 @@ pub const Qwen4Model = struct {
             };
         }
 
+        const hot_cache = try HotExpertCache.init(ctx, &store);
+        errdefer if (hot_cache) |*hc| hc.deinit(ctx);
+        if (hot_cache) |hc| {
+            std.debug.print("  HotExpertCache: {d} slots/layer ({d} experts, {d:.2} GiB VRAM pool)\n", .{
+                hc.slots_per_layer,
+                @as(usize, hc.slots_per_layer) * NUM_LAYERS,
+                @as(f64, @floatFromInt(hc.pool_vram.size)) / (1024.0 * 1024.0 * 1024.0),
+            });
+        }
+
         return Qwen4Model{
             .allocator = allocator,
             .ctx = ctx,
@@ -1388,6 +1617,7 @@ pub const Qwen4Model = struct {
             .mtp_kv_cache = mtp_kv_cache,
             .mtp = mtp_opt,
             .mtp_pos = 0,
+            .hot_cache = hot_cache,
             .embed_tokens = embed_tokens,
             .final_mixer = final_mixer,
             .lm_head = lm_head,
@@ -1401,6 +1631,7 @@ pub const Qwen4Model = struct {
     }
 
     pub fn deinit(self: *Qwen4Model) void {
+        if (self.hot_cache) |*hc| hc.deinit(self.ctx);
         if (self.prefill_io) |pio| self.ctx.freeBuf(pio);
         if (self.prefill_scratch) |ps| self.ctx.freeBuf(ps);
         if (self.mtp_kv_slab) |mkv| self.ctx.freeBuf(mkv);
@@ -1562,9 +1793,34 @@ pub const Qwen4Model = struct {
         self.dispatchQmm8Extra(b, q, x_addr, y_addr, 0, M, K, group_size, S, out_mode);
     }
 
+    fn expSlotAddr(self: *const Qwen4Model, l: usize) u64 {
+        return if (self.hot_cache) |hc| hc.slotsAddr(l) else 0;
+    }
+
+    fn expHitsAddr(self: *const Qwen4Model, l: usize) u64 {
+        return if (self.hot_cache) |hc| hc.hitsAddr(l) else 0;
+    }
+
+    fn expPoolAddr(self: *const Qwen4Model, l: usize) u64 {
+        return if (self.hot_cache) |hc| hc.poolAddr(l) else 0;
+    }
+
+    pub fn syncHotExperts(self: *Qwen4Model) u32 {
+        if (self.hot_cache) |*hc| {
+            return hc.sync(self.ctx) catch 0;
+        }
+        return 0;
+    }
+
+    pub fn hotExpertHitRatePct(self: *const Qwen4Model) f64 {
+        if (self.hot_cache) |*hc| return hc.hitRatePct();
+        return 0.0;
+    }
+
     fn recordRoutedMoe(
         self: *const Qwen4Model,
         b: *vk_ctx.VkCtx.CmdBatch,
+        l: usize,
         lw: LayerWeights,
         ps: vk_ctx.GpuBuf,
         pl: ScratchLayout,
@@ -1572,6 +1828,8 @@ pub const Qwen4Model = struct {
         run_sh_down: bool,
     ) void {
         const base = ps.addr;
+        const c_slot = self.expSlotAddr(l);
+        const c_pool = self.expPoolAddr(l);
         if (S >= 32 and self.ctx.info.has_coop_mat) {
             const total_pairs = S * TOP_K;
             const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 31) / 32);
@@ -1605,6 +1863,8 @@ pub const Qwen4Model = struct {
                 .out_addr = base + pl.moe_mid,
                 .H = MOE_INTER,
                 .K = DIM,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
             };
             b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
             b.barrier();
@@ -1621,6 +1881,8 @@ pub const Qwen4Model = struct {
                 .out_addr = base + pl.moe_down_tmp,
                 .M = DIM,
                 .K = MOE_INTER,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
             };
             b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
         } else {
@@ -1638,6 +1900,8 @@ pub const Qwen4Model = struct {
                 .K = DIM,
                 .top_k = TOP_K,
                 .group_size = 64,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
             };
             b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
             if (run_sh_down) {
@@ -1815,15 +2079,15 @@ pub const Qwen4Model = struct {
         b.barrier();
 
         const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
-        if (S == 2) {
-            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+        if (S >= 2 and S <= 8) {
+            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
         } else {
             b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
         }
         b.barrier();
 
-        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
-        if (S == 2) {
+        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER, .S = S };
+        if (S >= 2 and S <= 8) {
             b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
         } else {
             b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
@@ -2062,6 +2326,54 @@ pub const Qwen4Model = struct {
         self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), S, self.mtp_pos, 0, false);
         try b.submitAndWait();
         self.mtp_pos += S;
+    }
+
+    /// Observe an entire `prefillChunk` (`1..512` tokens) into the 1-layer MTP KV cache in ONE SINGLE Vulkan submit!
+    /// Reads `tok_ids` & `ps.hyper[0..S]` directly on GPU (ZERO per-16-token host copies or CPU-GPU stalls!),
+    /// and updates `mtp_prev_tail` with `ps.hyper[S - 1]` at the end of the same batch.
+    pub fn mtpObservePrefillChunk(self: *Qwen4Model, chunk_len: usize, is_first_chunk: bool) !void {
+        const mtp = self.mtp orelse return error.MtpNotLoaded;
+        const ps = self.prefill_scratch orelse return;
+        if (chunk_len == 0) return;
+
+        const tok_base_addr: u64 = if (ps.is_host_visible)
+            ps.addr + self.psl.tok_ids
+        else
+            self.prefill_io.?.addr;
+        const hyper_base_addr: u64 = ps.addr + self.psl.hyper;
+        const row_bytes: u64 = HC_DIM * 2;
+
+        var b = self.ctx.batch();
+        try b.begin();
+
+        var sub: usize = 0;
+        if (!is_first_chunk) {
+            // Pair chunk[0] with previous chunk's saved tail hidden state
+            self.recordMtpStep(&b, mtp, tok_base_addr, self.sAddr(self.sl.mtp_prev_tail), 1, self.mtp_pos, 0, false);
+            self.mtp_pos += 1;
+            sub = 1;
+        } else {
+            sub = 1;
+        }
+        // Pair chunk[sub .. sub + n] with ps.hyper[sub - 1 .. sub + n - 1] in deduplicated S=8 micro-batches!
+        while (sub < chunk_len) {
+            const n: u32 = @intCast(@min(@as(usize, 8), chunk_len - sub));
+            self.recordMtpStep(
+                &b,
+                mtp,
+                tok_base_addr + @as(u64, sub) * 4,
+                hyper_base_addr + @as(u64, sub - 1) * row_bytes,
+                n,
+                self.mtp_pos,
+                0,
+                false,
+            );
+            self.mtp_pos += n;
+            sub += n;
+        }
+        // Save ps.hyper[chunk_len - 1] -> scratch.mtp_prev_tail inside the exact same submit!
+        b.copyBuf(ps, self.psl.hyper + @as(u64, chunk_len - 1) * row_bytes, self.scratch, self.sl.mtp_prev_tail, row_bytes);
+        try b.submitAndWait();
     }
 
     /// Chain ALL `num_draft` MTP draft steps in ONE SINGLE Vulkan submit (ZERO CPU-GPU round-trips between draft tokens!).
@@ -2413,7 +2725,7 @@ pub const Qwen4Model = struct {
             //    Phase 1: Router top-8 softmax HIDDEN BEHIND Shared Expert down_proj CONCURRENTLY!
             const rp1 = MoeRouterPush{
                 .x_addr = self.dAddr(self.sl.router_logits),
-                .w_addr = 0,
+                .w_addr = self.expHitsAddr(l),
                 .idx_out_addr = self.dAddr(self.sl.top8_idx),
                 .w_out_addr = self.dAddr(self.sl.top8_w),
                 .dim = S,
@@ -2425,7 +2737,9 @@ pub const Qwen4Model = struct {
             self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
-            //    Phase 2: Routed MoE Gate+Up+SiLU (expert-deduplicated for S=2!)
+            //    Phase 2: Routed MoE Gate+Up+SiLU (expert-deduplicated for S=2..8!)
+            const c_slot = self.expSlotAddr(l);
+            const c_pool = self.expPoolAddr(l);
             const gu_pc = MoeGateUpPush{
                 .x_addr = self.dAddr(self.sl.mixed),
                 .gw_addr = lw.sw_gate.w,
@@ -2440,9 +2754,11 @@ pub const Qwen4Model = struct {
                 .K = DIM,
                 .top_k = TOP_K,
                 .group_size = 64,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
             };
-            if (S == 2) {
-                b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+            if (S >= 2 and S <= 8) {
+                b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
             } else {
                 b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
             }
@@ -2462,8 +2778,11 @@ pub const Qwen4Model = struct {
                 .hyper_addr = self.dAddr(self.sl.hyper),
                 .M = DIM,
                 .K = MOE_INTER,
+                .S = S,
+                .cache_slot_addr = c_slot,
+                .cache_pool_addr = c_pool,
             };
-            if (S == 2) {
+            if (S >= 2 and S <= 8) {
                 b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
             } else {
                 b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
@@ -3057,13 +3376,13 @@ pub const Qwen4Model = struct {
                 self.dispatchQmm8(&b, lw.sh_expert_gate, base + pl.mixed, base + pl.sh_egate, 1, DIM, 64, S, 0);
                 b.barrier();
 
-                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = self.expHitsAddr(l), .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
                 const sm_pc = SiluMulPush{ .gate_addr = base + pl.sh_gate_out, .up_addr = base + pl.sh_up_out, .out_addr = base + pl.sh_mid, .N = S * SHARED_INTER };
                 b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
                 b.dispatch(self.pipes.silu_mul, &sm_pc, (S * SHARED_INTER + 255) / 256, 1, 1);
                 b.barrier();
 
-                self.recordRoutedMoe(&b, lw, ps, pl, S, true);
+                self.recordRoutedMoe(&b, l, lw, ps, pl, S, true);
                 b.barrier();
 
                 const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
@@ -3195,11 +3514,11 @@ pub const Qwen4Model = struct {
                 self.dispatchQmm8(&b, lw.sh_expert_gate, base + pl.mixed, base + pl.sh_egate, 1, DIM, 64, S, 0);
                 b.barrier();
 
-                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = 0, .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
+                const rp1 = MoeRouterPush{ .x_addr = base + pl.router_logits, .w_addr = self.expHitsAddr(l), .idx_out_addr = base + pl.top8_idx, .w_out_addr = base + pl.top8_w, .dim = S, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 1 };
                 b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
                 b.barrier();
 
-                self.recordRoutedMoe(&b, lw, ps, pl, S, false);
+                self.recordRoutedMoe(&b, l, lw, ps, pl, S, false);
                 try b.submitAsync();
 
                 const tane0 = nowNs();
@@ -3457,10 +3776,10 @@ pub const Qwen4Model = struct {
                     const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
                     b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
                     b.barrierIndirect();
-                    const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM };
+                    const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
                     b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
                 } else {
-                    const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
+                    const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
                     b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
                 }
                 b.barrier();
@@ -3473,7 +3792,7 @@ pub const Qwen4Model = struct {
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
                 if (self.ctx.info.has_coop_mat) {
-                    const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER };
+                    const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
                     b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
                 } else {
                     const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
@@ -3636,15 +3955,15 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
                         self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
                         b.barrier();
-                        const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64 };
-                        if (S == 2) {
-                            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, 2 * TOP_K, 1);
+                        const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
+                        if (S >= 2 and S <= 8) {
+                            b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
                         } else {
                             b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
                         }
                         b.barrier();
-                        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER };
-                        if (S == 2) {
+                        const dnf = MoeDownFusedPush{ .mid_addr = self.dAddr(self.sl.moe_mid), .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = self.dAddr(self.sl.top8_idx), .rw_addr = self.dAddr(self.sl.top8_w), .sh_out_addr = self.dAddr(self.sl.sh_out), .sh_egate_addr = self.dAddr(self.sl.sh_egate), .hc_inject_addr = self.dAddr(self.sl.hc_inject), .hyper_addr = self.dAddr(self.sl.hyper), .M = DIM, .K = MOE_INTER, .S = S, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
+                        if (S >= 2 and S <= 8) {
                             b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
                         } else {
                             b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);

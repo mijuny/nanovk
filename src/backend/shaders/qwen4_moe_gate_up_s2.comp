@@ -1,66 +1,65 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Qwen4 S=2 Expert-Deduplicated MoE Fused Affine4 (g=64) Gate + Up + SiLU*Up!
-// When token 0 and token 1 route to the same expert e, loads gw/uw ONCE and computes BOTH tokens!
-// Token 1 WGs whose expert already ran in token 0 exit immediately (zero weight reads!).
-// 100% bit-exact identical to qwen4_moe_gate_up.comp!
-// Dispatch: (ceil(H / 4), 16, 1) = (128, 16, 1), local_size_x = 128.
+// Pure-BDA Qwen4 S=2..8 Expert-Deduplicated MoE Fused Affine4 (g=64) Gate + Up + SiLU*Up!
+// Any expert routed by multiple tokens in [0..S-1] is loaded ONCE from PCIe/VRAM and applied to all matching tokens!
+// Duplicate token slots whose expert already ran in an earlier token exit immediately (zero weight reads!).
+// Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128).
+// Dispatch: (ceil(H / 4), S * 8, 1) = (128, S * 8, 1), local_size_x = 128.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t x_addr;       // bf16 [2, K] (K = 2048)
+    uint64_t x_addr;       // bf16 [S, K] (K = 2048)
     uint64_t gw_addr;      // u32 [256, H, K/8]
     uint64_t gs_addr;      // bf16 [256, H, K/64]
     uint64_t gb_addr;      // bf16 [256, H, K/64]
     uint64_t uw_addr;      // u32 [256, H, K/8]
     uint64_t us_addr;      // bf16 [256, H, K/64]
     uint64_t ub_addr;      // bf16 [256, H, K/64]
-    uint64_t idx_addr;     // u32 [2, 8]
-    uint64_t out_addr;     // bf16 [2, 8, H] (H = 512)
+    uint64_t idx_addr;     // u32 [S, 8]
+    uint64_t out_addr;     // bf16 [S, 8, H] (H = 512)
     uint H;                // 512
     uint K;                // 2048
     uint top_k;            // 8
     uint group_size;       // 64
+    uint64_t cache_slot_addr; // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr; // layer VRAM expert pool base (slot * 0x1B0000)
 } p;
 
 void main() {
     uint j = gl_WorkGroupID.x * 4u + gl_SubgroupID;
     if (j >= p.H) return;
 
-    uint slot = gl_WorkGroupID.y; // 0..15 (0..7 = s0, 8..15 = s1)
+    uint slot = gl_WorkGroupID.y; // 0 .. S*8 - 1
+    uint S = gl_NumWorkGroups.y >> 3u;
+    uint s_primary = slot >> 3u;
     UintBufRO idx_b = UintBufRO(p.idx_addr);
     uint expert = idx_b.v[slot];
 
-    int partner = -1;
-    if (slot < 8u) {
-        for (uint k2 = 8u; k2 < 16u; ++k2) {
-            if (idx_b.v[k2] == expert) {
-                partner = int(k2);
-                break;
-            }
-        }
-    } else {
-        for (uint k0 = 0u; k0 < 8u; ++k0) {
-            if (idx_b.v[k0] == expert) return;
-        }
+    // If any earlier token already selected this expert, exit immediately (zero weight reads!)
+    uint prior_end = s_primary << 3u;
+    for (uint k0 = 0u; k0 < prior_end; ++k0) {
+        if (idx_b.v[k0] == expert) return;
     }
 
     uint lane = gl_SubgroupInvocationID;
     uint wpr = p.K >> 3u;               // 256 uvec4/row
     uint gpr = p.K >> 6u;               // 32 groups/row
 
-    uint row = expert * p.H + j;
+    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
+    bool in_vram = (cslot != 0xFFFFFFFFu);
+    uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint row = in_vram ? j : (expert * p.H + j);
     uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row
     uint g_base = row * gpr;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
-    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
-    U16BufRO gs = U16BufRO(p.gs_addr);
-    U16BufRO gb = U16BufRO(p.gb_addr);
-    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
-    U16BufRO us = U16BufRO(p.us_addr);
-    U16BufRO ub = U16BufRO(p.ub_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(in_vram ? (sb + 0x000000ul) : p.gw_addr);
+    U16BufRO gs = U16BufRO(in_vram ? (sb + 0x080000ul) : p.gs_addr);
+    U16BufRO gb = U16BufRO(in_vram ? (sb + 0x088000ul) : p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(in_vram ? (sb + 0x090000ul) : p.uw_addr);
+    U16BufRO us = U16BufRO(in_vram ? (sb + 0x110000ul) : p.us_addr);
+    U16BufRO ub = U16BufRO(in_vram ? (sb + 0x118000ul) : p.ub_addr);
 
     uint g0 = lane >> 1u;
     uint g1 = 16u + g0;
@@ -78,10 +77,6 @@ void main() {
     uvec4 gwb = gw_v4.v[w_v4_base + 32u + lane];
     uvec4 uwa = uw_v4.v[w_v4_base + lane];
     uvec4 uwb = uw_v4.v[w_v4_base + 32u + lane];
-
-    uint s_primary = (slot < 8u) ? 0u : 1u;
-    uint xa0 = s_primary * wpr + lane * 4u;
-    uint xb0 = xa0 + 128u;
 
 #define ACC_W8(XGRP, OFF, PG, PU, DG, DU, XSUM) { \
     uvec4 xv = x_v4.v[(XGRP) + (OFF)]; \
@@ -104,46 +99,39 @@ void main() {
           + x6 * float(((PU) >> 24u) & 0xFu) + x7 * float(((PU) >> 28u) & 0xFu); \
 }
 
-    float dg0a = 0.0, du0a = 0.0, xs0a = 0.0;
-    float dg0b = 0.0, du0b = 0.0, xs0b = 0.0;
-    ACC_W8(xa0, 0u, gwa.x, uwa.x, dg0a, du0a, xs0a)
-    ACC_W8(xa0, 1u, gwa.y, uwa.y, dg0a, du0a, xs0a)
-    ACC_W8(xa0, 2u, gwa.z, uwa.z, dg0a, du0a, xs0a)
-    ACC_W8(xa0, 3u, gwa.w, uwa.w, dg0a, du0a, xs0a)
-    ACC_W8(xb0, 0u, gwb.x, uwb.x, dg0b, du0b, xs0b)
-    ACC_W8(xb0, 1u, gwb.y, uwb.y, dg0b, du0b, xs0b)
-    ACC_W8(xb0, 2u, gwb.z, uwb.z, dg0b, du0b, xs0b)
-    ACC_W8(xb0, 3u, gwb.w, uwb.w, dg0b, du0b, xs0b)
+#define EVAL_TOKEN(S_TOK, OUT_SLOT) { \
+    uint _xa = (S_TOK) * wpr + lane * 4u; \
+    uint _xb = _xa + 128u; \
+    float _dga = 0.0, _dua = 0.0, _xsa = 0.0; \
+    float _dgb = 0.0, _dub = 0.0, _xsb = 0.0; \
+    ACC_W8(_xa, 0u, gwa.x, uwa.x, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 1u, gwa.y, uwa.y, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 2u, gwa.z, uwa.z, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 3u, gwa.w, uwa.w, _dga, _dua, _xsa) \
+    ACC_W8(_xb, 0u, gwb.x, uwb.x, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 1u, gwb.y, uwb.y, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 2u, gwb.z, uwb.z, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 3u, gwb.w, uwb.w, _dgb, _dub, _xsb) \
+    float _gv = subgroupAdd(fma(_dga, sc_g0, _xsa * bi_g0) + fma(_dgb, sc_g1, _xsb * bi_g1)); \
+    float _uv = subgroupAdd(fma(_dua, sc_u0, _xsa * bi_u0) + fma(_dub, sc_u1, _xsb * bi_u1)); \
+    if (lane == 0u) { \
+        float _gf = bf16_to_f32(f32_to_bf16(_gv)); \
+        float _uf = bf16_to_f32(f32_to_bf16(_uv)); \
+        U16BufWO(p.out_addr).v[(OUT_SLOT) * p.H + j] = f32_to_bf16((_gf / (1.0 + exp(-_gf))) * _uf); \
+    } \
+}
 
-    float g_val0 = subgroupAdd(fma(dg0a, sc_g0, xs0a * bi_g0) + fma(dg0b, sc_g1, xs0b * bi_g1));
-    float u_val0 = subgroupAdd(fma(du0a, sc_u0, xs0a * bi_u0) + fma(du0b, sc_u1, xs0b * bi_u1));
-    if (lane == 0u) {
-        float gf = bf16_to_f32(f32_to_bf16(g_val0));
-        float uf = bf16_to_f32(f32_to_bf16(u_val0));
-        U16BufWO(p.out_addr).v[slot * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
-    }
+    EVAL_TOKEN(s_primary, slot)
 
-    if (partner >= 0) {
-        uint xa1 = wpr + lane * 4u;
-        uint xb1 = xa1 + 128u;
-        float dg1a = 0.0, du1a = 0.0, xs1a = 0.0;
-        float dg1b = 0.0, du1b = 0.0, xs1b = 0.0;
-        ACC_W8(xa1, 0u, gwa.x, uwa.x, dg1a, du1a, xs1a)
-        ACC_W8(xa1, 1u, gwa.y, uwa.y, dg1a, du1a, xs1a)
-        ACC_W8(xa1, 2u, gwa.z, uwa.z, dg1a, du1a, xs1a)
-        ACC_W8(xa1, 3u, gwa.w, uwa.w, dg1a, du1a, xs1a)
-        ACC_W8(xb1, 0u, gwb.x, uwb.x, dg1b, du1b, xs1b)
-        ACC_W8(xb1, 1u, gwb.y, uwb.y, dg1b, du1b, xs1b)
-        ACC_W8(xb1, 2u, gwb.z, uwb.z, dg1b, du1b, xs1b)
-        ACC_W8(xb1, 3u, gwb.w, uwb.w, dg1b, du1b, xs1b)
-
-        float g_val1 = subgroupAdd(fma(dg1a, sc_g0, xs1a * bi_g0) + fma(dg1b, sc_g1, xs1b * bi_g1));
-        float u_val1 = subgroupAdd(fma(du1a, sc_u0, xs1a * bi_u0) + fma(du1b, sc_u1, xs1b * bi_u1));
-        if (lane == 0u) {
-            float gf = bf16_to_f32(f32_to_bf16(g_val1));
-            float uf = bf16_to_f32(f32_to_bf16(u_val1));
-            U16BufWO(p.out_addr).v[uint(partner) * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+    for (uint s2 = s_primary + 1u; s2 < S; ++s2) {
+        uint base2 = s2 << 3u;
+        for (uint k2 = 0u; k2 < 8u; ++k2) {
+            if (idx_b.v[base2 + k2] == expert) {
+                EVAL_TOKEN(s2, base2 + k2)
+                break;
+            }
         }
     }
+#undef EVAL_TOKEN
 #undef ACC_W8
 }

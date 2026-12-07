@@ -13,6 +13,9 @@ pub const TensorGpu = struct {
     dtype: []const u8,
     shape: [4]u64,
     ndim: u8,
+    slab_idx: u16 = 0,
+    is_vram: bool = false,
+    slab_off: u64 = 0,
 };
 
 /// Chunked 512 MiB UMA / hybrid discrete-VRAM + pinned-RAM slab allocator for GPU weights
@@ -30,6 +33,7 @@ pub const WeightStore = struct {
     vram_budget_bytes: u64,
     vram_alloc_bytes: u64,
     vram_bytes: u64,
+    keep_trunk_moe_in_ram: bool,
     host_bytes: u64,
     total_bytes: u64,
     map: std.StringHashMap(TensorGpu),
@@ -68,6 +72,7 @@ pub const WeightStore = struct {
             .vram_budget_bytes = defaultVramBudget(ctx, vram_reserve_bytes),
             .vram_alloc_bytes = 0,
             .vram_bytes = 0,
+            .keep_trunk_moe_in_ram = false,
             .host_bytes = 0,
             .total_bytes = 0,
             .map = std.StringHashMap(TensorGpu).init(allocator),
@@ -85,7 +90,16 @@ pub const WeightStore = struct {
         self.map.deinit();
     }
 
-    fn allocBytes(self: *WeightStore, nbytes: u64) !struct { addr: u64, dst: [*]u8 } {
+    pub fn remainingVramBudget(self: *const WeightStore) u64 {
+        return self.vram_budget_bytes -| self.vram_alloc_bytes;
+    }
+
+    pub fn bufAndOff(self: *const WeightStore, t: TensorGpu) struct { buf: vk_ctx.GpuBuf, off: u64 } {
+        const list = if (t.is_vram) self.vram_slabs.items else self.slabs.items;
+        return .{ .buf = list[t.slab_idx], .off = t.slab_off };
+    }
+
+    fn allocBytes(self: *WeightStore, nbytes: u64) !struct { addr: u64, dst: [*]u8, slab_idx: u16, slab_off: u64 } {
         const aligned = (nbytes + 255) & ~@as(u64, 255);
         if (self.slabs.items.len == 0 or self.cur_offset + aligned > self.slabs.items[self.slabs.items.len - 1].size) {
             const sz = @max(self.slab_size, aligned);
@@ -93,7 +107,8 @@ pub const WeightStore = struct {
             try self.slabs.append(self.allocator, slab);
             self.cur_offset = 0;
         }
-        const slab = self.slabs.items[self.slabs.items.len - 1];
+        const sidx: u16 = @intCast(self.slabs.items.len - 1);
+        const slab = self.slabs.items[sidx];
         const off = self.cur_offset;
         self.cur_offset += aligned;
         self.host_bytes += aligned;
@@ -101,10 +116,12 @@ pub const WeightStore = struct {
         return .{
             .addr = slab.addr + off,
             .dst = slab.mapped + @as(usize, @intCast(off)),
+            .slab_idx = sidx,
+            .slab_off = off,
         };
     }
 
-    fn allocVramAndUpload(self: *WeightStore, staging: vk_ctx.GpuBuf, src: []const u8) !?u64 {
+    fn allocVramAndUpload(self: *WeightStore, staging: vk_ctx.GpuBuf, src: []const u8) !?struct { addr: u64, slab_idx: u16, slab_off: u64 } {
         const aligned = (src.len + 255) & ~@as(u64, 255);
         // Large tensors (>= 64 MiB, e.g. lm_head 384 MiB & switch_mlp weights 128 MiB) get exact-sized
         // VRAM allocations so zero tail bytes are wasted inside fixed-size packing slabs!
@@ -119,7 +136,7 @@ pub const WeightStore = struct {
             self.vram_alloc_bytes += slab.size;
             self.vram_bytes += aligned;
             self.total_bytes += aligned;
-            return slab.addr;
+            return .{ .addr = slab.addr, .slab_idx = @intCast(self.vram_slabs.items.len - 1), .slab_off = 0 };
         }
         const need_new = if (self.vram_pack_slab) |idx|
             self.vram_cur_offset + aligned > self.vram_slabs.items[idx].size
@@ -138,13 +155,14 @@ pub const WeightStore = struct {
             self.vram_cur_offset = 0;
             self.vram_alloc_bytes += slab.size;
         }
-        const slab = self.vram_slabs.items[self.vram_pack_slab.?];
+        const sidx = self.vram_pack_slab.?;
+        const slab = self.vram_slabs.items[sidx];
         const off = self.vram_cur_offset;
         try self.ctx.uploadBufWithStaging(staging, slab, off, src);
         self.vram_cur_offset += aligned;
         self.vram_bytes += aligned;
         self.total_bytes += aligned;
-        return slab.addr + off;
+        return .{ .addr = slab.addr + off, .slab_idx = @intCast(sidx), .slab_off = off };
     }
 
     pub fn loadSafetensorsFile(
@@ -295,15 +313,24 @@ pub const WeightStore = struct {
 
                     const src = sf.tensorBytes(t);
                     var gpu_addr: u64 = 0;
-                    if (use_discrete and src.len >= 65536 and !is_embed) {
-                        if (try self.allocVramAndUpload(staging_opt.?, src)) |vaddr| {
-                            gpu_addr = vaddr;
+                    var t_slab_idx: u16 = 0;
+                    var t_slab_off: u64 = 0;
+                    var t_is_vram: bool = false;
+                    const skip_vram = is_embed or (is_routed_moe and self.keep_trunk_moe_in_ram);
+                    if (use_discrete and src.len >= 65536 and !skip_vram) {
+                        if (try self.allocVramAndUpload(staging_opt.?, src)) |vs| {
+                            gpu_addr = vs.addr;
+                            t_slab_idx = vs.slab_idx;
+                            t_slab_off = vs.slab_off;
+                            t_is_vram = true;
                         }
                     }
                     if (gpu_addr == 0) {
                         const slot = try self.allocBytes(src.len);
                         @memcpy(slot.dst[0..src.len], src);
                         gpu_addr = slot.addr;
+                        t_slab_idx = slot.slab_idx;
+                        t_slab_off = slot.slab_off;
                     }
                     sf.releaseTensorPages(t);
 
@@ -323,6 +350,9 @@ pub const WeightStore = struct {
                         .dtype = dt_copy,
                         .shape = shape,
                         .ndim = @intCast(nd),
+                        .slab_idx = t_slab_idx,
+                        .is_vram = t_is_vram,
+                        .slab_off = t_slab_off,
                     });
                     total += 1;
                 }

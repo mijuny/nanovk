@@ -20,6 +20,8 @@ layout(push_constant) uniform Params {
     uint K;                // 2048
     uint top_k;            // 8
     uint group_size;       // 64
+    uint64_t cache_slot_addr; // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr; // layer VRAM expert pool base (slot * 0x1B0000)
 } p;
 
 void main() {
@@ -35,18 +37,21 @@ void main() {
     uint wpr = p.K >> 3u;               // 256 u32/row (== uvec4/row in bf16 x!)
     uint gpr = p.K >> 6u;               // 32 groups/row (g=64 -> 1 group per lane!)
 
-    uint row = expert * p.H + j;
+    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
+    bool in_vram = (cslot != 0xFFFFFFFFu);
+    uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint row = in_vram ? j : (expert * p.H + j);
     uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row (2 uvec4 per group!)
     uint g_base = row * gpr;
     uint x_base = s * wpr;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
-    Uvec4BufRO gw_v4 = Uvec4BufRO(p.gw_addr);
-    U16BufRO gs = U16BufRO(p.gs_addr);
-    U16BufRO gb = U16BufRO(p.gb_addr);
-    Uvec4BufRO uw_v4 = Uvec4BufRO(p.uw_addr);
-    U16BufRO us = U16BufRO(p.us_addr);
-    U16BufRO ub = U16BufRO(p.ub_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(in_vram ? (sb + 0x000000ul) : p.gw_addr);
+    U16BufRO gs = U16BufRO(in_vram ? (sb + 0x080000ul) : p.gs_addr);
+    U16BufRO gb = U16BufRO(in_vram ? (sb + 0x088000ul) : p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(in_vram ? (sb + 0x090000ul) : p.uw_addr);
+    U16BufRO us = U16BufRO(in_vram ? (sb + 0x110000ul) : p.us_addr);
+    U16BufRO ub = U16BufRO(in_vram ? (sb + 0x118000ul) : p.ub_addr);
 
     // Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128, zero stride-2 sector waste!):
     // Each uvec4 holds 32 4-bit weights (half a group), so g0 = lane >> 1 (0..15), g1 = 16 + g0 (16..31).

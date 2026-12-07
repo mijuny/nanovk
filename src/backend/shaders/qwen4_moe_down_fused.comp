@@ -20,7 +20,26 @@ layout(push_constant) uniform Params {
     uint64_t hyper_addr;     // bf16 [S, 4, 2048] (RW!)
     uint M;                  // 2048
     uint K;                  // 512
+    uint S;                  // unused in S=1 path (matches MoeDownFusedPush)
+    uint _pad;
+    uint64_t cache_slot_addr; // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr; // layer VRAM expert pool base (slot * 0x1B0000)
 } p;
+
+void load_down_q4(uint expert, uint m, uint lane, uint g, uint gpr, out uvec2 pw, out float sc, out float bi) {
+    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
+    if (cslot != 0xFFFFFFFFu) {
+        uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+        pw = Uvec2BufRO(sb + 0x120000ul).v[m * 32u + lane];
+        sc = bf16_to_f32(U16BufRO(sb + 0x1A0000ul).v[m * gpr + g]);
+        bi = bf16_to_f32(U16BufRO(sb + 0x1A8000ul).v[m * gpr + g]);
+    } else {
+        uint row = expert * p.M + m;
+        pw = Uvec2BufRO(p.w_addr).v[row * 32u + lane];
+        sc = bf16_to_f32(U16BufRO(p.s_addr).v[row * gpr + g]);
+        bi = bf16_to_f32(U16BufRO(p.b_addr).v[row * gpr + g]);
+    }
+}
 
 void main() {
     uint m = gl_WorkGroupID.x * 4u + gl_SubgroupID;
@@ -33,9 +52,6 @@ void main() {
     uint g = lane >> 2u;    // 0..7
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
-    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
-    U16BufRO s_b = U16BufRO(p.s_addr);
-    U16BufRO b_b = U16BufRO(p.b_addr);
     UintBufRO idx_b = UintBufRO(p.idx_addr);
     F32BufRO rw_b = F32BufRO(p.rw_addr);
 
@@ -43,11 +59,9 @@ void main() {
     uint base_sk = s * 8u;
 
     // 1-step software-pipelined PCIe prefetch: keep next expert's weights/scales in flight during dot+subgroupAdd!
-    uint e_cur = idx_b.v[base_sk];
-    uint row_cur = e_cur * p.M + m;
-    uvec2 pw_cur = w_v2.v[row_cur * 32u + lane];
-    float sc_cur = bf16_to_f32(s_b.v[row_cur * gpr + g]);
-    float bi_cur = bf16_to_f32(b_b.v[row_cur * gpr + g]);
+    uvec2 pw_cur;
+    float sc_cur, bi_cur;
+    load_down_q4(idx_b.v[base_sk], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
 
     for (uint k = 0u; k < 8u; ++k) {
         uint sk = base_sk + k;
@@ -56,11 +70,7 @@ void main() {
         float bi = bi_cur;
 
         if (k + 1u < 8u) {
-            uint e_nxt = idx_b.v[sk + 1u];
-            uint row_nxt = e_nxt * p.M + m;
-            pw_cur = w_v2.v[row_nxt * 32u + lane];
-            sc_cur = bf16_to_f32(s_b.v[row_nxt * gpr + g]);
-            bi_cur = bf16_to_f32(b_b.v[row_nxt * gpr + g]);
+            load_down_q4(idx_b.v[sk + 1u], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
         }
 
         uint xb = sk * wpr + lane * 2u;

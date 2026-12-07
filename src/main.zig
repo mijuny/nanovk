@@ -618,6 +618,7 @@ fn cmdQwen4Gen(
         cur_tok = last_res.next_toks[0];
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     if (logits_out_path) |lp| {
         const logits_f32 = model.logitsF32Slice();
@@ -636,6 +637,7 @@ fn cmdQwen4Gen(
         last_res = try model.stepBatch(&one, true, false, false);
         cur_tok = last_res.next_toks[0];
         try gen_ids.append(allocator, cur_tok);
+        if ((generated & 31) == 0) _ = model.syncHotExperts();
     }
     const dec_ns = nowNs() - t_dec0;
     const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
@@ -649,11 +651,12 @@ fn cmdQwen4Gen(
         last_res.dispatches,
         last_res.barriers,
     });
-    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotExpertHitRatePct(),
     });
     std.debug.print("Generated IDs:", .{});
     for (gen_ids.items) |id| {
@@ -712,6 +715,7 @@ fn cmdQwen4Mtp(
         off += n;
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     var gen_ids: std.ArrayList(u32) = .empty;
     defer gen_ids.deinit(allocator);
@@ -795,6 +799,7 @@ fn cmdQwen4Mtp(
         rounds += 1;
         total_drafted += num_draft;
         total_accepted += n_acc;
+        if ((rounds & 15) == 0) _ = model.syncHotExperts();
     }
     if (pending_commit) |pc| {
         const tc0 = nowNs();
@@ -814,13 +819,14 @@ fn cmdQwen4Mtp(
         pre_ms,
         @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
     });
-    std.debug.print("Qwen4 MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("Qwen4 MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         max_draft,
         rounds,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotExpertHitRatePct(),
     });
     std.debug.print("  accept={d}/{d} ({d:.1}%), avg_emit={d:.2} tok/round | draft={d:.2} ms/rd, verify={d:.2} ms/rd, commit={d:.2} ms/rd\n", .{
         total_accepted,
@@ -1254,9 +1260,10 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     prompt[510] = 248045;
     prompt[511] = 74455;
 
-    // Warmup PLE pages & GPU pipelines
+    // Warmup PLE pages, GPU pipelines, & HotExpertCache
     model.resetCache();
     _ = try model.prefillChunk(&prompt, true, false, null);
+    _ = model.syncHotExperts();
 
     // 1. Baseline: S=16 chunked GPU-only (31x16 + 15 + 1 so S=1 writes exact logits_f32!)
     model.resetCache();

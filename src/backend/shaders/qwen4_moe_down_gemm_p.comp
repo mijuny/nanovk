@@ -23,6 +23,8 @@ layout(push_constant) uniform Params {
     uint64_t out_addr;         // bf16 [S * top_k, M] (M = 2048)
     uint M;                    // 2048
     uint K;                    // 512
+    uint64_t cache_slot_addr;  // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr;  // layer VRAM expert pool base (slot * 0x1B0000)
 } p;
 
 const uint SX_STRIDE = 40u; // 16-byte aligned for ldmatrix + bank-conflict-free
@@ -87,7 +89,10 @@ void main() {
     uint w_half = tid & 1u;          // 0..1
     uint gm_load = m0 + w_row_l;
     bool valid_w = (gm_load < p.M);
-    uint e_row = expert * p.M + gm_load;
+    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
+    bool in_vram = (cslot != 0xFFFFFFFFu);
+    uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint e_row = in_vram ? gm_load : (expert * p.M + gm_load);
     uint w_row_v4 = e_row * w_v4_per_row;
     uint g_row = e_row * gpr;
     uint sw_dst = w_row_l * SW_STRIDE + w_half * 32u;
@@ -95,9 +100,9 @@ void main() {
     uint sg_m = sg * 16u;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
-    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
-    U16BufRO s_b = U16BufRO(p.s_addr);
-    U16BufRO b_b = U16BufRO(p.b_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(in_vram ? (sb + 0x120000ul) : p.w_addr);
+    U16BufRO s_b = U16BufRO(in_vram ? (sb + 0x1A0000ul) : p.s_addr);
+    U16BufRO b_b = U16BufRO(in_vram ? (sb + 0x1A8000ul) : p.b_addr);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
