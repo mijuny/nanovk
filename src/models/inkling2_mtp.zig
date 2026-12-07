@@ -243,6 +243,7 @@ pub const Inkling2Mtp = struct {
     store: weights.WeightStore,
     pipes: MtpPipes,
     scratch: vk_ctx.GpuBuf,
+    vram_scratch: ?vk_ctx.GpuBuf,
     sl: MtpScratchLayout,
 
     // Context KV rings for the 3 MTP layers: [3, 2, 8, 1024, 128] bf16 (~12 MiB total!)
@@ -278,14 +279,23 @@ pub const Inkling2Mtp = struct {
         target: *const inkling2.Inkling2Model,
         mtp_path: []const u8,
     ) !Inkling2Mtp {
-        var store = weights.WeightStore.init(allocator, ctx);
+        var store = weights.WeightStore.initWithReserve(allocator, ctx, 256 * 1024 * 1024);
         errdefer store.deinit();
 
         const loaded = try store.loadSafetensorsFile(mtp_path, null);
-        std.debug.print("Inkling2 MTP loaded {d} tensors ({d:.1} MiB)\n", .{
-            loaded,
-            @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0),
-        });
+        if (ctx.info.is_discrete) {
+            std.debug.print("Inkling2 MTP loaded {d} tensors ({d:.1} MiB: {d:.1} MiB VRAM + {d:.1} MiB host RAM)\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(store.vram_bytes)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(store.host_bytes)) / (1024.0 * 1024.0),
+            });
+        } else {
+            std.debug.print("Inkling2 MTP loaded {d} tensors ({d:.1} MiB)\n", .{
+                loaded,
+                @as(f64, @floatFromInt(store.total_bytes)) / (1024.0 * 1024.0),
+            });
+        }
 
         const pipes = try MtpPipes.init(ctx);
         errdefer pipes.deinit(ctx);
@@ -294,6 +304,15 @@ pub const Inkling2Mtp = struct {
         const scratch = try ctx.allocBuf(sl.total_size);
         errdefer ctx.freeBuf(scratch);
         @memset(scratch.slice(), 0);
+
+        var vram_scratch: ?vk_ctx.GpuBuf = null;
+        if (ctx.info.is_discrete) {
+            if (ctx.allocDeviceBuf(sl.total_size)) |vs| {
+                try ctx.zeroBuf(vs, 0, vs.size);
+                vram_scratch = vs;
+            } else |_| {}
+        }
+        errdefer if (vram_scratch) |vs| ctx.freeBuf(vs);
 
         // Compute fuse_alpha = softmax(fuse_weight[4,4], axis=-1) on CPU
         const fw_t = try store.require("fuse_weight");
@@ -350,18 +369,21 @@ pub const Inkling2Mtp = struct {
         const w_se_bytes: u64 = (768 * 512 * 2 + 255) & ~@as(u64, 255);
         const w_h_bytes: u64 = (768 * DIM * 2 + 255) & ~@as(u64, 255);
         const w_f_bytes: u64 = (768 * DIM * 2 + 255) & ~@as(u64, 255);
-        const rnn_split_slab = try ctx.allocBuf(w_se_bytes + w_h_bytes + w_f_bytes);
+        const rnn_split_slab = try ctx.allocDeviceBuf(w_se_bytes + w_h_bytes + w_f_bytes);
         errdefer ctx.freeBuf(rnn_split_slab);
+        const rnn_tmp = try allocator.alloc(u8, @intCast(w_se_bytes + w_h_bytes + w_f_bytes));
+        defer allocator.free(rnn_tmp);
 
-        const w_se_dst: [*]u16 = @ptrCast(@alignCast(rnn_split_slab.mapped));
-        const w_h_dst: [*]u16 = @ptrCast(@alignCast(rnn_split_slab.mapped + @as(usize, @intCast(w_se_bytes))));
-        const w_f_dst: [*]u16 = @ptrCast(@alignCast(rnn_split_slab.mapped + @as(usize, @intCast(w_se_bytes + w_h_bytes))));
+        const w_se_dst: [*]u16 = @ptrCast(@alignCast(rnn_tmp.ptr));
+        const w_h_dst: [*]u16 = @ptrCast(@alignCast(rnn_tmp.ptr + @as(usize, @intCast(w_se_bytes))));
+        const w_f_dst: [*]u16 = @ptrCast(@alignCast(rnn_tmp.ptr + @as(usize, @intCast(w_se_bytes + w_h_bytes))));
         for (0..768) |row| {
             const src_row = rnn_w_ptr + row * 5120;
             @memcpy(w_se_dst[row * 512 .. row * 512 + 512], src_row[0..512]);
             @memcpy(w_h_dst[row * DIM .. row * DIM + DIM], src_row[512 .. 512 + DIM]);
             @memcpy(w_f_dst[row * DIM .. row * DIM + DIM], src_row[512 + DIM .. 512 + 2 * DIM]);
         }
+        try ctx.uploadBuf(rnn_split_slab, 0, rnn_tmp);
 
         // Pre-fold target lm_head @ hidden_out.weight -> fold_w[VOCAB, 256] bf16 & fold_b[VOCAB] f32 on GPU!
         const h_out_w_t = try store.require("markov_head.hidden_out.weight"); // bf16 [2304, 256]
@@ -377,9 +399,9 @@ pub const Inkling2Mtp = struct {
             }
         }
 
-        const fold_w_buf = try ctx.allocBuf(@as(u64, VOCAB) * MARKOV_RANK * 2);
+        const fold_w_buf = try ctx.allocDeviceBuf(@as(u64, VOCAB) * MARKOV_RANK * 2);
         errdefer ctx.freeBuf(fold_w_buf);
-        const fold_b_buf = try ctx.allocBuf(@as(u64, VOCAB) * 4);
+        const fold_b_buf = try ctx.allocDeviceBuf(@as(u64, VOCAB) * 4);
         errdefer ctx.freeBuf(fold_b_buf);
 
         {
@@ -403,9 +425,9 @@ pub const Inkling2Mtp = struct {
 
         // Allocate context KV ring slab [3 layers * 2 * 8 * 1024 * 128 * 2 B = 12 MiB]
         const one_kv_bytes: u64 = (@as(u64, NUM_KV_HEADS) * CTX_CAP * HEAD_DIM * 2 + 255) & ~@as(u64, 255);
-        const ctx_kv_slab = try ctx.allocBuf(NUM_LAYERS * 2 * one_kv_bytes);
+        const ctx_kv_slab = try ctx.allocDeviceBuf(NUM_LAYERS * 2 * one_kv_bytes);
         errdefer ctx.freeBuf(ctx_kv_slab);
-        @memset(ctx_kv_slab.slice(), 0);
+        try ctx.zeroBuf(ctx_kv_slab, 0, ctx_kv_slab.size);
 
         var ctx_k_addr: [NUM_LAYERS]u64 = undefined;
         var ctx_v_addr: [NUM_LAYERS]u64 = undefined;
@@ -424,6 +446,7 @@ pub const Inkling2Mtp = struct {
             .store = store,
             .pipes = pipes,
             .scratch = scratch,
+            .vram_scratch = vram_scratch,
             .sl = sl,
             .ctx_kv_slab = ctx_kv_slab,
             .ctx_k_addr = ctx_k_addr,
@@ -451,18 +474,23 @@ pub const Inkling2Mtp = struct {
         self.ctx.freeBuf(self.fold_b_buf);
         self.ctx.freeBuf(self.fold_w_buf);
         self.ctx.freeBuf(self.rnn_split_slab);
+        if (self.vram_scratch) |vs| self.ctx.freeBuf(vs);
         self.ctx.freeBuf(self.scratch);
         self.pipes.deinit(self.ctx);
         self.store.deinit();
     }
 
     pub fn reset(self: *Inkling2Mtp) void {
-        @memset(self.ctx_kv_slab.slice(), 0);
+        self.ctx.zeroBuf(self.ctx_kv_slab, 0, self.ctx_kv_slab.size) catch {};
         self.ctx_total = 0;
     }
 
+    fn scratchBuf(self: *const Inkling2Mtp) vk_ctx.GpuBuf {
+        return self.vram_scratch orelse self.scratch;
+    }
+
     fn sAddr(self: *const Inkling2Mtp, off: u64) u64 {
-        return self.scratch.addr + off;
+        return self.scratchBuf().addr + off;
     }
 
     /// Observe `keep` committed rows (`0..keep-1` out of `tap_S`) from `target.tapsAddr()`
@@ -566,7 +594,7 @@ pub const Inkling2Mtp = struct {
         const gy_blk: u32 = (block + 7) / 8;
         const gy_gam: u32 = (gamma + 7) / 8;
 
-        // Pre-populate mask_embed into x_bf16[1..block] and draft_toks[0] = anchor in UMA scratch
+        // Pre-populate mask_embed into x_bf16[1..block] and draft_toks[0] = anchor
         const dim_bytes: usize = DIM * 2;
         const x_host = self.scratch.mapped + @as(usize, @intCast(self.sl.x_bf16));
         for (1..block) |r| {
@@ -580,6 +608,12 @@ pub const Inkling2Mtp = struct {
 
         var b = self.ctx.batch();
         try b.begin();
+
+        if (self.vram_scratch) |vs| {
+            b.copyBuf(self.scratch, self.sl.x_bf16 + dim_bytes, vs, self.sl.x_bf16 + dim_bytes, @as(u64, gamma) * dim_bytes);
+            b.copyBuf(self.scratch, self.sl.draft_toks_u32, vs, self.sl.draft_toks_u32, 4);
+            b.barrierTransferToCompute();
+        }
 
         // 1. Embed anchor token into x_bf16[0]
         const emb_pc = inkling2.EmbedAffine4Push{
@@ -817,6 +851,11 @@ pub const Inkling2Mtp = struct {
             };
             b.dispatch(self.pipes.markov, &p2, 1, 1, 1);
             b.barrier();
+        }
+
+        if (self.vram_scratch) |vs| {
+            b.barrierComputeToTransfer();
+            b.copyBuf(vs, self.sl.draft_toks_u32, self.scratch, self.sl.draft_toks_u32, @as(u64, gamma + 1) * 4);
         }
 
         try b.submitAndWait();
