@@ -96,13 +96,53 @@ pub const AneSharedExpertBank = struct {
     down: [NUM_LAYERS][2]ane_ctx.AneProg,
     gdn_z: [NUM_LAYERS]?[2]ane_ctx.AneProg,
     gdn_out: [NUM_LAYERS]?[2]ane_ctx.AneProg,
-    gdn_qkv: [NUM_LAYERS]?[2]ane_ctx.AneProg,
-    attn_q: [NUM_LAYERS]?[2]ane_ctx.AneProg,
+    gdn_qkv: [NUM_LAYERS]?ane_ctx.AneProg, // die 1 (accel1) asymmetric boost!
+    attn_q: [NUM_LAYERS]?ane_ctx.AneProg, // die 1 (accel1) asymmetric boost!
     loaded_layers: usize,
     has_gdn_z: bool,
     has_gdn_out: bool,
     has_gdn_qkv: bool,
     has_attn_q: bool,
+
+    fn probeSingleDieBank(
+        allocator: std.mem.Allocator,
+        lib: *const ane_ctx.AneLib,
+        parent: []const u8,
+        sub_dir: []const u8,
+        suffix: []const u8,
+        is_full_attn_only: bool,
+        expected: usize,
+        dev_id: u32,
+        dst: *[NUM_LAYERS]?ane_ctx.AneProg,
+    ) bool {
+        var path_buf: [512]u8 = undefined;
+        var loaded: usize = 0;
+        for (0..NUM_LAYERS) |l| {
+            const is_fa = ((l + 1) % 4 == 0);
+            if (is_full_attn_only != is_fa) continue;
+            const p = std.fmt.bufPrint(&path_buf, "{s}/{s}/L{d:0>2}_{s}.anec", .{ parent, sub_dir, l, suffix }) catch break;
+            const prog = ane_ctx.AneProg.load(allocator, lib, p, dev_id) catch break;
+            dst[l] = prog;
+            loaded += 1;
+        }
+        if (loaded == expected) return true;
+        for (0..NUM_LAYERS) |l| {
+            if (dst[l]) |*prog| {
+                prog.deinit();
+                dst[l] = null;
+            }
+        }
+        return false;
+    }
+
+    fn deinitSingleBank(dst: *[NUM_LAYERS]?ane_ctx.AneProg) void {
+        for (0..NUM_LAYERS) |l| {
+            if (dst[l]) |*prog| {
+                prog.deinit();
+                dst[l] = null;
+            }
+        }
+    }
 
     fn probeBank(
         allocator: std.mem.Allocator,
@@ -173,8 +213,8 @@ pub const AneSharedExpertBank = struct {
             }
             deinitOptionalBank(&bank.gdn_z);
             deinitOptionalBank(&bank.gdn_out);
-            deinitOptionalBank(&bank.gdn_qkv);
-            deinitOptionalBank(&bank.attn_q);
+            deinitSingleBank(&bank.gdn_qkv);
+            deinitSingleBank(&bank.attn_q);
         }
 
         var path_buf: [512]u8 = undefined;
@@ -191,15 +231,22 @@ pub const AneSharedExpertBank = struct {
         }
 
         // Auto-probe sibling Dual-ANE prefill banks!
-        // Always probe 30-layer GDN in_proj_z (0.44 s total load, 220 handles, 100% hidden behind GPU GDN).
-        // Extra S=128 split banks (gdn_out/gdn_qkv/attn_q, +140 handles) are opt-in via NANOVK_ANE_EXTRA=1.
+        // Always probe:
+        //   - gdn_z_prefill_s256 (dual-die, 60 handles)
+        //   - gdn_out_prefill_s128 (dual-die, 60 handles, 50/50 split with GPU)
+        //   - gdn_qkv_prefill_s128 (accel1-only, 30 handles, asymmetric 384 GPU + 128 accel1 overlapped with gdn_z!)
+        //   - attn_q_prefill_s128 (accel1-only, 10 handles, asymmetric 384 GPU + 128 accel1!)
         if (std.fs.path.dirname(anec_dir)) |parent| {
+            const no_extra = std.c.getenv("NANOVK_ANE_NO_EXTRA") != null;
             bank.has_gdn_z = probeBank(allocator, lib, parent, "gdn_z_prefill_s256", "gdn_z", false, 30, &bank.gdn_z);
-            const use_extra = std.c.getenv("NANOVK_ANE_EXTRA") != null;
-            if (use_extra) {
+            if (!no_extra and std.c.getenv("NANOVK_ANE_NO_OUT") == null) {
                 bank.has_gdn_out = probeBank(allocator, lib, parent, "gdn_out_prefill_s128", "gdn_out", false, 30, &bank.gdn_out);
-                bank.has_gdn_qkv = probeBank(allocator, lib, parent, "gdn_qkv_prefill_s128", "gdn_qkv", false, 30, &bank.gdn_qkv);
-                bank.has_attn_q = probeBank(allocator, lib, parent, "attn_q_prefill_s128", "attn_q", true, 10, &bank.attn_q);
+            }
+            if (!no_extra and std.c.getenv("NANOVK_ANE_NO_QKV") == null) {
+                bank.has_gdn_qkv = probeSingleDieBank(allocator, lib, parent, "gdn_qkv_prefill_s128", "gdn_qkv", false, 30, 1, &bank.gdn_qkv);
+            }
+            if (!no_extra and std.c.getenv("NANOVK_ANE_NO_ATTNQ") == null) {
+                bank.has_attn_q = probeSingleDieBank(allocator, lib, parent, "attn_q_prefill_s128", "attn_q", true, 10, 1, &bank.attn_q);
             }
         }
         return bank;
@@ -214,8 +261,8 @@ pub const AneSharedExpertBank = struct {
         }
         deinitOptionalBank(&self.gdn_z);
         deinitOptionalBank(&self.gdn_out);
-        deinitOptionalBank(&self.gdn_qkv);
-        deinitOptionalBank(&self.attn_q);
+        deinitSingleBank(&self.gdn_qkv);
+        deinitSingleBank(&self.attn_q);
     }
 
     fn runLinearDie(
@@ -345,10 +392,12 @@ pub const AneSharedExpertBank = struct {
         done_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         stop: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         err1: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-        kind: u32 = 0, // 0 = SE, 1 = GDN_Z
+        kind: u32 = 0, // 0 = SE, 1 = GDN_Z, 2 = GDN_OUT, 3 = GDN_Z + GDN_QKV128 (accel1 chained!), 4 = ATTN_Q128 (accel1)
         layer: usize = 0,
         x_ptr: [*]const u16 = undefined,
         y_ptr: [*]u16 = undefined,
+        x2_ptr: [*]const u16 = undefined,
+        y2_ptr: [*]u16 = undefined,
         worker: ?std.Thread = null,
 
         fn workerLoop(self: *Session) void {
@@ -371,11 +420,16 @@ pub const AneSharedExpertBank = struct {
                     const go = &(self.bank.gdn_out[l].?);
                     runLinearDie(&go[1], self.x_ptr, self.y_ptr, S128_TOKENS * GDN_VAL_DIM, S128_TOKENS * DIM, &self.err1);
                 } else if (self.kind == 3) {
-                    const gq = &(self.bank.gdn_qkv[l].?);
-                    runLinearDie(&gq[1], self.x_ptr, self.y_ptr, S128_TOKENS * DIM, S128_TOKENS * GDN_CONV_DIM, &self.err1);
+                    // Asymmetric dual-die schedule: accel1 runs gdn_z[256..511] THEN immediately chains gdn_qkv[384..511]!
+                    const gz = &(self.bank.gdn_z[l].?);
+                    runLinearDie(&gz[1], self.x_ptr, self.y_ptr, DIE_TOKENS * DIM, DIE_TOKENS * GDN_VAL_DIM, &self.err1);
+                    if (self.err1.load(.acquire) == 0) {
+                        const gq = &(self.bank.gdn_qkv[l].?);
+                        runLinearDie(gq, self.x2_ptr, self.y2_ptr, S128_TOKENS * DIM, S128_TOKENS * GDN_CONV_DIM, &self.err1);
+                    }
                 } else {
                     const aq = &(self.bank.attn_q[l].?);
-                    runLinearDie(&aq[1], self.x_ptr, self.y_ptr, S128_TOKENS * DIM, S128_TOKENS * ATTN_QG_DIM, &self.err1);
+                    runLinearDie(aq, self.x_ptr, self.y_ptr, S128_TOKENS * DIM, S128_TOKENS * ATTN_QG_DIM, &self.err1);
                 }
                 self.done_seq.store(cur, .release);
             }
@@ -449,18 +503,31 @@ pub const AneSharedExpertBank = struct {
             if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneGdnOutFailed;
         }
 
-        pub fn runGdnQkv256(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
-            const gq = &(self.bank.gdn_qkv[layer] orelse return error.AneGdnQkvMissing);
+        /// Asymmetric Dual-ANE GDN input stage:
+        ///   accel0 runs gdn_z[0..255] (~1.50 ms)
+        ///   accel1 runs gdn_z[256..511] (~0.75 ms) + chains gdn_qkv[384..511] (~1.05 ms) = ~1.80 ms
+        /// Both finish BEFORE GPU finishes in_proj_qkv[0..383] + a + b (~1.93 ms)!
+        pub fn runGdnZ512AndQkv128(
+            self: *Session,
+            layer: usize,
+            mixed_bf16: [*]const u16,
+            gdn_z_bf16: [*]u16,
+            gdn_qkv_bf16: [*]u16,
+        ) !void {
+            const gz = &(self.bank.gdn_z[layer] orelse return error.AneGdnZMissing);
+            if (self.bank.gdn_qkv[layer] == null) return error.AneGdnQkvMissing;
             var err0 = std.atomic.Value(u32).init(0);
             self.err1.store(0, .monotonic);
             self.kind = 3;
             self.layer = layer;
-            self.x_ptr = x_bf16 + S128_TOKENS * DIM;
-            self.y_ptr = y_bf16 + S128_TOKENS * GDN_CONV_DIM;
+            self.x_ptr = mixed_bf16 + DIE_TOKENS * DIM;
+            self.y_ptr = gdn_z_bf16 + DIE_TOKENS * GDN_VAL_DIM;
+            self.x2_ptr = mixed_bf16 + 384 * DIM;
+            self.y2_ptr = gdn_qkv_bf16 + 384 * GDN_CONV_DIM;
             const next_seq = self.job_seq.load(.monotonic) + 1;
             self.job_seq.store(next_seq, .release);
 
-            runLinearDie(&gq[0], x_bf16, y_bf16, S128_TOKENS * DIM, S128_TOKENS * GDN_CONV_DIM, &err0);
+            runLinearDie(&gz[0], mixed_bf16, gdn_z_bf16, DIE_TOKENS * DIM, DIE_TOKENS * GDN_VAL_DIM, &err0);
 
             while (self.done_seq.load(.acquire) < next_seq) {
                 std.atomic.spinLoopHint();
@@ -468,23 +535,12 @@ pub const AneSharedExpertBank = struct {
             if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneGdnQkvFailed;
         }
 
-        pub fn runAttnQ256(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
+        /// Runs 128 tokens of FullAttention q_proj on fast accel1 ONLY (100% hidden behind GPU q[0..383] + k + v!)
+        pub fn runAttnQ128OnDie1(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
             const aq = &(self.bank.attn_q[layer] orelse return error.AneAttnQMissing);
-            var err0 = std.atomic.Value(u32).init(0);
-            self.err1.store(0, .monotonic);
-            self.kind = 4;
-            self.layer = layer;
-            self.x_ptr = x_bf16 + S128_TOKENS * DIM;
-            self.y_ptr = y_bf16 + S128_TOKENS * ATTN_QG_DIM;
-            const next_seq = self.job_seq.load(.monotonic) + 1;
-            self.job_seq.store(next_seq, .release);
-
-            runLinearDie(&aq[0], x_bf16, y_bf16, S128_TOKENS * DIM, S128_TOKENS * ATTN_QG_DIM, &err0);
-
-            while (self.done_seq.load(.acquire) < next_seq) {
-                std.atomic.spinLoopHint();
-            }
-            if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneAttnQFailed;
+            var err1 = std.atomic.Value(u32).init(0);
+            runLinearDie(aq, x_bf16, y_bf16, S128_TOKENS * DIM, S128_TOKENS * ATTN_QG_DIM, &err1);
+            if (err1.load(.acquire) != 0) return error.AneAttnQFailed;
         }
     };
 };

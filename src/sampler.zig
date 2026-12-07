@@ -348,3 +348,12 @@ pub fn sampleResidual(p_target: *const FilteredDist, q_draft: *const FilteredDis
     }
     return resid[n - 1].id;
 }
+
+/// Exact lossless residual sampling when a deterministic draft token `excluded_id` (Dirac q(d)=1) is rejected:
+/// samples from `p_target` with `excluded_id` zeroed out and renormalized!
+pub fn sampleExcluding(p_target: *const FilteredDist, excluded_id: u32, rng: *std.Random.Xoshiro256) u32 {
+    var q = FilteredDist{};
+    q.cands[0] = .{ .id = excluded_id, .val = 1.0 };
+    q.len = 1;
+    return sampleResidual(p_target, &q, rng);
+}

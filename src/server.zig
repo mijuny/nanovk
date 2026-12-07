@@ -6,6 +6,7 @@ const qwen4_ane = @import("models/qwen4_ane.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const sampler = @import("sampler.zig");
+const prompt_lookup = @import("prompt_lookup.zig");
 
 const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -29,6 +30,7 @@ pub const ServeConfig = struct {
     default_top_k: u32 = 20,
     default_max_tokens: u32 = 8192,
     use_mtp: bool = true,
+    kv_q8: bool = false,
 };
 
 fn nowNs() u64 {
@@ -443,10 +445,12 @@ const ServerState = struct {
     ane_lib: ?ane_ctx.AneLib = null,
     ane_bank: ?qwen4_ane.AneSharedExpertBank = null,
     prefix_cache: PrefixCache,
+    lookup_idx: prompt_lookup.PromptLookupIndex,
     req_counter: u64 = 0,
     started_at: i64,
 
     fn deinit(self: *ServerState) void {
+        self.lookup_idx.deinit(self.allocator);
         self.prefix_cache.deinit(&self.ctx);
         if (self.ane_bank) |*b| b.deinit();
         if (self.ane_lib) |*l| l.close();
@@ -679,7 +683,7 @@ fn prefillWithCache(
 
             // Feed shifted (token, trunk_hyper) pairs into MTP 1-layer KV cache in ONE KV-only Tensor Core pass!
             if (use_mtp and m.mtp != null) {
-                try m.mtpObservePrefillChunk(chunk.len, off == 0);
+                try m.mtpObservePrefillChunk(chunk, off == 0);
             }
             // Mid-prefill HotExpertCache warmup after first >=256-tok chunk so remaining chunks of long prompts run hot!
             if (off == 0 and chunk.len >= 256 and target_end < total) {
@@ -1013,8 +1017,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     const sw_ptr: ?*SseWriter = if (sse_writer) |*sw| sw else null;
     const t_gen0 = nowNs();
-    var mtp_rounds: u32 = 0;
+    var mtp_drafted: u32 = 0;
     var mtp_accepted: u32 = 0;
+    var ngram_hits: u32 = 0;
+    var ngram_accepted: u32 = 0;
 
     // Emit the first token sampled from prefill
     if (max_tokens > 0) {
@@ -1028,103 +1034,443 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         stopped = true;
     }
 
-    // 2. Decode loop: built-in MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!) or plain S=1
-    var pending_prev_draft: ?u32 = null;
-    var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
-    while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
-        if (use_mtp) {
-            mtp_rounds += 1;
-            var seed_buf: [2]u32 = undefined;
-            const seed: []const u32 = if (pending_prev_draft) |pd| blk: {
-                st.model.copyTailToMtpIn(0);
-                st.model.copyTrunkHyperToMtpIn(1, 1);
-                seed_buf = .{ pd, cur_tok };
-                break :blk seed_buf[0..2];
-            } else blk: {
-                st.model.copyTailToMtpIn(0);
-                seed_buf[0] = cur_tok;
-                break :blk seed_buf[0..1];
-            };
+    // 2. Decode loop: Adaptive 1-Submit Fused MTP (gamma=1/2) + Zero-Cost Prompt-Lookup N-Gram Hybrid!
+    //    Maintains exact greedy & exact lossless temp>0 sampling AND exact MTP KV cache sync across all modes.
+    var pending_commit: ?struct { pos0: u32, S: u32, keep: u32, obs_len: u32 = 0, obs_toks: [qwen4.MAX_BATCH]u32 = undefined } = null;
+    var cur_draft: u32 = 0;
+    var cur_draft2: u32 = 0;
+    var cur_q_dist: sampler.FilteredDist = .{};
+    var cur_q_dist2: sampler.FilteredDist = .{};
+    var cur_gamma: u32 = 1;
+    var consec_acc: u32 = 0;
+    var ngram_cooldown: u32 = 0;
+    var ngram_miss_streak: u32 = 0;
+    var ngram_hit_streak: u32 = 0;
+    var has_cur_draft = false;
+    st.lookup_idx.reset();
 
-            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
-            if (pending_commit) |pc| {
-                st.model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, 1, &draft_arr) catch break;
-                pending_commit = null;
-            } else {
-                st.model.mtpDraftChain(seed, 1, &draft_arr) catch break;
-            }
-
-            var draft_tok: u32 = draft_arr[0];
-            var q_dist: sampler.FilteredDist = .{};
-            if (!s_cfg.isGreedy()) {
-                q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                draft_tok = q_dist.sample(&rng);
-            }
-
-            const pos0 = st.model.pos;
-            const verify_in = [_]u32{ cur_tok, draft_tok };
-            const vr = st.model.stepBatch(&verify_in, true, false, true) catch break;
-
-            var accepted = false;
-            var tok1: u32 = 0;
-            var tok2: u32 = 0;
-
+    if (use_mtp and !stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+        st.model.copyTailToMtpIn(0);
+        const p0_init = st.model.pos;
+        if (st.model.mtpDraftChain(&.{cur_tok}, 1, &draft_arr)) |_| {
+            st.model.mtp_pos = p0_init;
             if (s_cfg.isGreedy()) {
-                tok1 = vr.next_toks[0];
-                if (tok1 == draft_tok) {
-                    accepted = true;
-                    tok2 = vr.next_toks[1];
-                }
+                cur_draft = draft_arr[0];
             } else {
-                const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                const p_d = p0.probOf(draft_tok);
-                const q_d = q_dist.probOf(draft_tok);
-                if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
-                    accepted = true;
-                    tok1 = draft_tok;
-                    const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
-                    tok2 = p1.sample(&rng);
-                } else {
-                    accepted = false;
-                    tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
-                }
+                cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                cur_draft = cur_q_dist.sample(&rng);
             }
+            cur_gamma = 1;
+            has_cur_draft = true;
+        } else |_| {
+            stopped = true;
+        }
+    }
 
-            const keep: u32 = if (accepted) 2 else 1;
-            pending_commit = .{ .pos0 = pos0, .S = 2, .keep = keep };
+    while (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+        if (use_mtp and has_cur_draft) {
+            const pos0 = st.model.pos;
+            const rem_budget: usize = max_tokens - completion_tokens;
 
-            if (accepted) {
-                mtp_accepted += 1;
+            // A. Zero-cost Multi-Length Suffix Prompt-Lookup (full 64K-96K context in ~1 us, K=4..11, disabled in <think>!)
+            var ng_k: usize = 0;
+            var ng_draft: [qwen4.MAX_BATCH]u32 = undefined;
+            if (parser.state != .reasoning and ngram_cooldown == 0 and rem_budget >= 5 and all_tokens.items.len >= 10 and pos0 + 14 < st.model.max_ctx) {
+                st.lookup_idx.indexUpTo(allocator, all_tokens.items) catch {};
+                const min_mlen: usize = if (ngram_hit_streak >= 2) 4 else if (ngram_hit_streak >= 1) 5 else 6;
+                const mres = st.lookup_idx.match(all_tokens.items, cur_tok, min_mlen, 7, 11, rem_budget, &ng_draft);
+                ng_k = mres.draft_len;
+            }
+            if (ngram_cooldown > 0) ngram_cooldown -= 1;
+
+            if (ng_k >= 3) {
+                ngram_hits += 1;
+                var batch_toks: [qwen4.MAX_BATCH]u32 = undefined;
+                batch_toks[0] = cur_tok;
+                for (0..ng_k) |j| batch_toks[1 + j] = ng_draft[j];
+                const vr = st.model.stepBatch(batch_toks[0 .. ng_k + 1], true, false, true) catch break;
+
+                var n_acc: u32 = 0;
+                var bonus: u32 = 0;
+                if (s_cfg.isGreedy()) {
+                    while (n_acc < ng_k and vr.next_toks[n_acc] == ng_draft[n_acc]) : (n_acc += 1) {}
+                    bonus = vr.next_toks[n_acc];
+                } else {
+                    var rejected = false;
+                    for (0..ng_k) |j| {
+                        const pj = buildDistFromModel(&st.model, j, false, s_cfg, null);
+                        const p_d = pj.probOf(ng_draft[j]);
+                        if (p_d > 0.0 and (p_d >= 1.0 or rng.random().float(f32) < p_d)) {
+                            n_acc += 1;
+                        } else {
+                            bonus = sampler.sampleExcluding(&pj, ng_draft[j], &rng);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        const p_last = buildDistFromModel(&st.model, ng_k, false, s_cfg, null);
+                        bonus = p_last.sample(&rng);
+                    }
+                }
+
+                const keep: u32 = n_acc + 1;
+                ngram_accepted += n_acc;
+                mtp_drafted += @intCast(ng_k);
+                mtp_accepted += n_acc;
+                if (n_acc < 3) {
+                    const shift: u5 = @intCast(@min(ngram_miss_streak, 3));
+                    ngram_cooldown = @as(u32, 8) << shift;
+                    ngram_miss_streak += 1;
+                    ngram_hit_streak = 0;
+                } else {
+                    ngram_miss_streak = 0;
+                    ngram_hit_streak += 1;
+                }
+
                 all_tokens.append(allocator, cur_tok) catch {};
-                all_tokens.append(allocator, tok1) catch {};
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = tok1;
-
-                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
-                    stopped = true;
-                };
+                for (0..n_acc) |j| {
+                    all_tokens.append(allocator, ng_draft[j]) catch {};
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(ng_draft[j], st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                }
                 if (!stopped and completion_tokens < max_tokens) {
-                    emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(bonus, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                 }
                 if (sw_ptr) |sw| sw.flush() catch {
                     stopped = true;
                 };
-                cur_tok = tok2;
-            } else {
-                all_tokens.append(allocator, cur_tok) catch {};
-                st.model.mtp_pos = pos0;
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = null;
+                cur_tok = bonus;
 
-                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
-                    stopped = true;
-                };
-                if (sw_ptr) |sw| sw.flush() catch {
-                    stopped = true;
-                };
-                cur_tok = tok1;
+                if (!stopped and completion_tokens < max_tokens and pos0 + keep + 4 < st.model.max_ctx) {
+                    var seed_buf: [qwen4.MAX_BATCH]u32 = undefined;
+                    for (0..n_acc) |j| {
+                        st.model.copyTrunkHyperToMtpIn(j, j);
+                        seed_buf[j] = ng_draft[j];
+                    }
+                    st.model.copyTrunkHyperToMtpIn(n_acc, n_acc);
+                    seed_buf[n_acc] = bonus;
+                    var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                    st.model.mtp_pos = pos0;
+                    const next_g: u32 = 1;
+                    st.model.mtpCommitAndDraft(pos0, @intCast(ng_k + 1), keep, seed_buf[0..keep], next_g, &draft_arr) catch break;
+                    st.model.mtp_pos = pos0 + keep;
+                    if (s_cfg.isGreedy()) {
+                        cur_draft = draft_arr[0];
+                        cur_draft2 = if (next_g >= 2) draft_arr[1] else 0;
+                        cur_gamma = next_g;
+                    } else {
+                        cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                        cur_draft = cur_q_dist.sample(&rng);
+                        if (next_g >= 2 and cur_draft == draft_arr[0]) {
+                            cur_q_dist2 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                            cur_draft2 = cur_q_dist2.sample(&rng);
+                            cur_gamma = 2;
+                        } else {
+                            cur_gamma = 1;
+                        }
+                    }
+                } else {
+                    for (0..n_acc) |j| st.model.copyTrunkHyperToMtpIn(j, j);
+                    st.model.saveTrunkTail(n_acc);
+                    var pc_obs: [qwen4.MAX_BATCH]u32 = undefined;
+                    for (0..n_acc) |j| pc_obs[j] = ng_draft[j];
+                    pending_commit = .{ .pos0 = pos0, .S = @intCast(ng_k + 1), .keep = keep, .obs_len = n_acc, .obs_toks = pc_obs };
+                    st.model.mtp_pos = pos0;
+                }
+            } else if (cur_gamma == 1) {
+                // B. 1-Submit Fused MTP gamma=1 (dominates gamma=2 on Qwen4's 1-layer MTP head!)
+                mtp_drafted += 1;
+                const want_next_g: u32 = 1;
+                const vr = st.model.stepVerifyAndDraftN(cur_tok, cur_draft, want_next_g) catch break;
+
+                var accepted = false;
+                var tok1: u32 = 0;
+                var tok2: u32 = 0;
+
+                if (s_cfg.isGreedy()) {
+                    tok1 = vr.next_toks[0];
+                    if (tok1 == cur_draft) {
+                        accepted = true;
+                        tok2 = vr.next_toks[1];
+                    }
+                } else {
+                    const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                    const p_d = p0.probOf(cur_draft);
+                    const q_d = cur_q_dist.probOf(cur_draft);
+                    if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
+                        accepted = true;
+                        tok1 = cur_draft;
+                        const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                        tok2 = p1.sample(&rng);
+                    } else {
+                        accepted = false;
+                        tok1 = sampler.sampleResidual(&p0, &cur_q_dist, &rng);
+                    }
+                }
+
+                if (accepted) {
+                    mtp_accepted += 1;
+                    consec_acc += 1;
+                    st.model.commitFastAccept(pos0, 2);
+                    all_tokens.append(allocator, cur_tok) catch {};
+                    all_tokens.append(allocator, tok1) catch {};
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok2;
+
+                    if (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+                        if (s_cfg.isGreedy()) {
+                            st.model.mtp_pos = pos0 + 2;
+                            cur_draft = vr.spec_next_draft;
+                            if (want_next_g >= 2) {
+                                cur_draft2 = vr.spec_next_draft2;
+                                cur_gamma = 2;
+                            }
+                        } else if (tok2 == vr.next_toks[1]) {
+                            st.model.mtp_pos = pos0 + 2;
+                            cur_q_dist = buildDistFromModel(&st.model, 4, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                            if (want_next_g >= 2 and cur_draft == vr.spec_next_draft) {
+                                cur_q_dist2 = buildDistFromModel(&st.model, 5, false, s_cfg, null);
+                                cur_draft2 = cur_q_dist2.sample(&rng);
+                                cur_gamma = 2;
+                            } else {
+                                cur_gamma = 1;
+                            }
+                        } else {
+                            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                            st.model.mtp_pos = pos0;
+                            st.model.mtpDraftChain(&.{ tok1, tok2 }, 1, &draft_arr) catch break;
+                            st.model.mtp_pos = pos0 + 2;
+                            cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                            cur_gamma = 1;
+                        }
+                    } else {
+                        st.model.mtp_pos = pos0 + 1;
+                        st.model.saveMtpInToTail(1);
+                    }
+                } else {
+                    consec_acc = 0;
+                    st.model.mtp_pos = pos0;
+                    all_tokens.append(allocator, cur_tok) catch {};
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok1;
+
+                    if (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+                        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                        st.model.mtpCommitAndDraft(pos0, 2, 1, &.{tok1}, 1, &draft_arr) catch break;
+                        st.model.mtp_pos = pos0 + 1;
+                        if (s_cfg.isGreedy()) {
+                            cur_draft = draft_arr[0];
+                        } else {
+                            cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                        }
+                        cur_gamma = 1;
+                    } else {
+                        pending_commit = .{ .pos0 = pos0, .S = 2, .keep = 1 };
+                        st.model.saveMtpInToTail(0);
+                    }
+                }
+            } else {
+                // C. 1-Submit Fused MTP gamma=2 (S=3 verify + 2-step MTP draft in ONE Vulkan submit!)
+                mtp_drafted += 2;
+                const vr = st.model.stepVerifyAndDraft2(cur_tok, cur_draft, cur_draft2, 2) catch break;
+
+                var n_acc: u32 = 0;
+                var tok1: u32 = 0;
+                var tok2: u32 = 0;
+                var tok3: u32 = 0;
+
+                if (s_cfg.isGreedy()) {
+                    if (vr.next_toks[0] == cur_draft) {
+                        tok1 = cur_draft;
+                        if (vr.next_toks[1] == cur_draft2) {
+                            n_acc = 2;
+                            tok2 = cur_draft2;
+                            tok3 = vr.next_toks[2];
+                        } else {
+                            n_acc = 1;
+                            tok2 = vr.next_toks[1];
+                        }
+                    } else {
+                        n_acc = 0;
+                        tok1 = vr.next_toks[0];
+                    }
+                } else {
+                    const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                    const p_d0 = p0.probOf(cur_draft);
+                    const q_d0 = cur_q_dist.probOf(cur_draft);
+                    if (q_d0 > 0.0 and (p_d0 >= q_d0 or rng.random().float(f32) * q_d0 < p_d0)) {
+                        tok1 = cur_draft;
+                        const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                        const p_d1 = p1.probOf(cur_draft2);
+                        const q_d1 = cur_q_dist2.probOf(cur_draft2);
+                        if (q_d1 > 0.0 and (p_d1 >= q_d1 or rng.random().float(f32) * q_d1 < p_d1)) {
+                            n_acc = 2;
+                            tok2 = cur_draft2;
+                            const p2 = buildDistFromModel(&st.model, 2, false, s_cfg, null);
+                            tok3 = p2.sample(&rng);
+                        } else {
+                            n_acc = 1;
+                            tok2 = sampler.sampleResidual(&p1, &cur_q_dist2, &rng);
+                        }
+                    } else {
+                        n_acc = 0;
+                        tok1 = sampler.sampleResidual(&p0, &cur_q_dist, &rng);
+                    }
+                }
+
+                mtp_accepted += n_acc;
+                if (n_acc == 2) {
+                    consec_acc += 2;
+                    st.model.commitFastAccept(pos0, 3);
+                    all_tokens.append(allocator, cur_tok) catch {};
+                    all_tokens.append(allocator, tok1) catch {};
+                    all_tokens.append(allocator, tok2) catch {};
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(tok3, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok3;
+
+                    if (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+                        if (s_cfg.isGreedy()) {
+                            st.model.mtp_pos = pos0 + 3;
+                            cur_draft = vr.spec_next_draft;
+                            cur_draft2 = vr.spec_next_draft2;
+                            cur_gamma = 2;
+                        } else if (tok3 == vr.next_toks[2]) {
+                            st.model.mtp_pos = pos0 + 3;
+                            cur_q_dist = buildDistFromModel(&st.model, 4, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                            if (cur_draft == vr.spec_next_draft) {
+                                cur_q_dist2 = buildDistFromModel(&st.model, 5, false, s_cfg, null);
+                                cur_draft2 = cur_q_dist2.sample(&rng);
+                                cur_gamma = 2;
+                            } else {
+                                cur_gamma = 1;
+                            }
+                        } else {
+                            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                            st.model.mtp_pos = pos0;
+                            st.model.mtpDraftChain(&.{ tok1, tok2, tok3 }, 2, &draft_arr) catch break;
+                            st.model.mtp_pos = pos0 + 3;
+                            cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                            if (cur_draft == draft_arr[0]) {
+                                cur_q_dist2 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                                cur_draft2 = cur_q_dist2.sample(&rng);
+                                cur_gamma = 2;
+                            } else {
+                                cur_gamma = 1;
+                            }
+                        }
+                    } else {
+                        st.model.mtp_pos = pos0 + 2;
+                        st.model.saveMtpInToTail(2);
+                    }
+                } else if (n_acc == 1) {
+                    consec_acc = 2;
+                    st.model.mtp_pos = pos0;
+                    all_tokens.append(allocator, cur_tok) catch {};
+                    all_tokens.append(allocator, tok1) catch {};
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok2;
+
+                    if (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+                        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                        st.model.mtpCommitAndDraft(pos0, 3, 2, &.{ tok1, tok2 }, 1, &draft_arr) catch break;
+                        st.model.mtp_pos = pos0 + 2;
+                        if (s_cfg.isGreedy()) {
+                            cur_draft = draft_arr[0];
+                        } else {
+                            cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                        }
+                        cur_gamma = 1;
+                    } else {
+                        pending_commit = .{ .pos0 = pos0, .S = 3, .keep = 2 };
+                        st.model.mtp_pos = pos0 + 1;
+                        st.model.saveMtpInToTail(1);
+                    }
+                } else {
+                    consec_acc = 0;
+                    st.model.mtp_pos = pos0;
+                    all_tokens.append(allocator, cur_tok) catch {};
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok1;
+
+                    if (!stopped and completion_tokens < max_tokens and st.model.pos + 4 < st.model.max_ctx) {
+                        var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                        st.model.mtpCommitAndDraft(pos0, 3, 1, &.{tok1}, 1, &draft_arr) catch break;
+                        st.model.mtp_pos = pos0 + 1;
+                        if (s_cfg.isGreedy()) {
+                            cur_draft = draft_arr[0];
+                        } else {
+                            cur_q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                            cur_draft = cur_q_dist.sample(&rng);
+                        }
+                        cur_gamma = 1;
+                    } else {
+                        pending_commit = .{ .pos0 = pos0, .S = 3, .keep = 1 };
+                        st.model.saveMtpInToTail(0);
+                    }
+                }
             }
         } else {
             // Plain S=1 decode
@@ -1151,7 +1497,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
     const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
-    const acc_pct = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
+    const acc_pct = if (mtp_drafted > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_drafted)) else 0.0;
 
     if (stream) {
         if (sw_ptr) |sw| {
@@ -1164,16 +1510,20 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         writeAll(fd, "data: [DONE]\n\n") catch {};
     }
 
-    // Flush final deferred MTP commit, save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
+    // Flush final deferred MTP commit (+ optional n-gram MTP KV observe), save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
     if (pending_commit) |pc| {
-        st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+        if (pc.obs_len > 0) {
+            st.model.mtpCommitAndObserve(pc.pos0, pc.S, pc.keep, pc.obs_toks[0..pc.obs_len]) catch {};
+        } else {
+            st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+        }
     }
     if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
         st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
     }
     _ = st.model.syncHotExperts();
 
-    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%, hot_vram={d:.1}%) | finish={s}\n", .{
+    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, spec={d:.1}% ng={d}/{d}, hot={d:.1}%) | finish={s}\n", .{
         st.req_counter,
         prompt_ids.len,
         cached_tokens,
@@ -1181,6 +1531,8 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         completion_tokens,
         gen_tok_s,
         acc_pct,
+        ngram_accepted,
+        ngram_hits,
         st.model.hotExpertHitRatePct(),
         finish_reason,
     });
@@ -1249,7 +1601,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     var tok = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
     errdefer tok.deinit();
 
-    var model = try qwen4.Qwen4Model.initOpts(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp);
+    var model = try qwen4.Qwen4Model.initOptsFull(allocator, &ctx, cfg.model_dir, cfg.max_ctx, cfg.use_mtp, cfg.kv_q8);
     errdefer model.deinit();
 
     var ane_lib: ?ane_ctx.AneLib = null;
@@ -1276,15 +1628,17 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         .ane_lib = ane_lib,
         .ane_bank = ane_bank,
         .prefix_cache = PrefixCache.init(allocator),
+        .lookup_idx = try prompt_lookup.PromptLookupIndex.init(allocator),
         .started_at = unixSec(),
     };
     defer state.deinit();
     state.model.startPleBackgroundWarmup();
 
     const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
-    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, kv={s}, mtp={}, dual_ane={}, gdn_z={})\n", .{
         load_s,
         cfg.max_ctx,
+        if (state.model.kv_q8) "Q8_0" else "BF16",
         state.model.mtp != null,
         state.ane_bank != null,
         if (state.ane_bank) |b| b.has_gdn_z else false,

@@ -2,23 +2,25 @@
 
 **Zero-dependency Zig 0.16 + Vulkan BDA (`VK_KHR_buffer_device_address`) + Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/SSE server built from scratch for Apple Silicon on Linux.**
 
-`nanovk` compiles into a single self-contained native binary with **64 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), concurrent Dual-ANE (`accel0` + `accel1`) prefill offload, and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, GPU top-K candidate compaction, and exact speculative rejection sampling) with zero Python runtime dependencies.
+`nanovk` compiles into a single self-contained native binary with **74 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) on Apple G13D (Mesa/Asahi Borealis), asymmetric concurrent Dual-ANE (`accel0` + `accel1`, 320 H13J handles) prefill offload, symmetric **Q8_0 KV cache** (`96K` context in `1.05 GiB`), and a native Zig OpenAI-compatible HTTP/SSE server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, prefix KV+GDN caching, GPU top-K candidate compaction, 1-submit fused speculative MTP verify+draft, O(1) hash-chained multi-length suffix prompt-lookup across the full 96K context, and exact rejection sampling) with zero Python runtime dependencies.
 
 ---
 
 ## Headline Benchmarks (Apple M1 Ultra `G13D C0`, 64 GB UMA, Omarchy Linux)
 
-All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP decode (`GEN == MTP`).
+All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP / hybrid suffix-lookup decode (`GEN == MTP`) in both BF16 KV and Q8_0 KV modes.
 
-| Model & Workload | `nanovk` v0.1.1 | Baseline Comparison | Speedup | Parity / Accuracy |
+| Model & Workload | `nanovk` v0.4.0 | Baseline Comparison | Speedup | Parity / Accuracy |
 |---|---:|---|---:|---|
-| **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Thinking, 512 tok) | **104.17 tok/s** (`9.60 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.73x** | 512/512 exact (`88.2%` accept) |
-| **Qwen4-35B-A3B** Built-in MTP (`gamma=1`, Direct Code, 512 tok) | **103.90 tok/s** (`9.62 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.72x** | 512/512 exact (`88.2%` accept) |
-| **Qwen4-35B-A3B** Live SSE Server (`temp=0.6`, 512 tok, `--max-ctx 32768`) | **102.95 tok/s** (`0.325 s` TTFT) | `v0.1.0` server (`67.9 tok/s`, `0.65 s` TTFT) | **1.52x** | Exact MTP rejection (`96.2%` accept) |
-| **Qwen4-35B-A3B** Plain `S=1` Decode (512 tok) | **79.60 tok/s** (`12.56 ms/tok`) | M2 initial Vulkan (`60.94 tok/s`) | **1.31x** | 16/16 `S=8`, 13/13 `commitSpec` |
-| **Qwen4-35B-A3B** Dual-ANE + GPU `S=512` Prefill | **857.7–862.0 tok/s** (`594–597 ms`) | GPU `S=16` (`192.8 tok/s`) | **4.47x** | `next_tok=271`, `cos=0.968` |
-| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`coopmat`) | **777.7 tok/s** (`658.3 ms`) | GPU `S=16` (`192.8 tok/s`) | **4.03x** | `next_tok=271`, `cos=0.971` |
-| **Qwen4-35B-A3B** Cold Load (Trunk + MTP, mmap PLE) | **5.6–6.2 s** (`20.04 GiB` heap) | `mlx-lm` (`~27 s`, `31.49 GiB`) | **~4.5x faster** | Zero-copy 128-shard PLE mmap |
+| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`/`0.6`, 96K Q8 KV) | **155.4 / 155.0 tok/s** (`6.44 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **8.55x** | `93.8%` spec accept (`ng=347/36`), lossless rejection |
+| **Qwen4-35B-A3B** Live SSE Long-Distance File Edit (`8,329` ctx, Q8 KV) | **125.96 tok/s** (`7.94 ms/tok`) | `v0.3.0` 4K window (missed) | **~1.20x** | `98.4%` spec accept (`ng=369/35`, ~7.8K tokens back) |
+| **Qwen4-35B-A3B** Live SSE Direct Code & Tool Calls (`temp=0.6`, 96K Q8 KV) | **109.2–109.8 tok/s** (`0.28 s` TTFT) | `v0.1.0` server (`66–72 tok/s`) | **1.55x–1.65x** | Exact `read_file` XML tool call |
+| **Qwen4-35B-A3B** CLI Hybrid MTP + Suffix Lookup (Code, 512 tok, Q8/BF16) | **104.1–111.8 tok/s** | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.73x–6.15x** | **512/512 exact** (`GEN == MTP` in Q8 & BF16) |
+| **Qwen4-35B-A3B** CLI DFlash2 Block-8 Drafter (`p_min=0.85, max_d=2`) | **87.75 tok/s** (`2.22 tok/rd`) | M4 initial DFlash2 (`68.49 tok/s`) | **1.28x** | `512/512` exact (`max_d=7`), `sel=0.093 ms/rd` |
+| **Qwen4-35B-A3B** Plain `S=1` Decode (512 tok) | **80.50 tok/s** (`12.02–12.53 ms` step) | M2 initial Vulkan (`60.94 tok/s`) | **1.32x** | 16/16 `S=8`, 13/13 `commitSpec` (BF16 & Q8 KV) |
+| **Qwen4-35B-A3B** Asymmetric Dual-ANE + GPU `S=512` Prefill | **1,004.2 tok/s** (`509.85 ms`) | GPU `S=16` (`192.8 tok/s`) / `v0.2.0` (`898.7`) | **5.21x / 1.12x** | `next_tok=271` (Q8 KV: `999.8 tok/s`, `next_tok=271`) |
+| **Qwen4-35B-A3B** Live 4K / 18K HTTP Prefill (`96K` Q8 KV + Dual-ANE) | **860.7 / 589.8 eff. tok/s** | `v0.2.0` 4K (`773.4 eff. tok/s`) | **1.11x** | Exact needle retrieval at `18,285` ctx (`35.5 GiB` RSS) |
+| **Qwen4-35B-A3B** Cold Load (`96K` Q8 KV + MTP + 320 ANE, mmap PLE) | **8.68 s** (`1.05 GiB` KV @ 96K) | `mlx-lm` (`~27 s`, `31.49 GiB`) | **~3.1x faster** | 3x context window vs 32K BF16 at same `35.5 GiB` RSS |
 | **Inkling-2-Mini** Markov MTP (`gamma=4`, 256 tok) | **112.09 tok/s** (`8.92 ms/tok`) | `omarchy-mlx` (`32.35 tok/s`) / `llama.cpp` (`13.58 tok/s`) | **3.46x / 8.25x** | 256/256 exact (`100%` accept) |
 | **Inkling-2-Mini** Plain `S=1` Decode (256 tok) | **40.79 tok/s** (`24.51 ms/tok`) | `llama.cpp` Vulkan (`13.58 tok/s`) | **3.00x** | 64/64 exact vs MLX (`cos=0.99996`) |
 | **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | **719.1 GB/s peak** (`709.0 GB/s` mean) | 800 GB/s M1 Ultra theoretical | **89.9% peak** | Exceeds M1 Ultra SLC |
@@ -27,7 +29,7 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 ## Performance Progression
 
-### Qwen4-35B-A3B Decode Throughput (512 tokens, tok/s)
+### Qwen4-35B-A3B Decode Throughput (tok/s)
 
 ![Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (Linux)](docs/images/qwen4_decode_throughput.svg)
 
@@ -35,17 +37,18 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 ![Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux)](docs/images/qwen4_prefill_throughput.svg)
 
-### Live OpenAI/SSE Server Benchmarks (`v0.1.0` vs `v0.1.1`, `--max-ctx 32768`)
+### Live OpenAI/SSE Server Benchmarks (`v0.1.0` -> `v0.3.0` -> `v0.4.0`, `--max-ctx 98304 --kv-q8`)
 
-In `v0.1.1`, adding GPU threshold candidate compaction (`qwen4_cand_compact.comp`, scanning 248K BF16 logits in ~0.025 ms on GPU instead of 3x248K on CPU per MTP round), lazy `resetCache()` (skipping 704 MiB of unused KV zeroing), short-prompt batched prefill up to 64 tokens, batched SSE pair flushing, and post-`[DONE]` prefix snapshots closed the gap between sampled live HTTP/SSE serving and peak CLI throughput:
+In `v0.4.0` (M10), adding **symmetric Q8_0 KV caching** (`1,072.5 MiB` for `98,304` tokens = 3x context at the same `35.5 GiB` RSS), **33-WG weight-sharing `S>=4` Hyper-Connections** (`S=8` down `50.37 -> 47.43 ms`, `S=16` down `88 -> 83.3 ms`), **zero-barrier vectorized `rmsnorm_gated`**, and an **O(1) hash-chained multi-length suffix prompt-lookup index** (`K=4..11` across the entire 96K context) jumped live file edits to **155.4 tok/s** and 8.3K long-distance edits to **126.0 tok/s**:
 
-| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` Server | `v0.1.1` Server | Notes |
-|---|---:|---:|---|
-| Direct code (`temp=0.6`, 512 tok, SSE) | 67.9 tok/s (`0.65 s` TTFT) | **102.95 tok/s** (`0.325 s` TTFT) | `96.2%` MTP accept, `5.30 s` total |
-| Direct code (`temp=0.0`, 512 tok, SSE) | ~88–92 tok/s (`0.65 s` TTFT) | **98.10 tok/s** (`0.303 s` TTFT) | `95.4%` MTP accept, `5.52 s` total |
-| Thinking ON (`temp=0.6`, math/logic, SSE) | 66.3 tok/s (`2.60 s`) | **111.61 tok/s** (`0.357 s` TTFT) | `97.2%` MTP accept, `1.00 s` total |
-| Tool call (`temp=0.6`, XML `read_file`) | 71.9 tok/s (`1.64 s`) | **109.45 tok/s** (`1.16 s` total) | `95.2%` MTP accept, structured `tool_calls` |
-| Multi-turn Prefix KV+GDN cache hit | — | **100.94 tok/s** (`0.265 s` TTFT) | `337/368` prompt tokens cached (2.7x faster TTFT) |
+| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` (`32K` BF16) | `v0.3.0` (`32K` BF16) | `v0.4.0` (`96K` Q8_0 KV) | Notes |
+|---|---:|---:|---:|---|
+| Direct code (`temp=0.6`, 384 tok, SSE) | 67.9 tok/s (`0.65 s`) | 106.73 tok/s (`0.287 s`) | **109.81 tok/s** (`0.282 s` TTFT) | `109.52 tok/s` client SSE |
+| Direct code (`temp=0.0`, 384 tok, SSE) | ~88–92 tok/s (`0.65 s`) | 102.96 tok/s (`0.292 s`) | **102.93 tok/s** (`0.289 s` TTFT) | `102.56 tok/s` client SSE |
+| Tool call (`temp=0.6`, `prompt=175`, SSE) | 71.9 tok/s (`1.64 s`) | 107.61 tok/s | **109.19 tok/s** | Exact `read_file` `{"path":"/etc/hostname"}` |
+| File edit (`temp=0.0` / `0.6`, 420 tok, SSE) | — | 118.17 / 117.69 tok/s | **155.38 / 154.96 tok/s** | **+31.5%** over `v0.3.0` (`ng=347/36`, `93.8%` accept) |
+| Long-distance file edit (`prompt=8,329`, SSE) | — | — (missed 4K cap) | **125.96 tok/s** (`746.0 pf/s`) | Full-context suffix lookup (~7.8K back, `98.4%` accept) |
+| Long context (`prompt=18,285`, 96K Q8 KV) | — | — | **589.8 eff. tok/s** (`31.0 s` TTFT) | Exact retrieval across 18.3K tokens (`35.5 GiB` RSS) |
 
 ---
 
@@ -55,12 +58,12 @@ In `v0.1.1`, adding GPU threshold candidate compaction (`qwen4_cand_compact.comp
 flowchart LR
     Client["OpenAI / OpenCode / Pi Client"] -->|"HTTP/1.1 + SSE"| Server["server.zig\nAll-Zig HTTP + SSE + Prefix KV/GDN Cache"]
     Server --> Tok["tokenizer.zig + chat_template.zig\n248K Tiktoken BPE + ChatML + XML Tools"]
-    Server --> Samp["sampler.zig\nTop-K / Top-P / Min-P + Exact Rejection Sampling"]
-    Tok --> Engine["models/qwen4.zig & inkling2.zig\nPure-BDA Graph + O(1) Ping-Pong GDN MTP"]
-    Samp --> Engine
+    Server --> Lookup["prompt_lookup.zig + sampler.zig\nO(1) 96K Multi-Length Suffix Lookup + Exact Rejection"]
+    Tok --> Engine["models/qwen4.zig & inkling2.zig\nPure-BDA Graph + O(1) Ping-Pong GDN + 96K Q8_0 KV"]
+    Lookup --> Engine
 
-    Engine -->|"VK_KHR_buffer_device_address\nZero Descriptor Sets"| GPU["Apple G13D 64-Core GPU\n64 Embedded GLSL 460 + coopmat Shaders"]
-    Engine -->|"submitAsync() + Persistent Session\n220 Live H13J .anec Handles"| ANE["Dual Apple Neural Engines\n/dev/accel/accel0 + accel1 (libane.so)"]
+    Engine -->|"VK_KHR_buffer_device_address\nZero Descriptor Sets"| GPU["Apple G13D 64-Core GPU\n74 Embedded GLSL 460 + coopmat Shaders"]
+    Engine -->|"submitAsync() + Persistent Session\n320 Live H13J .anec Handles (5 Banks)"| ANE["Dual Apple Neural Engines\n/dev/accel/accel0 + accel1 (libane.so)"]
     Engine -->|"Zero-Copy mmap + MADV_HUGEPAGE\nBackground MADV_POPULATE_READ"| PLE["51B-Param Per-Layer Embeddings\n128 Shards (No GPU Heap Copy)"]
 
     GPU --- UMA[("64 GB Unified Memory\n512 MiB BDA Slabs · 719 GB/s")]
@@ -68,9 +71,9 @@ flowchart LR
     PLE --- UMA
 ```
 
-### O(1) Zero-Cost Ping-Pong GDN Speculative Commit (M7)
+### 1-Submit Fused MTP Verify+Draft & O(1) Multi-Length Suffix Lookup (M8–M10)
 
-Instead of snapshotting 60 MiB–1 GiB of GatedDeltaNet recurrent states every speculative round or re-running 30 `gdn_delta` dispatches on every accepted draft, `nanovk` allocates a double-buffered GDN state slab (`2 x 60 MiB`). During `S=2` verification, `qwen4_gdn_delta.comp` reads the active state half and writes the post-`S` state into the alternate half:
+Instead of snapshotting 60 MiB of GatedDeltaNet recurrent states every speculative round or issuing two back-to-back Vulkan submits (`verify` then `draft`) on every accepted round, `nanovk` combines a double-buffered GDN state slab (`2 x 60 MiB`) with **single-submit speculative verify+draft (`stepVerifyAndDraft()`)** and **last-token-only (`S=1`) MTP layer execution**. Outside `<think>` blocks, `PromptLookupIndex` maintains a 4-gram hash chain over the entire 96K context (`< 2 us` per step), extends matches backwards up to 32 tokens to choose the **longest suffix match**, and dynamically drafts `K=4..11` tokens verified in one `stepBatch(S=K+1)` call with exact lossless rejection sampling (`sampleExcluding()`):
 
 ```mermaid
 sequenceDiagram
@@ -78,16 +81,19 @@ sequenceDiagram
     participant GPU as Apple G13D GPU
     participant GDN as GDN Ping-Pong State (A / B)
 
-    CPU->>GPU: Submit 1: Verify [anchor, draft] (S=2, ~16.17 ms)
-    GPU->>GDN: Read active half A -> compute t=0, t=1 in registers
-    GPU->>GDN: Write post-S state to alt half B (half A untouched)
-    GPU-->>CPU: Verified tokens [v0, v1]
-
-    alt Draft accepted (v0 == draft, ~88.2% of rounds)
-        CPU->>GDN: Flip 1 bit (active = B) — 0.000 ms, 0 GPU dispatches!
-        CPU->>GPU: Submit 2: MTP Draft step (S=2 -> next draft, ~1.85 ms)
-    else Draft rejected (~11.8% of rounds)
-        CPU->>GPU: Submit 2: MTP Draft (S=1) + fallback commitSpec(A -> A, keep=1)
+    alt Outside reasoning & longest-suffix match found across 96K history (K=4..11)
+        CPU->>GPU: Single Submit: Verify [anchor, d1..dK] (S=K+1, fast 33-WG HC) + Exact Rejection
+        CPU->>GPU: 1x mtpCommitAndDraft (last-token-only MTP tail) -> next_draft
+    else Default 1-Submit Fused MTP (gamma=1)
+        CPU->>GPU: Single Submit: Verify [anchor, draft] (S=2) + Speculative MTP Draft (~17.50 ms)
+        GPU->>GDN: Read active half A -> compute t=0, t=1 -> write post-S state to alt half B
+        GPU->>GPU: LM Head + Argmax/Compact + GPU prep [draft, v1] -> S=1 MTP Draft Tail (slot 4)
+        GPU-->>CPU: Verified tokens [v0, v1] + pre-computed next_draft
+        alt Draft accepted & sampled tok2 == v1 (~88-99% of rounds)
+            CPU->>GDN: Flip 1 bit (active = B) & adopt next_draft — 0.000 ms, 0 extra submits!
+        else Rejected or temp>0 diverged tok2
+            CPU->>GPU: Fallback Submit: commitSpec(A -> A, keep=1) / exact MTP draft
+        end
     end
 ```
 
@@ -95,30 +101,30 @@ sequenceDiagram
 
 ## Detailed Kernel Breakdown
 
-### Qwen4-35B-A3B Decode Latency Breakdown (`qwen4-batch-test`, 40 layers)
+### Qwen4-35B-A3B Decode Latency Breakdown (`qwen4-batch-test`, 40 layers, `v0.4.0` Q8_0 KV)
 
-| Component | `S=1` Decode | `S=2` MTP Verify | `S=8` Batched | Key Shaders & Optimization |
-|---|---:|---:|---:|---|
-| `81x` Hyper-Connections | 3.71 ms | **3.66 ms** | 10.50 ms | `qwen4_hc_norm_down` (128-bit `Uvec4BufRO` + XOR-swizzled 16 KB `s_norm`), `qwen4_hc_up_s2` |
-| `30x` GatedDeltaNet | 3.39 ms | **4.31 ms** | 13.72 ms | `qmm_affine8_s2` (128-bit 4-at-a-time), `qwen4_gdn_conv` (mode=2), `qwen4_gdn_delta` (`Vec4BufRW` 128-bit state) |
-| `10x` FullAttention | 1.09 ms | **1.38 ms** | 3.59 ms | `qmm_affine8_s2`, fused `qwen4_attn_qk_rope`, Split-K `qwen4_attn_sdpa` + fused `o_proj` HC inject |
-| `40x` MoE + Shared Expert | 3.76 ms | **5.58 ms** | 16.54 ms | `qwen4_moe_router` (S-pair + 1-sg top-8), `qwen4_sh_gate_up_s2`, `qwen4_moe_gate_up`, `qwen4_moe_down_fused` |
-| `1x` 6-bit LM Head (`248,320 x 2048`) | **1.13–1.20 ms** | **1.59–1.71 ms** | 4.37 ms | Pure `S=1` 6 KB coalesced `qmm_affine6_s12`; 0-smem max-occupancy `qmm_affine6` on `S>=2` |
-| `1x` Argmax | 0.29 ms | 0.20–0.30 ms | 0.33 ms | 2-stage 64-WG `uvec4` `qwen4_argmax_fast` (~0.04 ms in-batch) |
-| **Full 40-Layer Total (incl. commit)** | **12.20 ms** | **15.90 ms** (`7.95 ms/tok`) | **51.72 ms** (`6.46 ms/tok`) | `750` dispatches / `518` barriers per step |
-
-### Qwen4-35B-A3B `S=512` Prefill Component Breakdown (GPU-only vs Dual-ANE)
-
-| Component (`S=512`, 40 layers) | M3b Baseline | M3c Tiled | M5 `coopmat` | M7 Final | Notes |
+| Component | `S=1` Decode | `S=2` MTP Verify | `S=3` MTP Verify | `S=8` Batched | Key Shaders & Optimization |
 |---|---:|---:|---:|---:|---|
-| `80x` HC (`norm + down + inj + up`) | ~320 ms | ~170 ms | 85.1 ms | **84.46 ms** | Split-K (`sk=8`) `qmm_affine8_gemm` + `qwen4_hc_up_gemm` |
-| `30x` GDN (`qkv + z + conv + delta + out`) | ~550 ms | ~310 ms | 210.0 ms | **206.90 ms** | `30x in_proj_z` (`42.02 ms`) offloaded to Dual-ANE in overlap mode |
-| `10x` FullAttention | 142.30 ms | 78.57 ms | 61.5 ms | **59.48 ms** | Causal tiled FlashAttention-2 `coopmat` (`qwen4_attn_flash`) |
-| `40x` MoE Router | — | — | 17.5 ms | **11.02 ms** | `qwen4_moe_router_gemm` (`coopmat` BF16->FP16) |
-| `40x` Routed MoE (`grp + gate_up + down`) | 806.68 ms | 444.53 ms | 292.5 ms | **214.81 ms** | Direct-register `frag_rc` Q4 `BK=64` + `vkCmdDispatchIndirect` |
-| `40x` Shared Expert | — | — | 28.0 ms | **26.55 ms** | Offloaded to Dual-ANE concurrently with Routed MoE |
-| **Total GPU-only `S=512`** | 2151.64 ms (238 tok/s) | 1078.13 ms (475 tok/s) | 738.86 ms (693 tok/s) | **658.34 ms (777.7 tok/s)** | Single Vulkan submit, `cos=0.971` vs `S=16` |
-| **Total GPU + Dual-ANE `S=512`** | 1828.31 ms (280 tok/s) | 1003.69 ms (510 tok/s) | 691.11 ms (741 tok/s) | **594–597 ms (857.7–862.0 tok/s)** | Persistent 1-thread `Session`, 220 H13J handles |
+| `81x` Hyper-Connections | 3.38 ms | **3.56 ms** | **4.96 ms** | **7.55 ms** | `qwen4_hc_norm_down` (`S=1,2`), 33-WG `qwen4_hc_norm_down_s2` (`S>=4` even: **-2.6 ms** on `S=8`!), `qwen4_hc_up_s2`/`s3` |
+| `30x` GatedDeltaNet | 3.37 ms | **4.26 ms** | **5.52 ms** | 13.38 ms | `qmm_affine8_s2`/`s3`, `qwen4_gdn_conv`, 32-lane `qwen4_gdn_delta`, zero-barrier `uvec2` `qwen4_rmsnorm_gated` |
+| `10x` FullAttention | 1.10 / 1.67 ms | **1.33 / 1.61 ms** | **1.62 / 1.67 ms** | 3.56 / 3.64 ms | BF16 / Q8_0 (`qwen4_attn_qk_rope_q8`, vectorized `uvec2` `qwen4_attn_sdpa_q8`) |
+| `40x` MoE + Shared Expert | 3.78 ms | **5.48 ms** | **7.14 ms** | 16.57 ms | `qwen4_moe_router` (`S=2`/`S=3` weight-sharing + 1-sg top-8), `qwen4_sh_gate_up_s2`/`s3`, `qwen4_moe_down_fused` |
+| `1x` 6-bit LM Head (`248,320 x 2048`) | **1.18 ms** | **1.66 ms** | **2.15 ms** | 4.18 ms | Pure `S=1` 6 KB `qmm_affine6_s12`; dedicated low-register `qmm_affine6_s2` & `qmm_affine6_s3` |
+| `1x` Argmax | 0.29 ms | 0.29 ms | 0.29 ms | 0.27 ms | 2-stage 64-WG `uvec4` `qwen4_argmax_fast` (~0.04 ms in-batch) |
+| **Full 40-Layer Total (incl. commit)** | **12.02–12.81 ms** | **15.73 ms** (`7.86 ms/tok`) | **21.00–21.29 ms** (`7.00 ms/tok`) | **47.43 ms** (`5.93 ms/tok`) | **`S=16`: `83.31 ms` (`5.21 ms/tok`)** |
+
+### Qwen4-35B-A3B `S=512` Prefill Component Breakdown (GPU-only vs Asymmetric Dual-ANE)
+
+| Component (`S=512`, 40 layers) | M3b Baseline | M5 `coopmat` | M8 (`v0.2.0`) | M9/M10 (`v0.4.0`) | Notes |
+|---|---:|---:|---:|---:|---|
+| `80x` HC (`norm + down + inj + up`) | ~320 ms | 85.1 ms | 82.43 ms | **82.59 ms** | Native FP16 dequant `qmm_affine8_gemm` + `sW`-staged `qwen4_hc_up_gemm`; `mlp_hc[0..255]` overlapped with Dual-ANE `gdn_out` |
+| `30x` GDN (`qkv + z + conv + delta + out`) | ~550 ms | 210.0 ms | 201.06 ms | **200.60 ms** | Dual-ANE `gdn_z` + `gdn_out` + asymmetric `accel1` `gdn_qkv[384..511]` concurrently with GPU |
+| `10x` FullAttention | 142.30 ms | 61.5 ms | 59.71 ms | **57.05 / 58.39 ms** | Zero-spill Q-resident FlashAttention-2 (BF16 / Q8_0 `qwen4_attn_flash_q8`) + `accel1` `attn_q[384..511]` |
+| `40x` MoE Router | — | 17.5 ms | 11.21 ms | **11.34 ms** | `qwen4_moe_router_gemm` (`coopmat` BF16->FP16) |
+| `40x` Routed MoE (`grp + gate_up + down`) | 806.68 ms | 292.5 ms | 200.34 ms | **173.67 ms** | Double-buffered power-of-2 `sX[2][64*16]` halving barriers (`116.39 + 57.28 ms`, **-26.7 ms**) |
+| `40x` Shared Expert | — | 28.0 ms | 26.74 ms | **26.80 ms** | Offloaded to Dual-ANE concurrently with Routed MoE |
+| **Total GPU-only `S=512`** | 2151.64 ms (238 tok/s) | 738.86 ms (693 tok/s) | 608.54 ms (841.4 tok/s) | **594.80 ms (860.8 tok/s)** | Q8_0 KV: `595.66 ms` (`859.6 tok/s`), `next_tok=271` |
+| **Total GPU + Dual-ANE `S=512`** | 1828.31 ms (280 tok/s) | 691.11 ms (741 tok/s) | 569.71 ms (898.7 tok/s) | **509.85 ms (1,004.2 tok/s)** | Q8_0 KV: `512.11 ms` (`999.8 tok/s`), 320 H13J handles |
 
 ### Dual-ANE (`accel0` + `accel1`) Concurrent GPU Flood Contention Matrix
 
@@ -136,11 +142,11 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 ## Key Apple Silicon / AGX Engineering Insights
 
 1. **Zero-Descriptor Pure-BDA Architecture:** Passing 64-bit GPU pointers directly in push constants (`VK_KHR_buffer_device_address`) removes Vulkan's 2 GiB `maxStorageBufferRange` limit, eliminates descriptor set management, and lets all weights live in ~46 contiguous 512 MiB UMA slabs with 256-byte alignment.
-2. **Static Register Allocation on Apple G13D (AGX):** AGX allocates registers statically for the heaviest branch in a shader. Folding multi-token `S=2..8` branches into an `S=1` kernel inflates register pressure and cuts occupancy even when `S=1` runs. Splitting hot decode kernels into lean single-purpose pipelines (`qmm_affine8`, `qmm_affine8_s2`, `qmm_affine8_s8`, `qmm_affine6_s12`, `qwen4_hc_up_s2`, `qwen4_sh_gate_up_s2`) delivered major gains on both `S=1` and `S=2`.
-3. **128-bit Vectorization Without Register Spills:** Upgrading affine8 weights to `Uvec4BufRO` (16 uint8s per load, halving weight and scale/bias loads) paired with 4-at-a-time unpacking on `S=2`, plus `Vec4BufRW` 128-bit loads/stores for the 60 MiB GDN recurrent state, boosted bandwidth utilization while keeping bit-exact FP32 reduction order across `S=1`, `S=2`, and `S=8`.
-4. **Hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32`) + Direct-Register Q4:** Storing both GEMM operands in dual-`RowMajor` (`W @ X^T`) triggers Borealis's `VEC2 i16,xy` fragment load fast path. Unpacking Q4 MoE weights directly into cooperative-matrix registers (`frag_rc`, `BK=64`) eliminated shared-memory weight staging (4.6 KB smem -> 6 WGs/core) and cut `40x` MoE prefill by `-74 ms`.
-5. **100% DRM-Safe Dual-ANE Overlap:** Rather than spinning inside GPU compute shaders (which can trip the Asahi DRM scheduler watchdog if an ANE die throttles), `qwen4_ane.zig` uses async Vulkan submits (`submitAsync` / `wait`) paired with a persistent 1-thread `AneSharedExpertBank.Session` driving `accel0` and `accel1` in lockstep across token halves `0..255` and `256..511`.
-6. **Zero-Copy mmap PLE + Non-Blocking Warmup:** Qwen4's 51B-parameter Per-Layer Embeddings stay zero-copy `mmap`'d across 128 safetensors shards (`MADV_HUGEPAGE`), cutting GPU heap usage from `31.49 GiB` to `20.04 GiB`. A background `MADV_POPULATE_READ` thread warms pages after instant startup (`~5.6 s`), flipping an atomic `warmed` flag that bypasses per-token `madvise` syscalls during steady-state serving.
+2. **Static Register & Shared-Memory Occupancy Thresholds on Apple G13D (AGX):** AGX allocates registers statically for the heaviest branch in a shader and drops occupancy across 8 KB / 16 KB shared-memory boundaries. Routing `S=1,2` to 65-WG `16 KB` `hc_norm_down` (all 64 cores active at `3 WGs/core`) and `S>=4` even to 33-WG `256`-thread weight-sharing `hc_norm_down_s2` cut `S=8` from `50.37 -> 47.43 ms` and `S=16` from `88 -> 83.3 ms`.
+3. **Zero-Multiply Symmetric Q8_0 KV Cache:** Quantizing K and V per `(head, pos)` to signed `int8[-127, 127]` (`256 B/pos`) + `f32` scale (`4 B/pos`) halves KV memory (`1.05 GiB` at `96K` ctx across all 11 FullAttention + MTP layers). In `qwen4_attn_sdpa_q8.comp`, `uvec2` (8 int8/lane) loads with hardware `bitfieldExtract` multiply by `k_scale` ONCE after `subgroupAdd` and fold `v_scale` into `beta` — zero per-element dequant multiplies.
+4. **O(1) Full-Context Suffix Lookup vs 5-Layer DFlash2 on 256-Expert MoE:** On Qwen4-35B-A3B, verifying `S=3..8` activates ~2.5x–6x as many routed experts as `S=1`. Benchmarking our upgraded 5-layer DFlash2 drafter (`87.75 tok/s` at `2.22 tok/rd`, `6.08 ms/rd` draft) proved that **1-submit fused MTP `gamma=1`** (`106–110 tok/s`) paired with **O(1) full-context multi-length suffix lookup** (`0.00 ms` draft, `K=4..11`, **126–155.4 tok/s** on edits) decisively wins on 256-expert MoE models.
+5. **Asymmetric Dual-ANE Scheduling:** Chaining `accel1` (`gdn_z[256..511]` + `gdn_qkv[384..511]`, `attn_q[384..511]`) while `accel0` runs `gdn_z[0..255]` and overlapping GPU `mlp_hc[0..255]` behind Dual-ANE `gdn_out[256..511]` balances both dies (`118 ms` vs `107 ms`) and crosses **1,004.2 tok/s** on `S=512` prefill.
+6. **Zero-Copy mmap PLE + Non-Blocking Warmup:** Qwen4's 51B-parameter Per-Layer Embeddings stay zero-copy `mmap`'d across 128 safetensors shards (`MADV_HUGEPAGE`), cutting GPU heap usage from `31.49 GiB` to `20.04 GiB`.
 
 ---
 
@@ -148,9 +154,10 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 
 - **Qwen4-35B-A3B (`qwen4-35b-a3b-oq4e-mtp`):**
   - 40 layers: 30x GatedDeltaNet + 10x FullAttention, 256 routed experts (top-8, affine4 `g=64`), shared expert (affine8 `g=128`), 81x Hyper-Connections (affine8 `g=64`), 6-bit affine `lm_head [248320, 2048]`, Layer-1 51B-parameter Per-Layer Embeddings.
-  - Built-in 1-layer FullAttention+MoE MTP speculative decoding (`gamma=1` and `gamma=2`, greedy & exact Leviathan/Chen rejection sampling).
-  - Optional DFlash2 parallel block-8 drafter (`qwen4_dflash2.zig`) with adaptive `p_min` confidence truncation (**512/512 exact parity**).
-  - Optional Dual-ANE prefill offload (`--anec-dir`) for all 40 Shared Expert layers + 30 GDN `in_proj_z` projections.
+  - Symmetric **Q8_0 KV cache** (`--kv-q8` / `NANOVK_KV_Q8=1`) enabling `64K–96K+` context windows in 64 GB UMA (`1.05 GiB` at `98,304` ctx).
+  - Built-in 1-layer FullAttention+MoE MTP speculative decoding (`gamma=1` 1-submit fused, `gamma=2`, and O(1) full-context multi-length suffix prompt-lookup `K=4..11`, with greedy & exact Leviathan/Chen rejection sampling).
+  - Optional DFlash2 parallel block-8 drafter (`qwen4_dflash2.zig`) with parallel 5-layer K/V injection, codebook prefetch, and adaptive `p_min` truncation (**87.75 tok/s**, **512/512 exact parity**).
+  - Optional Asymmetric Dual-ANE prefill offload (`--anec-dir`) across 5 projection banks (`SE`, `gdn_z`, `gdn_out`, `gdn_qkv`, `attn_q` — 320 H13J handles, opt-out via `NANOVK_ANE_NO_EXTRA=1`).
 - **Inkling-2-Mini (`inkling-2-mini-mlx-4bit`):**
   - 24 physical layers (3x looped 12-layer core = 48 visits/token), 128 routed experts top-8 (NVFP4 layers 0–22 + MXFP8 layer 23), sliding + full relative attention with sinks, depth attention residuals, message gates, static + dynamic short convolutions, and 8-token Markov MTP head.
 - **Native OpenAI/SSE Server (`nanovk serve`):**
@@ -169,23 +176,24 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 ├── scripts/
 │   ├── compile_qwen4_ane_se.py      # Compile 40x Shared Expert H13 .anec kernels
 │   ├── compile_qwen4_ane_gdn_z.py   # Compile 30x GDN in_proj_z H13 .anec kernels
-│   └── compile_qwen4_ane_m7.py      # Compile experimental S=128 sibling ANE banks
+│   └── compile_qwen4_ane_m7.py      # Compile sibling gdn_out / gdn_qkv / attn_q ANE banks
 ├── src/
 │   ├── main.zig                 # CLI dispatcher (serve, qwen4-*, inkling-*, ane-*, tok-test, membw)
 │   ├── server.zig               # Pure-Zig POSIX HTTP/1.1 + SSE OpenAI server + Prefix KV/GDN cache
+│   ├── prompt_lookup.zig        # O(1) hash-chained multi-length suffix prompt-lookup index (96K+ ctx)
 │   ├── tokenizer.zig            # Native Qwen4 248K Tiktoken BPE + streaming UTF-8 decoder
 │   ├── unicode_tables.zig       # Compact Unicode category tables for BPE pre-tokenization
 │   ├── chat_template.zig        # Exact Qwen4 ChatML encoder + thinking/XML tool-call stream parser
-│   ├── sampler.zig              # Single-pass BF16 top-K/top-P/min-P + exact MTP rejection sampling
+│   ├── sampler.zig              # Single-pass BF16 top-K/top-P/min-P + exact MTP & suffix rejection sampling
 │   ├── safetensors.zig          # Zero-copy mmap safetensors reader
 │   ├── weights.zig              # Chunked 512 MiB UMA slab allocator (256-byte BDA aligned)
 │   ├── backend/
 │   │   ├── vk_ctx.zig           # Vulkan 1.3 BDA + coopmat + indirect dispatch context
 │   │   ├── ane_ctx.zig          # Dynamic libane.so Dual-ANE wrapper + hardware telemetry
-│   │   └── shaders/             # 64 GLSL 460 compute shaders + common_bda.glsl
+│   │   └── shaders/             # 74 GLSL 460 compute shaders + common_bda.glsl
 │   └── models/
-│       ├── qwen4.zig            # Qwen4-35B-A3B trunk + built-in MTP + Dual-ANE S=512 prefill
-│       ├── qwen4_ane.zig        # Dual-ANE Shared Expert + GDN-Z bank & persistent Session
+│       ├── qwen4.zig            # Qwen4-35B-A3B trunk + built-in MTP + Q8_0 KV + Dual-ANE S=512 prefill
+│       ├── qwen4_ane.zig        # Dual-ANE 5-bank (320-handle) loader & persistent Session
 │       ├── qwen4_dflash2.zig    # DFlash2 parallel block-8 drafter
 │       └── inkling2.zig         # Inkling-2-Mini trunk + 8-token Markov MTP
 └── tests/
@@ -212,7 +220,7 @@ Measured with both H13J ANEs running FP16 `.anec` kernels while all 64 G13D GPU 
 zig build -Doptimize=ReleaseFast
 ```
 
-All 64 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/nanovk`.
+All 74 GLSL compute shaders are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/nanovk`.
 
 ---
 
@@ -228,13 +236,14 @@ export AGX_SMART_WAITS=1
 export ANE_LIBANE=/path/to/libane.so
 ```
 
-### Run the OpenAI-Compatible Server
+### Run the OpenAI-Compatible Server (`96K` Q8_0 KV Cache)
 
 ```bash
 ./zig-out/bin/nanovk serve /path/to/qwen4-35b-a3b-oq4e-mtp \
   --host 127.0.0.1 \
   --port 8098 \
-  --max-ctx 32768 \
+  --max-ctx 98304 \
+  --kv-q8 \
   --temp 0.6 \
   --max-tokens 8192 \
   --anec-dir /path/to/se_prefill_s256
@@ -255,11 +264,12 @@ curl -sN http://127.0.0.1:8098/v1/chat/completions \
   }'
 ```
 
-### Compile Dual-ANE Prefill Kernels (Optional, ~0.5 s)
+### Compile Dual-ANE Prefill Kernels (Optional, ~1 s)
 
 ```bash
 python3 scripts/compile_qwen4_ane_se.py /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
 python3 scripts/compile_qwen4_ane_gdn_z.py /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
+python3 scripts/compile_qwen4_ane_m7.py /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
 ```
 
 ### Benchmarks & Verification Commands
@@ -270,18 +280,20 @@ python3 scripts/compile_qwen4_ane_gdn_z.py /path/to/qwen4-35b-a3b-oq4e-mtp /path
 ./zig-out/bin/nanovk membw 512 20
 ./zig-out/bin/nanovk ane-info
 
-# Tokenizer & ChatML/XML self-tests (9/9 + 3/3)
+# Unit tests + Tokenizer & ChatML/XML self-tests
+zig build test
 ./zig-out/bin/nanovk tok-test /path/to/qwen4-35b-a3b-oq4e-mtp
 
-# Qwen4 batched parity (16/16 S=8, 13/13 commitSpec) & per-component kernel timings
+# Qwen4 batched parity (16/16 S=8, 13/13 commitSpec) & per-component timings (add NANOVK_KV_Q8=1 for Q8 KV)
 ./zig-out/bin/nanovk qwen4-batch-test /path/to/qwen4-35b-a3b-oq4e-mtp
 
 # Qwen4 512-token GPU-only vs Dual-ANE prefill benchmark
 ./zig-out/bin/nanovk qwen4-prefill-bench /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/se_prefill_s256
 
-# Qwen4 512-token plain vs built-in MTP benchmark (NANOVK_WAIT_PLE=1 matches warm server state)
+# Qwen4 512-token plain vs built-in MTP / hybrid suffix lookup / DFlash2 benchmarks
 NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-gen /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512
-NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-mtp /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512 1
+NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-mtp /path/to/qwen4-35b-a3b-oq4e-mtp "<token_ids_csv>" 512 0
+NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-dflash2 /path/to/qwen4-35b-a3b-oq4e-mtp /path/to/qwen4-35b-a3b-dflash2 "<token_ids_csv>" 512 0.85 2
 
 # Inkling-2-Mini plain vs 8-token Markov MTP
 ./zig-out/bin/nanovk inkling-gen /path/to/inkling-2-mini-mlx-4bit "<token_ids_csv>" 256
@@ -302,7 +314,10 @@ NANOVK_WAIT_PLE=1 ./zig-out/bin/nanovk qwen4-mtp /path/to/qwen4-35b-a3b-oq4e-mtp
 | **M5** | `6a67f64` | Decode super-fusion (77.70 tok/s MTP) + hardware `VK_KHR_cooperative_matrix` + Dual-ANE SE+GDN-Z (740.8 tok/s) |
 | **M6** | `3ff0ac7` | All-Zig OpenAI/SSE server (`nanovk serve`), `frag_rc` Q4 `BK=64` MoE, 83.66 tok/s MTP & 834.7 tok/s prefill |
 | **M7 (`v0.1.0`)** | `b7badac` | **104.17 tok/s** MTP (**79.60 tok/s** plain `S=1`), O(1) ping-pong GDN commit, 128-bit kernels, FlashAttn-2 & indirect MoE (**862.0 tok/s** prefill) |
-| **`v0.1.1`** | latest | GPU candidate compaction (`qwen4_cand_compact.comp`), lazy `resetCache()`, batched SSE + post-`[DONE]` snapshots -> **102.95 tok/s** live `temp=0.6` SSE (`0.325 s` TTFT) |
+| **`v0.1.1`** | `d192ccd` | Renamed to `nanovk`; GPU candidate compaction (`qwen4_cand_compact.comp`), lazy `resetCache()`, batched SSE -> **102.95 tok/s** live `temp=0.6` SSE (`0.325 s` TTFT) |
+| **M8 (`v0.2.0`)** | `1dc2d6f` | 1-submit fused MTP verify+draft (**112.91 tok/s** CLI, **108.8–112.4 tok/s** SSE), lean `S=3`, single-submit MTP chunk catchup, **898.7 tok/s** Dual-ANE prefill |
+| **M9 (`v0.3.0`)** | `f178941` | **1,004.2 tok/s** Asymmetric Dual-ANE prefill (320 handles, double-buffered Q4 MoE + zero-spill FlashAttn-2), **860.7 eff. tok/s** live 4K HTTP, **118.2 tok/s** live hybrid 6-gram + MTP SSE |
+| **M10 (`v0.4.0`)** | latest | **96K Q8_0 KV cache** (`1.05 GiB`, 512/512 exact), **O(1) multi-length suffix lookup** (`K=4..11`, **155.4 tok/s** file edits, **126.0 tok/s** at 8.3K ctx), 33-WG `S>=4` HC (`S=8: 47.43 ms`), upgraded DFlash2 (**87.75 tok/s**) |
 
 ---
 

@@ -15,14 +15,15 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Params {
     uint64_t q_addr;         // bf16 [S, 16, 256]
     uint64_t qg_addr;        // bf16 [S, 16, 512] (gate at +256 inside each 512-el head)
-    uint64_t k_cache_addr;   // bf16 [2, max_ctx, 256]
-    uint64_t v_cache_addr;   // bf16 [2, max_ctx, 256]
+    uint64_t k_cache_addr;   // bf16 or i8 [2, max_ctx, 256]
+    uint64_t v_cache_addr;   // bf16 or i8 [2, max_ctx, 256]
+    uint64_t k_scale_addr;   // f32 [2, max_ctx] when Q8_0, or 0 when BF16!
+    uint64_t v_scale_addr;   // f32 [2, max_ctx] when Q8_0, or 0 when BF16!
     uint64_t out_addr;       // bf16 [S, 16, 256]
     uint pos0;               // starting KV position of query token 0
-    uint kv_stride;          // max_ctx * 256
+    uint max_ctx;            // max_ctx (kv_stride = max_ctx * 256)
     float scale;             // 0.0625 (1/sqrt(256))
     uint S;                  // number of query tokens
-    uint kv_q8;              // 0 = bf16, 1 = int8 + f32 scales at +2*kv_stride
 } p;
 
 const uint SQ_STRIDE = 72u;    // 64 + 8 (16B-aligned!)
@@ -69,16 +70,17 @@ void main() {
     uint q_last = min(q_base + 31u, p.S - 1u);
     uint max_pos = p.pos0 + q_last;
 
+    bool is_q8 = (p.k_scale_addr != 0ul);
     Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
     Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
     Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
     Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
-    F32BufRO ks_buf = F32BufRO(p.k_cache_addr + 2ul * uint64_t(p.kv_stride));
-    F32BufRO vs_buf = F32BufRO(p.v_cache_addr + 2ul * uint64_t(p.kv_stride));
-    uint s_base = kv_h * (p.kv_stride >> 8u);
-    uint kv_base_v4 = (kv_h * p.kv_stride) >> 3u;
-    uint kv_q8_base_v4 = (kv_h * p.kv_stride) >> 4u;
-    uint kv_q8_base_v2 = (kv_h * p.kv_stride) >> 3u;
+    F32BufRO ks_buf = F32BufRO(p.k_scale_addr);
+    F32BufRO vs_buf = F32BufRO(p.v_scale_addr);
+    uint s_base = kv_h * p.max_ctx;
+    uint kv_base_v4 = s_base * 32u;
+    uint kv_q8_base_v4 = s_base * 16u;
+    uint kv_q8_base_v2 = s_base * 32u;
 
     uint l_row = tid >> 2u;
     uint l_c = tid & 3u;
@@ -146,7 +148,7 @@ void main() {
             uint k_off0 = l_c * 8u;
             uint k_off1 = k_off0 + 32u;
             if (valid_k) {
-                if (p.kv_q8 != 0u) {
+                if (is_q8) {
                     uvec4 kq = k_v4.v[k_q8_row_v4 + (d0 >> 1u) + l_c];
                     uint ko = l_c * 16u;
                     sBuf[SK_OFF + (ko +  0u) * SK_STRIDE + l_row] = float16_t(bitfieldExtract(int(kq.x),  0, 8));
@@ -217,7 +219,7 @@ void main() {
 
         // Step B: Online Softmax (4 subgroups x 8 rows, 32 lanes = Bc=32)
         uint kv_pos = kv0 + lane;
-        float k_sc = (p.kv_q8 != 0u && kv_pos <= max_pos) ? (p.scale * ks_buf.v[s_base + kv_pos]) : p.scale;
+        float k_sc = (is_q8 && kv_pos <= max_pos) ? (p.scale * ks_buf.v[s_base + kv_pos]) : p.scale;
         for (uint ri = 0u; ri < 8u; ++ri) {
             uint r = sg * 8u + ri;
             uint gq = q_base + r;
@@ -274,7 +276,7 @@ void main() {
                 uint gkv = kv0 + (KV_OFF) + vr; \
                 uint sv_off = vr * SV_STRIDE + lane * 8u; \
                 if (gkv <= max_pos) { \
-                    if (p.kv_q8 != 0u) { \
+                    if (is_q8) { \
                         uvec2 vq = v_v2.v[kv_q8_base_v2 + gkv * 32u + lane]; \
                         float vs = vs_buf.v[s_base + gkv]; \
                         sBuf[sv_off + 0u] = float16_t(float(bitfieldExtract(int(vq.x),  0, 8)) * vs); \

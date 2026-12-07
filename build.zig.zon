@@ -1,6 +1,6 @@
 .{
     .name = .nanovk,
-    .version = "0.1.1",
+    .version = "0.4.0",
     .minimum_zig_version = "0.16.0",
     .paths = .{""},
     .fingerprint = 0x1c19fbf907eb0eb6,

@@ -1,0 +1,61 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Dedicated Zero-Barrier 1-WG-per-Token Group RMSNorm (4 subgroups = 4 streams!)
+// 100% bit-for-bit identical FP32 reduction to qwen4_hc_norm_down.comp! Dispatch: (1, S, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;      // hyper bf16[S, 8192]
+    uint64_t b_addr;      // hc_norm_w bf16[8192]
+    uint64_t c_addr;      // normed bf16[S, 8192]
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint dim;             // 2048
+    uint lowrank;         // 256
+    float eps;            // 1e-6
+    uint mode;
+} p;
+
+void main() {
+    uint s = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    Uvec4BufRO hyp_v4 = Uvec4BufRO(p.a_addr);
+    Uvec4BufRO nw_v4 = Uvec4BufRO(p.b_addr);
+    Uvec4BufWO out_v4 = Uvec4BufWO(p.c_addr);
+    uint s_hyp_base = s * 1024u + sg * 256u;
+    uint nw_base = sg * 256u;
+
+    float sum_sq = 0.0;
+    for (uint vi = lane; vi < 256u; vi += 32u) {
+        uvec4 xv = hyp_v4.v[s_hyp_base + vi];
+        float f0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+        float f1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+        float f2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+        float f3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+        float f4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+        float f5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+        float f6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+        float f7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+        sum_sq += (f0*f0 + f1*f1) + (f2*f2 + f3*f3) + (f4*f4 + f5*f5) + (f6*f6 + f7*f7);
+    }
+    float tot = subgroupAdd(sum_sq);
+    float inv_r = inversesqrt(tot * (1.0 / 2048.0) + p.eps);
+
+    for (uint vi = lane; vi < 256u; vi += 32u) {
+        uvec4 xv = hyp_v4.v[s_hyp_base + vi];
+        uvec4 wv = nw_v4.v[nw_base + vi];
+        out_v4.v[s_hyp_base + vi] = uvec4(
+            uint(f32_to_bf16((uintBitsToFloat((xv.x & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.x & 0xFFFFu) << 16u))) |
+            (uint(f32_to_bf16((uintBitsToFloat(xv.x & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.x & 0xFFFF0000u))) << 16u),
+            uint(f32_to_bf16((uintBitsToFloat((xv.y & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.y & 0xFFFFu) << 16u))) |
+            (uint(f32_to_bf16((uintBitsToFloat(xv.y & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.y & 0xFFFF0000u))) << 16u),
+            uint(f32_to_bf16((uintBitsToFloat((xv.z & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.z & 0xFFFFu) << 16u))) |
+            (uint(f32_to_bf16((uintBitsToFloat(xv.z & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.z & 0xFFFF0000u))) << 16u),
+            uint(f32_to_bf16((uintBitsToFloat((xv.w & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((wv.w & 0xFFFFu) << 16u))) |
+            (uint(f32_to_bf16((uintBitsToFloat(xv.w & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(wv.w & 0xFFFF0000u))) << 16u)
+        );
+    }
+}

@@ -103,6 +103,69 @@ void main() {
             out_b.v[s0 * p.num_experts + e] = logit0;
             out_b.v[s1 * p.num_experts + e] = logit1;
         }
+    } else if (p.phase == 3u) {
+        uint e = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        if (e >= p.num_experts) return;
+        uint lane = gl_SubgroupInvocationID;
+        uint v4_row = p.dim >> 3u;
+
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+        Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+        uint wb = e * v4_row;
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        float acc2 = 0.0;
+        for (uint vi = lane; vi < v4_row; vi += 32u) {
+            uvec4 wv = w_v4.v[wb + vi];
+            float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+            float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+            float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xFFFFu) << 16u);
+            float w5 = uintBitsToFloat(wv.z & 0xFFFF0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xFFFFu) << 16u);
+            float w7 = uintBitsToFloat(wv.w & 0xFFFF0000u);
+
+            uvec4 xv0 = x_v4.v[vi];
+            acc0 = fma(uintBitsToFloat((xv0.x & 0xFFFFu) << 16u), w0, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.x & 0xFFFF0000u),      w1, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.y & 0xFFFFu) << 16u), w2, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.y & 0xFFFF0000u),      w3, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.z & 0xFFFFu) << 16u), w4, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.z & 0xFFFF0000u),      w5, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.w & 0xFFFFu) << 16u), w6, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.w & 0xFFFF0000u),      w7, acc0);
+
+            uvec4 xv1 = x_v4.v[v4_row + vi];
+            acc1 = fma(uintBitsToFloat((xv1.x & 0xFFFFu) << 16u), w0, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.x & 0xFFFF0000u),      w1, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.y & 0xFFFFu) << 16u), w2, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.y & 0xFFFF0000u),      w3, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.z & 0xFFFFu) << 16u), w4, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.z & 0xFFFF0000u),      w5, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.w & 0xFFFFu) << 16u), w6, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.w & 0xFFFF0000u),      w7, acc1);
+
+            uvec4 xv2 = x_v4.v[v4_row * 2u + vi];
+            acc2 = fma(uintBitsToFloat((xv2.x & 0xFFFFu) << 16u), w0, acc2);
+            acc2 = fma(uintBitsToFloat(xv2.x & 0xFFFF0000u),      w1, acc2);
+            acc2 = fma(uintBitsToFloat((xv2.y & 0xFFFFu) << 16u), w2, acc2);
+            acc2 = fma(uintBitsToFloat(xv2.y & 0xFFFF0000u),      w3, acc2);
+            acc2 = fma(uintBitsToFloat((xv2.z & 0xFFFFu) << 16u), w4, acc2);
+            acc2 = fma(uintBitsToFloat(xv2.z & 0xFFFF0000u),      w5, acc2);
+            acc2 = fma(uintBitsToFloat((xv2.w & 0xFFFFu) << 16u), w6, acc2);
+            acc2 = fma(uintBitsToFloat(xv2.w & 0xFFFF0000u),      w7, acc2);
+        }
+        float logit0 = subgroupAdd(acc0);
+        float logit1 = subgroupAdd(acc1);
+        float logit2 = subgroupAdd(acc2);
+        if (lane == 0u) {
+            F32BufWO out_b = F32BufWO(p.idx_out_addr);
+            out_b.v[0u * p.num_experts + e] = logit0;
+            out_b.v[1u * p.num_experts + e] = logit1;
+            out_b.v[2u * p.num_experts + e] = logit2;
+        }
     } else {
         // Phase 1: ZERO-BARRIER, ZERO-SMEM 1-subgroup-per-token top-8 selection over 256 experts!
         // Dispatch: (ceil(S / 4), 1, 1) with p.dim = S (4 tokens per WG, 32 lanes = 8 experts/lane!)

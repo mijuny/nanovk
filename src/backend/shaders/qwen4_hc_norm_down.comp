@@ -96,47 +96,42 @@ void main() {
         float bi = bf16_to_f32(b_buf.v[g_base + g]);
 
         uint xi = vi << 1u;
-        uvec4 xv0 = s_norm[SN(xi)];
-        float x0 = uintBitsToFloat((xv0.x & 0xFFFFu) << 16u);
-        float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u);
-        float x2 = uintBitsToFloat((xv0.y & 0xFFFFu) << 16u);
-        float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u);
-        float x4 = uintBitsToFloat((xv0.z & 0xFFFFu) << 16u);
-        float x5 = uintBitsToFloat(xv0.z & 0xFFFF0000u);
-        float x6 = uintBitsToFloat((xv0.w & 0xFFFFu) << 16u);
-        float x7 = uintBitsToFloat(xv0.w & 0xFFFF0000u);
-
-        float dot = x0 * float((ww.x >>  0u) & 0xFFu)
-                  + x1 * float((ww.x >>  8u) & 0xFFu)
-                  + x2 * float((ww.x >> 16u) & 0xFFu)
-                  + x3 * float((ww.x >> 24u) & 0xFFu)
-                  + x4 * float((ww.y >>  0u) & 0xFFu)
-                  + x5 * float((ww.y >>  8u) & 0xFFu)
-                  + x6 * float((ww.y >> 16u) & 0xFFu)
-                  + x7 * float((ww.y >> 24u) & 0xFFu);
-        float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-
-        uvec4 xv1 = s_norm[SN(xi + 1u)];
-        x0 = uintBitsToFloat((xv1.x & 0xFFFFu) << 16u);
-        x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u);
-        x2 = uintBitsToFloat((xv1.y & 0xFFFFu) << 16u);
-        x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u);
-        x4 = uintBitsToFloat((xv1.z & 0xFFFFu) << 16u);
-        x5 = uintBitsToFloat(xv1.z & 0xFFFF0000u);
-        x6 = uintBitsToFloat((xv1.w & 0xFFFFu) << 16u);
-        x7 = uintBitsToFloat(xv1.w & 0xFFFF0000u);
-
-        dot += x0 * float((ww.z >>  0u) & 0xFFu)
-             + x1 * float((ww.z >>  8u) & 0xFFu)
-             + x2 * float((ww.z >> 16u) & 0xFFu)
-             + x3 * float((ww.z >> 24u) & 0xFFu)
-             + x4 * float((ww.w >>  0u) & 0xFFu)
-             + x5 * float((ww.w >>  8u) & 0xFFu)
-             + x6 * float((ww.w >> 16u) & 0xFFu)
-             + x7 * float((ww.w >> 24u) & 0xFFu);
-        xsum += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-
-        acc = fma(dot, sc, fma(xsum, bi, acc));
+        {
+            uvec4 xv0 = s_norm[SN(xi)];
+            float x0 = uintBitsToFloat(xv0.x << 16u);
+            float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat(xv0.y << 16u);
+            float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u);
+            float d_a = x0 * float((ww.x >>  0u) & 0xFFu) + x1 * float((ww.x >>  8u) & 0xFFu)
+                      + x2 * float((ww.x >> 16u) & 0xFFu) + x3 * float((ww.x >> 24u) & 0xFFu);
+            float s_a = x0 + x1 + x2 + x3;
+            x0 = uintBitsToFloat(xv0.z << 16u);
+            x1 = uintBitsToFloat(xv0.z & 0xFFFF0000u);
+            x2 = uintBitsToFloat(xv0.w << 16u);
+            x3 = uintBitsToFloat(xv0.w & 0xFFFF0000u);
+            float d_b = x0 * float((ww.y >>  0u) & 0xFFu) + x1 * float((ww.y >>  8u) & 0xFFu)
+                      + x2 * float((ww.y >> 16u) & 0xFFu) + x3 * float((ww.y >> 24u) & 0xFFu);
+            float s_b = x0 + x1 + x2 + x3;
+            acc = fma(d_a + d_b, sc, fma(s_a + s_b, bi, acc));
+        }
+        {
+            uvec4 xv1 = s_norm[SN(xi + 1u)];
+            float x0 = uintBitsToFloat(xv1.x << 16u);
+            float x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u);
+            float x2 = uintBitsToFloat(xv1.y << 16u);
+            float x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u);
+            float d_a = x0 * float((ww.z >>  0u) & 0xFFu) + x1 * float((ww.z >>  8u) & 0xFFu)
+                      + x2 * float((ww.z >> 16u) & 0xFFu) + x3 * float((ww.z >> 24u) & 0xFFu);
+            float s_a = x0 + x1 + x2 + x3;
+            x0 = uintBitsToFloat(xv1.z << 16u);
+            x1 = uintBitsToFloat(xv1.z & 0xFFFF0000u);
+            x2 = uintBitsToFloat(xv1.w << 16u);
+            x3 = uintBitsToFloat(xv1.w & 0xFFFF0000u);
+            float d_b = x0 * float((ww.w >>  0u) & 0xFFu) + x1 * float((ww.w >>  8u) & 0xFFu)
+                      + x2 * float((ww.w >> 16u) & 0xFFu) + x3 * float((ww.w >> 24u) & 0xFFu);
+            float s_b = x0 + x1 + x2 + x3;
+            acc = fma(d_a + d_b, sc, fma(s_a + s_b, bi, acc));
+        }
     }
 
     float row_sum = subgroupAdd(acc);

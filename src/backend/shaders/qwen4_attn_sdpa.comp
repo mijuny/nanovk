@@ -1,28 +1,27 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Qwen4 FullAttention Causal GQA SDPA + Fused Output Sigmoid Gate!
-// nh=16, nkv=2 (8 Q heads/KV head), hd=256 (8 contiguous elements/lane per 32-lane subgroup!), scale=0.0625.
-// - Vectorized 64-bit uvec2 (Q8) / 128-bit uvec4 (BF16) KV loads -> 8x fewer load instructions!
+// Pure-BDA Qwen4 FullAttention Causal GQA SDPA + Fused Output Sigmoid Gate (BF16 KV Cache!)
+// - Vectorized 128-bit uvec4 Q/K/V loads (8 contiguous bf16/lane).
 // - phase == 0 (short ctx): 1-pass 8-subgroup Split-K FlashDecoding, dispatch (16, S, 1)
-// - phase == 1 (long ctx >= 256): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in SM L1 -> 8x less VRAM BW!),
-//   dispatch (2, S, num_splits) where num_splits <= 24 -> saturates all 48 SMs!
+// - phase == 1 (long ctx >= 256): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in SM L1),
+//   dispatch (2, S, num_splits) where num_splits <= 24
 // - phase == 2 (long ctx reduce): merges num_splits partials + fused sigmoid gate, dispatch (16, S, 1)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
     uint64_t q_addr;         // bf16 [S, 16, 256]
-    uint64_t qg_addr;        // bf16 [S, 16, 512] (gate at +256 inside each 512-el head!)
-    uint64_t k_cache_addr;   // bf16 or int8+f32_scales [2, max_ctx, 256]
-    uint64_t v_cache_addr;   // bf16 or int8+f32_scales [2, max_ctx, 256]
+    uint64_t qg_addr;        // bf16 [S, 16, 512]
+    uint64_t k_cache_addr;   // bf16 [2, max_ctx, 256]
+    uint64_t v_cache_addr;   // bf16 [2, max_ctx, 256]
     uint64_t out_addr;       // bf16 [S, 16, 256]
     uint64_t split_addr;     // f32 [S, 16, num_splits, 260]: [a(256), m, l, pad, pad]
     uint pos0;
     uint kv_stride;          // max_ctx * 256
     float scale;             // 0.0625
-    uint kv_q8;              // 0 = bf16, 1 = int8 + f32 scales at +2*kv_stride
     uint num_splits;         // 1..24
     uint phase;              // 0 = 1-pass, 1 = GQA Split-KV map, 2 = Split-KV reduce+gate
+    uint _pad;
 } p;
 
 shared float s_m[24];
@@ -36,81 +35,43 @@ void run_kv_loop(
     out float a0, out float a1, out float a2, out float a3,
     out float a4, out float a5, out float a6, out float a7
 ) {
+    Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
+    Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
+    uint kv_v4_base = (kv_h * p.kv_stride) >> 3u;
+
     m = -1e30;
     l = 0.0;
     a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0;
     a4 = 0.0; a5 = 0.0; a6 = 0.0; a7 = 0.0;
 
-    if (p.kv_q8 != 0u) {
-        Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr);
-        Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
-        F32BufRO ks_buf = F32BufRO(p.k_cache_addr + 2ul * uint64_t(p.kv_stride));
-        F32BufRO vs_buf = F32BufRO(p.v_cache_addr + 2ul * uint64_t(p.kv_stride));
-        uint kv_v2_base = (kv_h * p.kv_stride) >> 3u;
-        uint s_base = kv_h * (p.kv_stride >> 8u);
-        for (uint kp = kp_start; kp <= my_pos; kp += kp_step) {
-            uint row_v2 = kv_v2_base + kp * 32u + lane;
-            uvec2 kq = k_v2.v[row_v2];
-            float dot_p = q0 * float(bitfieldExtract(int(kq.x),  0, 8))
-                        + q1 * float(bitfieldExtract(int(kq.x),  8, 8))
-                        + q2 * float(bitfieldExtract(int(kq.x), 16, 8))
-                        + q3 * float(bitfieldExtract(int(kq.x), 24, 8))
-                        + q4 * float(bitfieldExtract(int(kq.y),  0, 8))
-                        + q5 * float(bitfieldExtract(int(kq.y),  8, 8))
-                        + q6 * float(bitfieldExtract(int(kq.y), 16, 8))
-                        + q7 * float(bitfieldExtract(int(kq.y), 24, 8));
-            float score = subgroupAdd(dot_p) * (p.scale * ks_buf.v[s_base + kp]);
+    for (uint kp = kp_start; kp <= my_pos; kp += kp_step) {
+        uint row_v4 = kv_v4_base + kp * 32u + lane;
+        uvec4 kv = k_v4.v[row_v4];
+        float dot_p = q0 * uintBitsToFloat((kv.x & 0xFFFFu) << 16u)
+                    + q1 * uintBitsToFloat(kv.x & 0xFFFF0000u)
+                    + q2 * uintBitsToFloat((kv.y & 0xFFFFu) << 16u)
+                    + q3 * uintBitsToFloat(kv.y & 0xFFFF0000u)
+                    + q4 * uintBitsToFloat((kv.z & 0xFFFFu) << 16u)
+                    + q5 * uintBitsToFloat(kv.z & 0xFFFF0000u)
+                    + q6 * uintBitsToFloat((kv.w & 0xFFFFu) << 16u)
+                    + q7 * uintBitsToFloat(kv.w & 0xFFFF0000u);
+        float score = subgroupAdd(dot_p) * p.scale;
 
-            float m_new = max(m, score);
-            float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
-            float beta = exp(score - m_new);
-            float bv = beta * vs_buf.v[s_base + kp];
+        float m_new = max(m, score);
+        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
+        float beta = exp(score - m_new);
 
-            uvec2 vq = v_v2.v[row_v2];
-            a0 = fma(a0, alpha, bv * float(bitfieldExtract(int(vq.x),  0, 8)));
-            a1 = fma(a1, alpha, bv * float(bitfieldExtract(int(vq.x),  8, 8)));
-            a2 = fma(a2, alpha, bv * float(bitfieldExtract(int(vq.x), 16, 8)));
-            a3 = fma(a3, alpha, bv * float(bitfieldExtract(int(vq.x), 24, 8)));
-            a4 = fma(a4, alpha, bv * float(bitfieldExtract(int(vq.y),  0, 8)));
-            a5 = fma(a5, alpha, bv * float(bitfieldExtract(int(vq.y),  8, 8)));
-            a6 = fma(a6, alpha, bv * float(bitfieldExtract(int(vq.y), 16, 8)));
-            a7 = fma(a7, alpha, bv * float(bitfieldExtract(int(vq.y), 24, 8)));
-            l = fma(l, alpha, beta);
-            m = m_new;
-        }
-    } else {
-        Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
-        Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
-        uint kv_v4_base = (kv_h * p.kv_stride) >> 3u;
-        for (uint kp = kp_start; kp <= my_pos; kp += kp_step) {
-            uint row_v4 = kv_v4_base + kp * 32u + lane;
-            uvec4 kv = k_v4.v[row_v4];
-            float dot_p = q0 * uintBitsToFloat((kv.x & 0xFFFFu) << 16u)
-                        + q1 * uintBitsToFloat(kv.x & 0xFFFF0000u)
-                        + q2 * uintBitsToFloat((kv.y & 0xFFFFu) << 16u)
-                        + q3 * uintBitsToFloat(kv.y & 0xFFFF0000u)
-                        + q4 * uintBitsToFloat((kv.z & 0xFFFFu) << 16u)
-                        + q5 * uintBitsToFloat(kv.z & 0xFFFF0000u)
-                        + q6 * uintBitsToFloat((kv.w & 0xFFFFu) << 16u)
-                        + q7 * uintBitsToFloat(kv.w & 0xFFFF0000u);
-            float score = subgroupAdd(dot_p) * p.scale;
-
-            float m_new = max(m, score);
-            float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
-            float beta = exp(score - m_new);
-
-            uvec4 vv = v_v4.v[row_v4];
-            a0 = fma(a0, alpha, beta * uintBitsToFloat((vv.x & 0xFFFFu) << 16u));
-            a1 = fma(a1, alpha, beta * uintBitsToFloat(vv.x & 0xFFFF0000u));
-            a2 = fma(a2, alpha, beta * uintBitsToFloat((vv.y & 0xFFFFu) << 16u));
-            a3 = fma(a3, alpha, beta * uintBitsToFloat(vv.y & 0xFFFF0000u));
-            a4 = fma(a4, alpha, beta * uintBitsToFloat((vv.z & 0xFFFFu) << 16u));
-            a5 = fma(a5, alpha, beta * uintBitsToFloat(vv.z & 0xFFFF0000u));
-            a6 = fma(a6, alpha, beta * uintBitsToFloat((vv.w & 0xFFFFu) << 16u));
-            a7 = fma(a7, alpha, beta * uintBitsToFloat(vv.w & 0xFFFF0000u));
-            l = fma(l, alpha, beta);
-            m = m_new;
-        }
+        uvec4 vv = v_v4.v[row_v4];
+        a0 = fma(a0, alpha, beta * uintBitsToFloat((vv.x & 0xFFFFu) << 16u));
+        a1 = fma(a1, alpha, beta * uintBitsToFloat(vv.x & 0xFFFF0000u));
+        a2 = fma(a2, alpha, beta * uintBitsToFloat((vv.y & 0xFFFFu) << 16u));
+        a3 = fma(a3, alpha, beta * uintBitsToFloat(vv.y & 0xFFFF0000u));
+        a4 = fma(a4, alpha, beta * uintBitsToFloat((vv.z & 0xFFFFu) << 16u));
+        a5 = fma(a5, alpha, beta * uintBitsToFloat(vv.z & 0xFFFF0000u));
+        a6 = fma(a6, alpha, beta * uintBitsToFloat((vv.w & 0xFFFFu) << 16u));
+        a7 = fma(a7, alpha, beta * uintBitsToFloat(vv.w & 0xFFFF0000u));
+        l = fma(l, alpha, beta);
+        m = m_new;
     }
 }
 
@@ -121,7 +82,6 @@ void main() {
     uint tid = gl_LocalInvocationID.x;   // 0..255
 
     if (p.phase == 2u) {
-        // Reduce num_splits partials for (hq, s) + fused output sigmoid gate
         uint hq = gl_WorkGroupID.x;
         uint base_part = (s * 16u + hq) * p.num_splits;
         F32BufRO s_f32 = F32BufRO(p.split_addr);
@@ -181,7 +141,6 @@ void main() {
         return;
     }
 
-    // phase == 0: 1-pass 8-subgroup Split-K FlashDecoding (short context)
     run_kv_loop(kv_h, my_pos, sg, 8u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
 
     if (lane == 0u) {
