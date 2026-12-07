@@ -802,6 +802,15 @@ pub const VkCtx = struct {
     }
 
     pub fn createPipeline(self: *const VkCtx, spv_bytes: []const u8, push_size: u32) !ComputePipeline {
+        return self.createPipelineWithSubgroupSize(spv_bytes, push_size, if (self.info.force_subgroup_size_32) 32 else 0);
+    }
+
+    pub fn createPipelineSubgroup16(self: *const VkCtx, spv_bytes: []const u8, push_size: u32) !ComputePipeline {
+        const sg: u32 = if (self.info.min_subgroup_size <= 16 and self.info.max_subgroup_size >= 16) 16 else if (self.info.force_subgroup_size_32) 32 else 0;
+        return self.createPipelineWithSubgroupSize(spv_bytes, push_size, sg);
+    }
+
+    pub fn createPipelineWithSubgroupSize(self: *const VkCtx, spv_bytes: []const u8, push_size: u32, forced_sg: u32) !ComputePipeline {
         const mod_ci = vk.VkShaderModuleCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .pNext = null,
@@ -834,9 +843,10 @@ pub const VkCtx = struct {
         var req_sg = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
             .pNext = null,
-            .requiredSubgroupSize = 32,
+            .requiredSubgroupSize = forced_sg,
         };
-        const stage_flags: vk.VkPipelineShaderStageCreateFlags = if (self.info.force_subgroup_size_32 and self.info.has_compute_full_subgroups)
+        const use_req = forced_sg != 0;
+        const stage_flags: vk.VkPipelineShaderStageCreateFlags = if (use_req and self.info.has_compute_full_subgroups)
             vk.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
         else
             0;
@@ -847,7 +857,7 @@ pub const VkCtx = struct {
             .flags = 0,
             .stage = vk.VkPipelineShaderStageCreateInfo{
                 .sType = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = if (self.info.force_subgroup_size_32) @ptrCast(&req_sg) else null,
+                .pNext = if (use_req) @ptrCast(&req_sg) else null,
                 .flags = stage_flags,
                 .stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = shader_mod,

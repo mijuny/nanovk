@@ -986,7 +986,7 @@ pub const Pipelines = struct {
                 if (ctx.info.has_apple_frag_rc) &spv_moe_gate_up_gemm else &spv_moe_gate_up_gemm_p,
                 @sizeOf(MoeGateUpBatchedPush),
             ) else if (use_xmx)
-                try ctx.createPipeline(&spv_moe_gate_up_gemm_xmx, @sizeOf(MoeGateUpBatchedPush))
+                try ctx.createPipelineSubgroup16(&spv_moe_gate_up_gemm_xmx, @sizeOf(MoeGateUpBatchedPush))
             else
                 null,
             .moe_down_gemm = if (use_cm16) try ctx.createPipeline(
