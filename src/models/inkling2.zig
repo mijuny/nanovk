@@ -176,6 +176,8 @@ const MoeRouterPush = extern struct {
     top_k: u32,
     route_scale: f32,
     phase: u32,
+    _pad: u32 = 0,
+    hits_addr: u64 = 0,
 };
 
 const MoeGateUpPush = extern struct {
@@ -189,6 +191,7 @@ const MoeGateUpPush = extern struct {
     K: u32,
     top_k: u32,
     mode: u32,
+    cache_slot_addr: u64 = 0,
 };
 
 const MoeDownCombinePush = extern struct {
@@ -203,6 +206,7 @@ const MoeDownCombinePush = extern struct {
     K: u32,
     top_k: u32,
     mode: u32,
+    cache_slot_addr: u64 = 0,
 };
 
 const MoeGroupPush = extern struct {
@@ -223,6 +227,7 @@ const MoeBatchedPush = extern struct {
     out_addr: u64,
     dim_out: u32,
     K: u32,
+    cache_slot_addr: u64 = 0,
 };
 
 const ArgmaxSoftcapPush = extern struct {
@@ -498,6 +503,228 @@ const ScratchLayout = struct {
     }
 };
 
+/// Online self-populating Multi-Slab GLOBAL Hot-Expert VRAM Cache for Inkling-2-Mini NVFP4 layers 0..22!
+/// Packs all 4 NVFP4 tensors per expert contiguously (4.271 MiB = 0x445800 bytes):
+///   gate_up.weight (0x288000), gate_up.scales (0x051000), down.weight (0x144000), down.scales (0x028800).
+/// Looped core layers 6..17 accumulate 3x hit counts automatically while hot prelude/postlude experts
+/// also float into VRAM dynamically across multi-slab <= 3.2 GiB buffers (< 4 GiB RADV limit).
+const InklingHotExpertCache = struct {
+    const NVFP4_LAYERS: usize = 23; // layers 0..22 are NVFP4; layer 23 is MXFP8 (stays permanently in VRAM!)
+    const SLOT_BYTES: u64 = 0x445800; // 4,478,976 bytes (4.271 MiB)
+    const MAX_POOLS: usize = 8;
+    const MAX_SLOTS_PER_POOL: usize = 768; // 3.20 GiB/slab (< 4 GiB RADV maxBufferSize!)
+    const MAX_TOTAL_SLOTS: usize = NVFP4_LAYERS * NUM_EXPERTS; // 2,944
+    const SLOTS_BYTES: u64 = NVFP4_LAYERS * NUM_EXPERTS * 8; // u64 direct BDA address (0 = RAM miss)
+    const HITS_BYTES: u64 = NVFP4_LAYERS * NUM_EXPERTS * 4;
+    const SLICE_SIZES = [4]u64{ 0x288000, 0x051000, 0x144000, 0x028800 };
+    const SLICE_OFFS = [4]u64{ 0x000000, 0x288000, 0x2D9000, 0x41D000 };
+    const SLICE_NAMES = [4][]const u8{
+        "gate_up_proj.weight", "gate_up_proj.scales",
+        "down_proj.weight",    "down_proj.scales",
+    };
+
+    const SrcSlice = struct { buf: vk_ctx.GpuBuf, off: u64 };
+    const Resident = struct { l: u8, e: u16 }; // l == 0xFF -> free slot
+    const PoolLoc = struct { pool_idx: u8, off: u64, addr: u64 };
+
+    pools: [MAX_POOLS]vk_ctx.GpuBuf,
+    pool_slot_counts: [MAX_POOLS]u32,
+    num_pools: usize,
+    total_vram_bytes: u64,
+    meta_buf: vk_ctx.GpuBuf,
+    total_slots: u32,
+    resident: [MAX_TOTAL_SLOTS]Resident,
+    layer_src: [NVFP4_LAYERS][4]SrcSlice,
+
+    fn slotLoc(self: *const InklingHotExpertCache, global_slot: u32) PoolLoc {
+        var rem = global_slot;
+        for (0..self.num_pools) |pi| {
+            const cnt = self.pool_slot_counts[pi];
+            if (rem < cnt) {
+                const off = @as(u64, rem) * SLOT_BYTES;
+                return .{ .pool_idx = @intCast(pi), .off = off, .addr = self.pools[pi].addr + off };
+            }
+            rem -= cnt;
+        }
+        unreachable;
+    }
+
+    fn init(ctx: *const vk_ctx.VkCtx, store: *const weights.WeightStore) !?InklingHotExpertCache {
+        if (!ctx.info.is_discrete) return null;
+        const avail = store.remainingVramBudget();
+        var want_slots: usize = @intCast(@min(avail / SLOT_BYTES, MAX_TOTAL_SLOTS));
+        if (want_slots == 0) return null;
+
+        var pools: [MAX_POOLS]vk_ctx.GpuBuf = undefined;
+        var pool_slot_counts: [MAX_POOLS]u32 = [_]u32{0} ** MAX_POOLS;
+        var num_pools: usize = 0;
+        var total_slots: usize = 0;
+        var total_vram_bytes: u64 = 0;
+        errdefer for (0..num_pools) |pi| ctx.freeBuf(pools[pi]);
+
+        while (want_slots > 0 and num_pools < MAX_POOLS) {
+            var chunk: usize = @min(want_slots, MAX_SLOTS_PER_POOL);
+            var got: ?vk_ctx.GpuBuf = null;
+            while (chunk > 0) : (chunk -|= 8) {
+                if (ctx.allocDeviceBuf(@as(u64, chunk) * SLOT_BYTES)) |buf| {
+                    got = buf;
+                    break;
+                } else |_| {}
+            }
+            const buf = got orelse break;
+            pools[num_pools] = buf;
+            pool_slot_counts[num_pools] = @intCast(chunk);
+            num_pools += 1;
+            total_slots += chunk;
+            total_vram_bytes += buf.size;
+            want_slots -= chunk;
+            if (chunk < MAX_SLOTS_PER_POOL and want_slots > 0) break;
+        }
+        if (total_slots == 0) return null;
+
+        const meta_sz: u64 = SLOTS_BYTES + HITS_BYTES;
+        const meta_buf = try ctx.allocBuf(meta_sz);
+        errdefer ctx.freeBuf(meta_buf);
+        const slots_ptr: [*]u64 = @ptrCast(@alignCast(meta_buf.mapped));
+        for (0..NVFP4_LAYERS * NUM_EXPERTS) |i| slots_ptr[i] = 0;
+        const hits_ptr: [*]u32 = @ptrCast(@alignCast(meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
+        for (0..NVFP4_LAYERS * NUM_EXPERTS) |i| hits_ptr[i] = 0;
+
+        var hc = InklingHotExpertCache{
+            .pools = pools,
+            .pool_slot_counts = pool_slot_counts,
+            .num_pools = num_pools,
+            .total_vram_bytes = total_vram_bytes,
+            .meta_buf = meta_buf,
+            .total_slots = @intCast(total_slots),
+            .resident = [_]Resident{.{ .l = 0xFF, .e = 0 }} ** MAX_TOTAL_SLOTS,
+            .layer_src = undefined,
+        };
+        for (0..NVFP4_LAYERS) |l| {
+            var name_buf: [160]u8 = undefined;
+            for (0..4) |si| {
+                const full = try std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.{s}", .{ l, SLICE_NAMES[si] });
+                const t = try store.require(full);
+                const bo = store.bufAndOff(t);
+                hc.layer_src[l][si] = .{ .buf = bo.buf, .off = bo.off };
+            }
+        }
+        return hc;
+    }
+
+    fn deinit(self: *const InklingHotExpertCache, ctx: *const vk_ctx.VkCtx) void {
+        ctx.freeBuf(self.meta_buf);
+        for (0..self.num_pools) |pi| ctx.freeBuf(self.pools[pi]);
+    }
+
+    fn slotsAddr(self: *const InklingHotExpertCache, l: usize) u64 {
+        if (l >= NVFP4_LAYERS) return 0;
+        return self.meta_buf.addr + @as(u64, l) * NUM_EXPERTS * 8;
+    }
+
+    fn hitsAddr(self: *const InklingHotExpertCache, l: usize) u64 {
+        if (l >= NVFP4_LAYERS) return 0;
+        return self.meta_buf.addr + SLOTS_BYTES + @as(u64, l) * NUM_EXPERTS * 4;
+    }
+
+    fn sync(self: *InklingHotExpertCache, ctx: *const vk_ctx.VkCtx) !u32 {
+        const n_slots: usize = self.total_slots;
+        const slots_all: [*]u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]u32 = @ptrCast(@alignCast(self.meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
+
+        var max_hit: u32 = 0;
+        for (0..NVFP4_LAYERS * NUM_EXPERTS) |i| {
+            if (hits_all[i] > max_hit) max_hit = hits_all[i];
+        }
+        while (max_hit > 128) {
+            for (0..NVFP4_LAYERS * NUM_EXPERTS) |i| hits_all[i] >>= 1;
+            max_hit >>= 1;
+        }
+
+        const Cand = struct { l: u8, e: u16, hits: u32 };
+        var cands: [NVFP4_LAYERS * NUM_EXPERTS]Cand = undefined;
+        var n_cands: usize = 0;
+        for (0..NVFP4_LAYERS) |l| {
+            const base = l * NUM_EXPERTS;
+            for (0..NUM_EXPERTS) |e| {
+                const h = hits_all[base + e];
+                if (h > 0 and slots_all[base + e] == 0) {
+                    cands[n_cands] = .{ .l = @intCast(l), .e = @intCast(e), .hits = h };
+                    n_cands += 1;
+                }
+            }
+        }
+        if (n_cands == 0) return 0;
+
+        std.mem.sort(Cand, cands[0..n_cands], {}, struct {
+            fn gt(_: void, a: Cand, b: Cand) bool {
+                return a.hits > b.hits;
+            }
+        }.gt);
+
+        const SlotRank = struct { slot: u16, hits: u32 };
+        var ranks: [MAX_TOTAL_SLOTS]SlotRank = undefined;
+        for (0..n_slots) |s| {
+            const r = self.resident[s];
+            const h: u32 = if (r.l == 0xFF) 0 else hits_all[@as(usize, r.l) * NUM_EXPERTS + r.e];
+            ranks[s] = .{ .slot = @intCast(s), .hits = h };
+        }
+        std.mem.sort(SlotRank, ranks[0..n_slots], {}, struct {
+            fn lt(_: void, a: SlotRank, b: SlotRank) bool {
+                return a.hits < b.hits;
+            }
+        }.lt);
+
+        const Promo = struct { slot: u16, old_l: u8, old_e: u16, new_l: u8, new_e: u16 };
+        var promos: [MAX_TOTAL_SLOTS]Promo = undefined;
+        var n_promos: usize = 0;
+        const limit = @min(n_cands, n_slots);
+        for (0..limit) |i| {
+            const c = cands[i];
+            const rk = ranks[i];
+            const old = self.resident[rk.slot];
+            if (old.l != 0xFF and c.hits < rk.hits * 2 + 2) break;
+            promos[n_promos] = .{ .slot = rk.slot, .old_l = old.l, .old_e = old.e, .new_l = c.l, .new_e = c.e };
+            n_promos += 1;
+        }
+        if (n_promos == 0) return 0;
+
+        var b = ctx.batch();
+        try b.begin();
+        for (promos[0..n_promos]) |pr| {
+            const loc = self.slotLoc(pr.slot);
+            const dst_buf = self.pools[loc.pool_idx];
+            for (0..4) |si| {
+                const src = self.layer_src[pr.new_l][si];
+                const sz = SLICE_SIZES[si];
+                b.copyBuf(src.buf, src.off + @as(u64, pr.new_e) * sz, dst_buf, loc.off + SLICE_OFFS[si], sz);
+            }
+        }
+        try b.submitAndWait();
+
+        for (promos[0..n_promos]) |pr| {
+            const loc = self.slotLoc(pr.slot);
+            if (pr.old_l != 0xFF) slots_all[@as(usize, pr.old_l) * NUM_EXPERTS + pr.old_e] = 0;
+            slots_all[@as(usize, pr.new_l) * NUM_EXPERTS + pr.new_e] = loc.addr;
+            self.resident[pr.slot] = .{ .l = pr.new_l, .e = pr.new_e };
+        }
+        return @intCast(n_promos);
+    }
+
+    fn hitRatePct(self: *const InklingHotExpertCache) f64 {
+        const slots_all: [*]const u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        const hits_all: [*]const u32 = @ptrCast(@alignCast(self.meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
+        var total: u64 = 0;
+        var cached: u64 = 0;
+        for (0..NVFP4_LAYERS * NUM_EXPERTS) |i| {
+            total += hits_all[i];
+            if (slots_all[i] != 0) cached += hits_all[i];
+        }
+        if (total == 0) return 0.0;
+        return @as(f64, @floatFromInt(cached)) * 100.0 / @as(f64, @floatFromInt(total));
+    }
+};
+
 pub const Inkling2Model = struct {
     allocator: std.mem.Allocator,
     ctx: *const vk_ctx.VkCtx,
@@ -511,6 +738,7 @@ pub const Inkling2Model = struct {
     conv_hist_slab: vk_ctx.GpuBuf,
     rel_proj_slab: vk_ctx.GpuBuf,
     caches: [NUM_VISITS]VisitCache,
+    hot_cache: ?InklingHotExpertCache,
 
     embed_tokens: Affine4Linear,
     embed_norm: u64,
@@ -546,14 +774,17 @@ pub const Inkling2Model = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_full_ctx: u32) !Inkling2Model {
-        // Reserve VRAM for Inkling2 KV cache, conv states, scratch, and MTP drafter (~768 MiB headroom)
+        // Reserve VRAM for Inkling2 KV cache, conv states, scratch, and MTP drafter (~1024 MiB headroom)
         const sl = ScratchLayout.compute();
         const full_visits: u64 = 8; // visits hitting layers 5, 11 (x3), 17 (x3), 23
         const local_visits: u64 = NUM_VISITS - full_visits;
         const est_kv: u64 = full_visits * 2 * NUM_KV_HEADS * max_full_ctx * HEAD_DIM * 2 +
             local_visits * 2 * NUM_KV_HEADS * SLIDING_RING * HEAD_DIM * 2;
-        const vram_reserve: u64 = est_kv + sl.total_size + 768 * 1024 * 1024;
+        const vram_reserve: u64 = est_kv + sl.total_size + 1024 * 1024 * 1024;
         var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
+        // On discrete GPUs, keep NVFP4 layers 0..22 experts in pinned RAM (dense + L23 MXFP8 in VRAM)
+        // so ALL remaining VRAM fuels dynamic global InklingHotExpertCache across all 23 NVFP4 layers!
+        store.keep_trunk_moe_in_ram = ctx.info.is_discrete;
         errdefer store.deinit();
 
         const loaded = try store.loadShardedDir(model_dir, "model.vision_tower.");
@@ -810,6 +1041,17 @@ pub const Inkling2Model = struct {
             };
         }
 
+        const hot_cache = try InklingHotExpertCache.init(ctx, &store);
+        errdefer if (hot_cache) |*hc| hc.deinit(ctx);
+        if (hot_cache) |hc| {
+            std.debug.print("  InklingHotExpertCache: {d}/{d} global NVFP4 slots ({d:.2} GiB VRAM across {d} slabs)\n", .{
+                hc.total_slots,
+                InklingHotExpertCache.MAX_TOTAL_SLOTS,
+                @as(f64, @floatFromInt(hc.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                hc.num_pools,
+            });
+        }
+
         return Inkling2Model{
             .allocator = allocator,
             .ctx = ctx,
@@ -823,6 +1065,7 @@ pub const Inkling2Model = struct {
             .conv_hist_slab = conv_hist_slab,
             .rel_proj_slab = rel_proj_slab,
             .caches = caches,
+            .hot_cache = hot_cache,
             .embed_tokens = embed_tokens,
             .embed_norm = embed_norm,
             .message_input_query = message_input_query,
@@ -836,6 +1079,7 @@ pub const Inkling2Model = struct {
     }
 
     pub fn deinit(self: *Inkling2Model) void {
+        if (self.hot_cache) |*hc| hc.deinit(self.ctx);
         self.ctx.freeBuf(self.rel_proj_slab);
         self.ctx.freeBuf(self.conv_hist_slab);
         self.ctx.freeBuf(self.conv_slab);
@@ -844,6 +1088,18 @@ pub const Inkling2Model = struct {
         self.ctx.freeBuf(self.scratch);
         self.pipes.deinit(self.ctx);
         self.store.deinit();
+    }
+
+    pub fn syncHotExperts(self: *Inkling2Model) u32 {
+        if (self.hot_cache) |*hc| {
+            return hc.sync(self.ctx) catch 0;
+        }
+        return 0;
+    }
+
+    pub fn hotCacheHitRatePct(self: *const Inkling2Model) f64 {
+        if (self.hot_cache) |*hc| return hc.hitRatePct();
+        return 0.0;
     }
 
     pub fn resetCache(self: *Inkling2Model) void {
@@ -1303,6 +1559,8 @@ pub const Inkling2Model = struct {
         }
 
         // 11. 3-Launch Fused MoE
+        const c_hits: u64 = if (self.hot_cache) |*hc| hc.hitsAddr(layer_idx) else 0;
+        const c_slots: u64 = if (self.hot_cache) |*hc| hc.slotsAddr(layer_idx) else 0;
         const router_p0 = MoeRouterPush{
             .x_addr = self.sAddr(self.sl.mlp_x_bf16),
             .w_addr = lw.router_w,
@@ -1314,6 +1572,7 @@ pub const Inkling2Model = struct {
             .top_k = TOP_K,
             .route_scale = 8.0,
             .phase = 0,
+            .hits_addr = 0,
         };
         const router_p1 = MoeRouterPush{
             .x_addr = self.sAddr(self.sl.router_scores),
@@ -1326,6 +1585,7 @@ pub const Inkling2Model = struct {
             .top_k = TOP_K,
             .route_scale = 8.0,
             .phase = 1,
+            .hits_addr = c_hits,
         };
         b.dispatch(self.pipes.moe_router, &router_p0, (NUM_EXPERTS + 3) / 4, S, 1);
         b.barrier();
@@ -1355,6 +1615,7 @@ pub const Inkling2Model = struct {
                 .out_addr = self.sAddr(self.sl.moe_mid),
                 .dim_out = INTERMEDIATE,
                 .K = DIM,
+                .cache_slot_addr = c_slots,
             };
             b.dispatch(self.pipes.moe_gate_up_batched, &gu_b, (2 * INTERMEDIATE + 31) / 32, S * TOP_K, 1);
             b.barrier();
@@ -1369,6 +1630,7 @@ pub const Inkling2Model = struct {
                 .out_addr = self.sAddr(self.sl.moe_down_tmp),
                 .dim_out = DIM,
                 .K = INTERMEDIATE,
+                .cache_slot_addr = c_slots,
             };
             b.dispatch(self.pipes.moe_down_batched, &dn_b, (DIM + 31) / 32, S * TOP_K, 1);
             b.barrier();
@@ -1384,6 +1646,7 @@ pub const Inkling2Model = struct {
                 .K = DIM,
                 .top_k = TOP_K,
                 .mode = moe_mode,
+                .cache_slot_addr = c_slots,
             };
             const gu_gx: u32 = if (lw.is_mxfp8) (INTERMEDIATE + 7) / 8 else (2 * INTERMEDIATE + 31) / 32;
             b.dispatch(self.pipes.moe_gate_up, &gu_pc, gu_gx, TOP_K, S);
@@ -1401,6 +1664,7 @@ pub const Inkling2Model = struct {
                 .K = INTERMEDIATE,
                 .top_k = TOP_K,
                 .mode = moe_mode,
+                .cache_slot_addr = c_slots,
             };
             const dn_gx: u32 = if (lw.is_mxfp8) (DIM + 7) / 8 else (DIM + 31) / 32;
             b.dispatch(self.pipes.moe_down_combine, &dn_pc, dn_gx, TOP_K, S);

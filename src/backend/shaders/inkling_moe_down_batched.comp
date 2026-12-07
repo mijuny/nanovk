@@ -16,6 +16,7 @@ layout(push_constant) uniform Params {
     uint64_t out_addr;     // bf16 [S * top_k, M]
     uint M;                // 2304
     uint K;                // 1152
+    uint64_t cache_slot_addr; // optional u64[128] VRAM hot-expert BDA base (0 = RAM miss)
 } p;
 
 float fp8_decode_scaled(uint bits) {
@@ -83,7 +84,9 @@ void main() {
     uint x_v4_stride = p.K >> 3u;
     uint s_shift = (lane_r & 3u) << 3u;
 
-    uint row_id = expert * p.M + m_r;
+    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+    bool in_vram = (sb != 0ul);
+    uint row_id = in_vram ? m_r : (expert * p.M + m_r);
     uint wp = row_id * half_groups + lane_r;
     uint sw = row_id * s_words_per_row + (lane_r >> 2u);
 
@@ -93,8 +96,8 @@ void main() {
     uint xp3 = sk3 * x_v4_stride + (lane_r << 1u);
 
     Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
-    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
-    UintBufRO s_u32 = UintBufRO(p.s_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x2D9000ul) : p.w_addr);
+    UintBufRO s_u32 = UintBufRO(in_vram ? (sb + 0x41D000ul) : p.s_addr);
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 

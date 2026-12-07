@@ -2,6 +2,9 @@ const std = @import("std");
 pub const vk = @cImport({
     @cInclude("vulkan/vulkan.h");
 });
+const posix_sleep = @cImport({
+    @cInclude("unistd.h");
+});
 
 pub const VkError = error{
     VkCallFailed,
@@ -337,6 +340,25 @@ pub const VkCtx = struct {
             mem_props2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
             mem_props2.pNext = &mem_budget;
             vk.vkGetPhysicalDeviceMemoryProperties2(phys, &mem_props2);
+            // On amdgpu/RADV, TTM reclaims VRAM asynchronously right after a prior process exits;
+            // if available VRAM looks unexpectedly low (< 50%), yield briefly and re-query once.
+            if (is_discrete) {
+                var low = false;
+                for (0..mem_props.memoryHeapCount) |hi| {
+                    const h = mem_props.memoryHeaps[hi];
+                    if ((h.flags & vk.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 and h.size >= 4 * 1024 * 1024 * 1024) {
+                        const av = if (mem_budget.heapBudget[hi] > mem_budget.heapUsage[hi])
+                            mem_budget.heapBudget[hi] - mem_budget.heapUsage[hi]
+                        else
+                            0;
+                        if (av < h.size / 2) low = true;
+                    }
+                }
+                if (low) {
+                    _ = posix_sleep.usleep(150_000);
+                    vk.vkGetPhysicalDeviceMemoryProperties2(phys, &mem_props2);
+                }
+            }
         }
 
         var device_local_bytes: u64 = 0;
