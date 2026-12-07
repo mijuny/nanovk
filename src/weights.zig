@@ -352,8 +352,9 @@ pub const WeightStore = struct {
                         }
                         break :blk false;
                     };
+                    const is_inkling_l23_moe = is_inkling_moe and std.mem.indexOf(u8, t.name, ".layers.23.mlp.experts.") != null;
                     if (use_discrete) {
-                        const target_pass: usize = if (!is_routed_moe and !is_embed) 0 else if (is_mtp_moe or is_inkling_core_moe) 1 else 2;
+                        const target_pass: usize = if (!is_routed_moe and !is_embed) 0 else if (is_mtp_moe or is_inkling_l23_moe or is_inkling_core_moe) 1 else 2;
                         if (pass != target_pass) continue;
                     }
 
@@ -362,7 +363,7 @@ pub const WeightStore = struct {
                     var t_slab_idx: u16 = 0;
                     var t_slab_off: u64 = 0;
                     var t_is_vram: bool = false;
-                    const skip_vram = is_embed or (is_routed_moe and !is_mtp_moe and self.keep_trunk_moe_in_ram);
+                    const skip_vram = is_embed or (is_routed_moe and !is_mtp_moe and !is_inkling_l23_moe and self.keep_trunk_moe_in_ram);
                     if (use_discrete and src.len >= 65536 and !skip_vram) {
                         if (try self.allocVramAndUpload(staging_opt.?, src)) |vs| {
                             gpu_addr = vs.addr;

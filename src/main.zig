@@ -391,6 +391,7 @@ fn cmdInklingGen(
         last_res = try model.step(tid, is_last, is_last and logits_out_path != null);
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     if (logits_out_path) |lp| {
         const logits_f32 = model.logitsF32Slice();
@@ -409,6 +410,7 @@ fn cmdInklingGen(
         last_res = try model.step(cur_tok, true, false);
         cur_tok = last_res.next_tok;
         try gen_ids.append(allocator, cur_tok);
+        if ((generated & 31) == 0) _ = model.syncHotExperts();
     }
     const dec_ns = nowNs() - t_dec0;
     const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
@@ -422,11 +424,12 @@ fn cmdInklingGen(
         last_res.dispatches,
         last_res.barriers,
     });
-    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotCacheHitRatePct(),
     });
     std.debug.print("Generated IDs:", .{});
     for (gen_ids.items) |id| {
@@ -479,6 +482,7 @@ fn cmdInklingMtp(
         off += n;
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     var gen_ids: std.ArrayList(u32) = .empty;
     defer gen_ids.deinit(allocator);
@@ -537,6 +541,7 @@ fn cmdInklingMtp(
         rounds += 1;
         total_drafted += num_draft;
         total_accepted += n_acc;
+        if ((rounds & 15) == 0) _ = model.syncHotExperts();
     }
 
     const dec_ns = nowNs() - t_dec0;
@@ -551,13 +556,14 @@ fn cmdInklingMtp(
         pre_ms,
         @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
     });
-    std.debug.print("MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         max_draft,
         rounds,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotCacheHitRatePct(),
     });
     std.debug.print("  accept={d}/{d} ({d:.1}%), avg_emit={d:.2} tok/round | draft={d:.2} ms/rd, verify={d:.2} ms/rd, obs+rw={d:.2} ms/rd\n", .{
         total_accepted,

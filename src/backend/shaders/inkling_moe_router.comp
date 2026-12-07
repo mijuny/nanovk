@@ -18,6 +18,8 @@ layout(push_constant) uniform Params {
     uint top_k;            // 8
     float route_scale;     // 8.0
     uint phase;            // 0 = parallel GEMV, 1 = top-k select
+    uint _pad;
+    uint64_t hits_addr;    // optional u32[128] global hot-expert hit counter (0 = disabled)
 } p;
 
 shared float s_scores[128];
@@ -90,6 +92,7 @@ void main() {
             for (uint k = 0u; k < p.top_k; ++k) {
                 idx_out.v[out_base + k] = chosen[k];
                 w_out.v[out_base + k] = chosen_sc[k] * inv;
+                if (p.hits_addr != 0ul) atomicAdd(UintBufRW(p.hits_addr).v[chosen[k]], 1u);
             }
         }
     }
