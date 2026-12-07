@@ -182,6 +182,13 @@ pub const WeightStore = struct {
         var sf = try safetensors.SafetensorsFile.open(self.allocator, path);
         defer sf.deinit();
 
+        const use_discrete = self.ctx.info.is_discrete and self.vram_budget_bytes > 0;
+        var staging_opt: ?vk_ctx.GpuBuf = null;
+        if (use_discrete) {
+            staging_opt = try self.ctx.allocBuf(64 * 1024 * 1024);
+        }
+        defer if (staging_opt) |stg| self.ctx.freeBuf(stg);
+
         var loaded: usize = 0;
         for (sf.tensors) |t| {
             if (skip_prefix) |pref| {
@@ -191,8 +198,29 @@ pub const WeightStore = struct {
                 if (std.mem.indexOf(u8, t.name, sub) != null) continue;
             }
             const src = sf.tensorBytes(t);
-            const slot = try self.allocBytes(src.len);
-            @memcpy(slot.dst[0..src.len], src);
+            const need_host = src.len < 65536 or
+                std.mem.indexOf(u8, t.name, "markov_head.rnn_proj.weight") != null or
+                std.mem.indexOf(u8, t.name, "markov_head.hidden_out.weight") != null;
+            var gpu_addr: u64 = 0;
+            var t_slab_idx: u16 = 0;
+            var t_slab_off: u64 = 0;
+            var t_is_vram: bool = false;
+            if (use_discrete and !need_host) {
+                if (try self.allocVramAndUpload(staging_opt.?, src)) |vs| {
+                    gpu_addr = vs.addr;
+                    t_slab_idx = vs.slab_idx;
+                    t_slab_off = vs.slab_off;
+                    t_is_vram = true;
+                }
+            }
+            if (gpu_addr == 0) {
+                const slot = try self.allocBytes(src.len);
+                @memcpy(slot.dst[0..src.len], src);
+                gpu_addr = slot.addr;
+                t_slab_idx = slot.slab_idx;
+                t_slab_off = slot.slab_off;
+            }
+            sf.releaseTensorPages(t);
 
             const key_copy = try self.allocator.dupe(u8, t.name);
             try self.owned_keys.append(self.allocator, key_copy);
@@ -205,11 +233,14 @@ pub const WeightStore = struct {
             for (0..nd) |i| shape[i] = t.shape[i];
 
             try self.map.put(key_copy, .{
-                .addr = slot.addr,
+                .addr = gpu_addr,
                 .bytes = src.len,
                 .dtype = dt_copy,
                 .shape = shape,
                 .ndim = @intCast(nd),
+                .slab_idx = t_slab_idx,
+                .is_vram = t_is_vram,
+                .slab_off = t_slab_off,
             });
             loaded += 1;
         }
@@ -303,11 +334,26 @@ pub const WeightStore = struct {
                     }
                     if (skip) continue;
 
-                    const is_routed_moe = std.mem.indexOf(u8, t.name, ".switch_mlp.") != null;
+                    const is_switch_moe = std.mem.indexOf(u8, t.name, ".switch_mlp.") != null;
+                    const is_inkling_moe = std.mem.indexOf(u8, t.name, ".mlp.experts.") != null;
+                    const is_routed_moe = is_switch_moe or is_inkling_moe;
                     const is_embed = std.mem.indexOf(u8, t.name, "embed_tokens") != null;
-                    const is_mtp_moe = is_routed_moe and std.mem.startsWith(u8, t.name, "mtp.");
+                    const is_mtp_moe = is_switch_moe and (std.mem.startsWith(u8, t.name, "mtp.") or std.mem.indexOf(u8, t.name, ".mtp.") != null);
+                    // For Inkling-2-Mini, core layers 6..17 are looped 3x/token (75% of all MoE visits!) -> Pass 1 VRAM priority!
+                    const is_inkling_core_moe = is_inkling_moe and blk: {
+                        const marker = ".layers.";
+                        if (std.mem.indexOf(u8, t.name, marker)) |pos| {
+                            const rest = t.name[pos + marker.len ..];
+                            if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+                                if (std.fmt.parseInt(u32, rest[0..dot], 10)) |lidx| {
+                                    break :blk (lidx >= 6 and lidx < 18);
+                                } else |_| {}
+                            }
+                        }
+                        break :blk false;
+                    };
                     if (use_discrete) {
-                        const target_pass: usize = if (!is_routed_moe and !is_embed) 0 else if (is_mtp_moe) 1 else 2;
+                        const target_pass: usize = if (!is_routed_moe and !is_embed) 0 else if (is_mtp_moe or is_inkling_core_moe) 1 else 2;
                         if (pass != target_pass) continue;
                     }
 
@@ -316,7 +362,7 @@ pub const WeightStore = struct {
                     var t_slab_idx: u16 = 0;
                     var t_slab_off: u64 = 0;
                     var t_is_vram: bool = false;
-                    const skip_vram = is_embed or (is_routed_moe and self.keep_trunk_moe_in_ram);
+                    const skip_vram = is_embed or (is_routed_moe and !is_mtp_moe and self.keep_trunk_moe_in_ram);
                     if (use_discrete and src.len >= 65536 and !skip_vram) {
                         if (try self.allocVramAndUpload(staging_opt.?, src)) |vs| {
                             gpu_addr = vs.addr;
