@@ -162,9 +162,10 @@ pub const VkCtx = struct {
         props2.pNext = &subgroup_props;
         vk.vkGetPhysicalDeviceProperties2(phys, &props2);
 
-        // Check optional device extensions (VK_KHR_cooperative_matrix, VK_EXT_memory_budget)
+        // Check optional device extensions (VK_KHR_cooperative_matrix, VK_KHR_shader_bfloat16, VK_EXT_memory_budget)
         var ext_count: u32 = 0;
         var has_coop_ext = false;
+        var has_bf16_ext = false;
         var has_mem_budget_ext = false;
         if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &ext_count, null) == vk.VK_SUCCESS and ext_count > 0) {
             var ext_buf: [1024]vk.VkExtensionProperties = undefined;
@@ -175,6 +176,8 @@ pub const VkCtx = struct {
                     const name_slice = std.mem.sliceTo(&ep.extensionName, 0);
                     if (std.mem.eql(u8, name_slice, "VK_KHR_cooperative_matrix")) {
                         has_coop_ext = true;
+                    } else if (std.mem.eql(u8, name_slice, "VK_KHR_shader_bfloat16")) {
+                        has_bf16_ext = true;
                     } else if (std.mem.eql(u8, name_slice, "VK_EXT_memory_budget")) {
                         has_mem_budget_ext = true;
                     }
@@ -182,13 +185,17 @@ pub const VkCtx = struct {
             }
         }
 
-        // Query Vulkan 1.1 / 1.2 / 1.3 + CooperativeMatrix features
+        // Query Vulkan 1.1 / 1.2 / 1.3 + CooperativeMatrix + ShaderBfloat16 features
+        var f_bf16 = std.mem.zeroes(vk.VkPhysicalDeviceShaderBfloat16FeaturesKHR);
+        f_bf16.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+
         var f_coop = std.mem.zeroes(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
         f_coop.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        if (has_bf16_ext) f_coop.pNext = &f_bf16;
 
         var f13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
         f13.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        if (has_coop_ext) f13.pNext = &f_coop;
+        if (has_coop_ext) f13.pNext = &f_coop else if (has_bf16_ext) f13.pNext = &f_bf16;
 
         var f12 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan12Features);
         f12.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -271,8 +278,18 @@ pub const VkCtx = struct {
             }
         }
 
+        const enable_bf16 = enable_coop and has_bf16_ext and has_coop_bf16 and
+            f_bf16.shaderBFloat16Type == vk.VK_TRUE and
+            f_bf16.shaderBFloat16CooperativeMatrix == vk.VK_TRUE;
+
+        var en_bf16 = std.mem.zeroes(vk.VkPhysicalDeviceShaderBfloat16FeaturesKHR);
+        en_bf16.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+        en_bf16.shaderBFloat16Type = if (enable_bf16) vk.VK_TRUE else vk.VK_FALSE;
+        en_bf16.shaderBFloat16CooperativeMatrix = if (enable_bf16) vk.VK_TRUE else vk.VK_FALSE;
+
         var en_coop = std.mem.zeroes(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
         en_coop.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        if (enable_bf16) en_coop.pNext = &en_bf16;
         en_coop.cooperativeMatrix = if (enable_coop) vk.VK_TRUE else vk.VK_FALSE;
 
         var en13 = std.mem.zeroes(vk.VkPhysicalDeviceVulkan13Features);
@@ -315,7 +332,16 @@ pub const VkCtx = struct {
             .pQueuePriorities = &q_prio,
         };
 
-        const dev_exts = [_][*:0]const u8{"VK_KHR_cooperative_matrix"};
+        var dev_exts: [2][*:0]const u8 = undefined;
+        var dev_ext_count: u32 = 0;
+        if (enable_coop) {
+            dev_exts[dev_ext_count] = "VK_KHR_cooperative_matrix";
+            dev_ext_count += 1;
+        }
+        if (enable_bf16) {
+            dev_exts[dev_ext_count] = "VK_KHR_shader_bfloat16";
+            dev_ext_count += 1;
+        }
         const dev_ci = vk.VkDeviceCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .pNext = &en11,
@@ -324,8 +350,8 @@ pub const VkCtx = struct {
             .pQueueCreateInfos = &q_ci,
             .enabledLayerCount = 0,
             .ppEnabledLayerNames = null,
-            .enabledExtensionCount = if (enable_coop) 1 else 0,
-            .ppEnabledExtensionNames = if (enable_coop) &dev_exts else null,
+            .enabledExtensionCount = dev_ext_count,
+            .ppEnabledExtensionNames = if (dev_ext_count > 0) &dev_exts else null,
             .pEnabledFeatures = &en_core,
         };
 
@@ -463,7 +489,7 @@ pub const VkCtx = struct {
             .has_coop_mat = enable_coop,
             .has_coop_mat_16x16 = has_coop_16x16,
             .has_coop_mat_8x16 = has_coop_8x16,
-            .has_coop_mat_bf16 = has_coop_bf16,
+            .has_coop_mat_bf16 = enable_bf16,
             .has_apple_frag_rc = (props2.properties.vendorID == 0x106B),
         };
         for (props2.properties.deviceName, 0..) |ch, i| {

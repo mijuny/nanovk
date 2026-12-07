@@ -1832,6 +1832,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Loaded Qwen4 Tiktoken vocab ({d} tokens) in {d:.1} ms\n", .{ tok_mod.VOCAB_SIZE, ms });
         try tok.runGoldenSelfTest(allocator);
         try chat_mod.runSelfTest(allocator, &tok);
+    } else if (std.mem.eql(u8, cmd, "xmx-test")) {
+        var ctx = try vk_ctx.VkCtx.init();
+        defer ctx.deinit();
+        try qwen4.runXmxSelfTest(&ctx);
     } else if (std.mem.eql(u8, cmd, "serve")) {
         if (args.len < 3) return error.MissingArgs;
         var cfg = server_mod.ServeConfig{ .model_dir = args[2] };
