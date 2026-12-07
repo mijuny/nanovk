@@ -363,7 +363,10 @@ pub const WeightStore = struct {
                     var t_slab_idx: u16 = 0;
                     var t_slab_off: u64 = 0;
                     var t_is_vram: bool = false;
-                    const skip_vram = is_embed or (is_routed_moe and !is_mtp_moe and !is_inkling_l23_moe and self.keep_trunk_moe_in_ram);
+                    // Pinning all 256 MTP routed experts (~432 MiB) in VRAM helps 12-16+ GB GPUs (0.33 ms draft)
+                    // while on 8 GB GPUs those ~230 slots are far more valuable in the 40-layer trunk HotExpertCache.
+                    const pin_mtp_vram = self.vram_budget_bytes >= 6 * 1024 * 1024 * 1024;
+                    const skip_vram = is_embed or (is_routed_moe and !(is_mtp_moe and pin_mtp_vram) and !is_inkling_l23_moe and self.keep_trunk_moe_in_ram);
                     if (use_discrete and src.len >= 65536 and !skip_vram) {
                         if (try self.allocVramAndUpload(staging_opt.?, src)) |vs| {
                             gpu_addr = vs.addr;
