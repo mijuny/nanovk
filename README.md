@@ -88,22 +88,25 @@ Measured on Arch/Omarchy Linux (`roihu`: x86_64, 64 GiB RAM, **NVIDIA GeForce RT
 
 Measured on Arch/Omarchy Linux (`tuli`: ASUS ExpertBook B9406CAA, Intel Core Ultra X7 358H, **Intel Arc B390** Panther Lake / Xe3 iGPU, 30.6 GiB LPDDR5x UMA, `22.97 GiB` ANV `DEVICE_LOCAL` heap, `ttm.pages_limit=6291456` [24 GiB], plugged in `AC=1`).
 
-| Model & Workload (`intel-xe3` Baseline) | Measured (`AC=1`) | Notes |
-|---|---:|---|
-| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`8x16x16` BF16 XMX) | **657.2 tok/s** (`779.1 ms`) | **6.14x** over `S=16` (`107.1 tok/s`), `next_tok=271`, `cos=0.955–0.959` |
-| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`, 128 tok, Q8_0 KV) | **38.56 tok/s** (`25.93 ms/tok`) | `accept=77.8%`, `1.76 tok/rd`, `20.03 GiB` across 157 UMA slabs (`10.38 s` load) |
-| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=2`, 128 tok, Q8_0 KV) | **36.08 tok/s** (`27.72 ms/tok`) | **128/128 bit-exact** vs plain `S=1`, `accept=61.2%`, `2.19 tok/rd` |
-| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (128 tok, Q8_0 KV) | **29.13 tok/s** (`34.33 ms/tok`) | ~81% of physical LPDDR5x UMA roofline (`19.56 GiB` across 153 slabs) |
-| **Qwen4-35B-A3B** Live `:8098` Server + `pi` (`32K` Q8_0 KV) | **10.41 s** ready (`357.5 MiB` KV) | `/health`, `/v1/models`, `/v1/chat/completions`, and `pi` verified |
-| **Inkling-2-Mini** `S=1` / `S=4` / `S=8` Profile | **25.9 / 47.7 / 60.6 tok/s** | `16/16` `S=8` parity, `13/13` `Rewind(keep=3)` parity (`15.53 GiB` / 66 slabs) |
-| **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | **113.2 GB/s** (`HOST_CACHED`) / **113.9 GB/s** (`WC`) | `99.4–104.0 GB/s` on battery (`AC=0`) |
-| **Raw `8x16x16` BF16 XMX Microbench** (`AC=0`) | **24.5 TFLOPS** (`sg=32`) / **26.2 TFLOPS** (`sg=16`) | All 6/6 Qwen4 XMX prefill shaders pass `nanovk xmx-test` (`cos >= 0.999990`) |
+| Model & Workload (`intel-xe3`) | Initial Baseline (`AC=1`) | Optimized (`AC=1`) | Gain / Notes |
+|---|---:|---:|---|
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`8x16x16` BF16 XMX) | 657.2 tok/s (`779.1 ms`) | **909.5 tok/s** (`563.0 ms`) | **+38.4%** (**8.1x** vs `S=16`, **+24.6%** vs RTX 3070 Ti `730.1`), `next_tok=271`, `cos=0.9693` |
+| **Qwen4-35B-A3B** `30x GDN delta+rmsn` (Prefill `S=512`) | 77.9 ms (sequential) | **27.0–28.8 ms** (chunkwise WY XMX) | **2.7x–2.9x faster** (`qwen4_gdn_chunk_xmx`: `1.58–1.61 ms` vs `4.85–7.94 ms` seq) |
+| **Qwen4-35B-A3B** `40x MoE grp+gate_up` + `down_gemm` (`S=512`) | 233.0 + 111.0 ms | **169.4–171.9 + 88.1–89.5 ms** | **-84.5 ms** (single-pass SIMD16 Gate+Up, single-pass `sW0/sW1` Down, `uvec4` SLM) |
+| **Qwen4-35B-A3B** `10x FullAttention` (`S=512`, Q8_0 KV) | 57.0 ms | **40.0–41.0 ms** | **-29%** (`uvec4 ColumnMajor` K + subgroup-local `SG_BARRIER()`) |
+| **Qwen4-35B-A3B** Live `:8098` Server + `pi` (`32K` Q8_0 KV, MTP) | 10.41 s ready | **42.7–43.5 tok/s** (`spec=94–100%`) | `3,092`-tok real `pi` prompt prefill in `5.88 s`, `11.21 s` load (`357.5 MiB` KV) |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1` / `gamma=2`, 128 tok) | 38.56 / 36.08 tok/s | **35.7–38.6 / 36.62 tok/s** | **128/128 bit-exact** (`gamma=2` vs plain `S=1`, `2.23 tok/rd`), `20.03 GiB` / 157 slabs |
+| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (128 tok, Q8_0 KV) | 29.13 tok/s (`34.33 ms/tok`) | **28.6–29.1 tok/s** | ~81% of physical `113 GB/s` LPDDR5x UMA roofline (`19.56 GiB` / 153 slabs) |
+| **Inkling-2-Mini** `S=1` / `S=4` / `S=8` Profile | 25.9 / 47.7 / 60.6 tok/s | **26.1 / 51.3 / 62.4 tok/s** | `16/16` `S=8` parity, `13/13` `Rewind(keep=3)` parity (`15.53 GiB` / 66 slabs) |
+| **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | 113.2 / 113.9 GB/s | **113.2 GB/s** (`HOST_CACHED`) / **113.9 GB/s** (`WC`) | `99.4–104.0 GB/s` on battery (`AC=0`) |
+| **Affine8 `S=512` XMX Microbench** (`M=4096, K=2048`) | 2.61 ms (`3.30 TFLOPS`, `AC=0`) | **1.57 ms** (**5.46 TFLOPS**, `AC=1`) | **9.43x** over scalar `S8`; all **7/7** Qwen4 XMX shaders pass `nanovk xmx-test` (`cos >= 0.999995`) |
 
 ### Key Intel Xe3 / Mesa ANV Engineering Notes (`intel-xe3`)
 
-1. **Variable Subgroup Size Guard (`subgroupSizeControl`):** Mesa ANV on Xe3 reports `subgroupSize=32` with `min=16..max=32` and compiles some compute shaders at SIMD16 unless constrained; `vk_ctx.zig` forces `requiredSubgroupSize = 32` whenever `min != 32 || max != 32` for legacy SIMD32 shaders.
-2. **Native BF16 `8x16x16` XMX Prefill (`VK_KHR_shader_bfloat16`):** Intel Xe3 exposes `8x16x16` (`f16`/`bf16` -> `f32`) and `8x16x32` (`s8`/`u8` -> `s32`) cooperative matrices rather than `16x16x16`. Six stacked `8x16x16` BF16 XMX shaders (`*_xmx.comp`) are auto-selected when `!has_coop_mat_16x16 && has_coop_mat_8x16 && has_coop_mat_bf16`.
-3. **UMA Slab Packing & Linux TTM Limit:** Exact-sizing `>= 64 MiB` UMA tensors + `128 MiB` pack slabs in `weights.zig` saves `8.81 GiB` on Inkling-2-Mini (`24.53 -> 15.72 GiB`) and `3.30 GiB` on Qwen4-35B-A3B (`23.50 -> 20.20 GiB`). On 30 GiB Linux laptops, raising the default 50% `drm/ttm` cap via `ttm.pages_limit=6291456` (24 GiB) unlocks the full `22.97 GiB` ANV heap.
+1. **Variable Subgroup Size Control (`createPipelineSubgroup16` / `force32`):** Mesa ANV on Xe3 reports `subgroupSize=32` with `min=16..max=32`. `vk_ctx.zig` forces `requiredSubgroupSize = 32` for SIMD32-assumed kernels and explicitly selects native Xe3 **`SIMD16`** (`createPipelineSubgroup16()`) for register-heavy single-pass fused `qwen4_moe_gate_up_gemm_xmx`, eliminating GRF spills (`233 -> 170 ms`) while keeping `sg=32` where 4-subgroup `matB` reuse wins (`moe_down`, `qmm_affine8`, `attn_flash`).
+2. **Native BF16 `8x16x16` XMX Prefill + Zero-Unpack `uvec4` SLM:** Eight `8x16x16` BF16 XMX shaders (`*_xmx.comp`) are auto-selected when `!has_coop_mat_16x16 && has_coop_mat_8x16 && has_coop_mat_bf16`: direct 128-bit `uvec4` loads with `gl_CooperativeMatrixLayoutColumnMajor` (zero bit-unpacking/transpose on activations & K), 128-bit `uvec4` packed dequant stores into `< 24 KiB` SLM (2 WGs/Xe-core in 48 KiB SLM), `BK=64` matching `group_size=64`, and subgroup-private `SG_BARRIER()` epilogues.
+3. **Chunkwise WY XMX GatedDeltaNet Prefill (`C=32`):** Two-pass `qwen4_gdn_wy_prep_xmx` (parallel block-2x16 lower-triangular inversion in 15 parallel steps + XMX `M10 = M11 @ (-A10) @ M00`, `0.50 ms`) and `qwen4_gdn_chunk_xmx` (holds `[32_dv, 128_dk]` FP32 state in 8 XMX accumulators across all chunks in `< 24 KiB` SLM with zero inter-chunk RAM traffic, `1.08–1.11 ms`) replace sequential token recurrence for `S >= 64`, reusing `pl.moe_down_tmp` (`9.06 MiB` of `16 MiB` scratch).
+4. **UMA Slab Packing, L2 Expert Caching & Linux TTM Limit:** Exact-sizing `>= 64 MiB` UMA tensors + `128 MiB` pack slabs in `weights.zig` saves `8.81 GiB` on Inkling-2-Mini (`24.53 -> 15.72 GiB`) and `3.30 GiB` on Qwen4-35B-A3B (`23.50 -> 20.20 GiB`). Discrete-GPU `moe_*_s2` expert-dedup shaders are intentionally kept off on UMA (measured `1.4x–2.0x` slower on Arc B390 because L2 already caches shared experts across parallel WGs). On 30 GiB Linux laptops, `ttm.pages_limit=6291456` (24 GiB) unlocks the full `22.97 GiB` ANV heap.
 
 ---
 
