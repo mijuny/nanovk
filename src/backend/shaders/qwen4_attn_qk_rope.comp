@@ -58,6 +58,7 @@ void main() {
     uint my_pos = p.pos0 + s;
 
     if (wg < 16u) {
+        if (p.q_out_addr == 0ul) return;
         uint h = wg;
         float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[s * 8192u + h * 512u + tid]);
         float rot = norm_partial_rope(v, p.q_norm_addr, my_pos, tid);

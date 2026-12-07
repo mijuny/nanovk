@@ -223,6 +223,7 @@ void main() {
             uint out_base = s * 8u;
             UintBufWO(p.idx_out_addr).v[out_base + lane] = my_top_idx;
             F32BufWO(p.w_out_addr).v[out_base + lane] = ev / sum_e;
+            if (p.w_addr != 0ul) atomicAdd(UintBufRW(p.w_addr).v[my_top_idx], 1u);
         }
     }
 }

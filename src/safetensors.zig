@@ -20,6 +20,7 @@ pub const TensorMeta = struct {
 
 pub const SafetensorsFile = struct {
     allocator: std.mem.Allocator,
+    fd: c_int,
     mapped: []align(std.heap.page_size_min) const u8,
     data_base: usize,
     parsed_json: std.json.Parsed(std.json.Value),
@@ -31,7 +32,7 @@ pub const SafetensorsFile = struct {
 
         const fd = c.open(path_z.ptr, c.O_RDONLY);
         if (fd < 0) return error.FileOpenFailed;
-        defer _ = c.close(fd);
+        errdefer _ = c.close(fd);
 
         var st: c.struct_stat = undefined;
         if (c.fstat(fd, &st) != 0) return error.StatFailed;
@@ -114,6 +115,7 @@ pub const SafetensorsFile = struct {
 
         return SafetensorsFile{
             .allocator = allocator,
+            .fd = fd,
             .mapped = mapped,
             .data_base = 8 + @as(usize, @intCast(header_len)),
             .parsed_json = parsed,
@@ -127,10 +129,20 @@ pub const SafetensorsFile = struct {
         return self.mapped[s..e];
     }
 
+    /// Evicts a copied tensor's clean file pages from the Linux page cache (preserving PLE shards
+    /// in the same file!) so loading 20+ GiB checkpoints never doubles RAM footprint or triggers swap.
+    pub fn releaseTensorPages(self: *const SafetensorsFile, meta: TensorMeta) void {
+        const len = meta.data_end - meta.data_start;
+        if (len < 65536) return;
+        const off = @as(u64, self.data_base) + meta.data_start;
+        _ = c.posix_fadvise(self.fd, @intCast(off), @intCast(len), c.POSIX_FADV_DONTNEED);
+    }
+
     pub fn deinit(self: *SafetensorsFile) void {
         for (self.tensors) |t| self.allocator.free(t.shape);
         self.allocator.free(self.tensors);
         self.parsed_json.deinit();
         _ = c.munmap(@constCast(@ptrCast(self.mapped.ptr)), self.mapped.len);
+        _ = c.close(self.fd);
     }
 };

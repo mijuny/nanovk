@@ -107,33 +107,42 @@ fn cmdInfo() !void {
     const inf = ctx.info;
     std.debug.print(
         \\nanovk Vulkan BDA Device Info
-        \\  device                  : {s}
+        \\  device                  : {s} (vendor 0x{x})
         \\  driverVersion           : {d}
+        \\  discreteGpu             : {}
         \\  maxStorageBufferRange   : {d} bytes ({d:.2} GiB)
         \\  maxPushConstantsSize    : {d} bytes
         \\  maxComputeSharedMemory  : {d} bytes
         \\  subgroupSize            : {d}
         \\  timestampPeriod         : {d:.3} ns
-        \\  heap[0] UMA size        : {d:.2} GiB
+        \\  deviceLocal VRAM        : {d:.2} GiB (avail {d:.2} GiB)
+        \\  hostVisible RAM         : {d:.2} GiB
         \\  bufferDeviceAddress     : {}
         \\  shaderFloat16           : {}
         \\  storageBuffer16BitAccess: {}
         \\  storageBuffer8BitAccess : {}
+        \\  cooperativeMatrix       : {} (appleFragRc={})
         \\
     , .{
         inf.nameSlice(),
+        inf.vendor_id,
         inf.driver_version,
+        inf.is_discrete,
         inf.max_storage_buffer_range,
         @as(f64, @floatFromInt(inf.max_storage_buffer_range)) / (1024.0 * 1024.0 * 1024.0),
         inf.max_push_constants_size,
         inf.max_shared_memory_size,
         inf.subgroup_size,
         inf.timestamp_period_ns,
-        @as(f64, @floatFromInt(inf.heap0_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(inf.device_local_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(inf.device_local_avail_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(inf.host_visible_bytes)) / (1024.0 * 1024.0 * 1024.0),
         inf.has_bda,
         inf.has_fp16,
         inf.has_storage_16bit,
         inf.has_storage_8bit,
+        inf.has_coop_mat,
+        inf.has_apple_frag_rc,
     });
 }
 
@@ -145,16 +154,20 @@ fn cmdMembw(mb: u64, iters: u32) !void {
     const num_vec4: u32 = @intCast(bytes / 16);
     const workgroups: u32 = 4096;
 
-    const src = try ctx.allocBuf(bytes);
+    const src = try ctx.allocDeviceBuf(bytes);
     defer ctx.freeBuf(src);
     const dst = try ctx.allocBuf(@as(u64, workgroups) * 4);
     defer ctx.freeBuf(dst);
 
-    // Touch pages so UMA backing memory is faulted in before timing
-    const words = src.asSlice(u32);
-    var i: usize = 0;
-    while (i < words.len) : (i += 1024) {
-        words[i] = @truncate(i ^ 0xA5A5A5A5);
+    if (src.is_host_visible) {
+        // Touch pages so UMA backing memory is faulted in before timing
+        const words = src.asSlice(u32);
+        var i: usize = 0;
+        while (i < words.len) : (i += 1024) {
+            words[i] = @truncate(i ^ 0xA5A5A5A5);
+        }
+    } else {
+        try ctx.zeroBuf(src, 0, src.size);
     }
 
     const pipe = try ctx.createPipeline(&spv_membw, @sizeOf(MembwPush));
@@ -606,6 +619,7 @@ fn cmdQwen4Gen(
         cur_tok = last_res.next_toks[0];
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     if (logits_out_path) |lp| {
         const logits_f32 = model.logitsF32Slice();
@@ -624,6 +638,7 @@ fn cmdQwen4Gen(
         last_res = try model.stepBatch(&one, true, false, false);
         cur_tok = last_res.next_toks[0];
         try gen_ids.append(allocator, cur_tok);
+        if ((generated & 31) == 0) _ = model.syncHotExperts();
     }
     const dec_ns = nowNs() - t_dec0;
     const dec_tokens = if (max_tokens > 1) max_tokens - 1 else 1;
@@ -637,11 +652,12 @@ fn cmdQwen4Gen(
         last_res.dispatches,
         last_res.barriers,
     });
-    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("Decode ({d} tok): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotExpertHitRatePct(),
     });
     std.debug.print("Generated IDs:", .{});
     for (gen_ids.items) |id| {
@@ -700,6 +716,7 @@ fn cmdQwen4Mtp(
         off += n;
     }
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    _ = model.syncHotExperts();
 
     var gen_ids: std.ArrayList(u32) = .empty;
     defer gen_ids.deinit(allocator);
@@ -1013,6 +1030,7 @@ fn cmdQwen4Mtp(
         rounds += 1;
         total_drafted += num_draft;
         total_accepted += n_acc;
+        if ((rounds & 15) == 0) _ = model.syncHotExperts();
     }
     if (pending_commit) |pc| {
         const tc0 = nowNs();
@@ -1032,13 +1050,14 @@ fn cmdQwen4Mtp(
         pre_ms,
         @as(f64, @floatFromInt(prompt_ids.items.len)) * 1000.0 / @max(pre_ms, 0.001),
     });
-    std.debug.print("Qwen4 MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok)\n", .{
+    std.debug.print("Qwen4 MTP Decode ({d} tok, gamma={d}, {d} rounds): {d:.2} ms -> {d:.2} tok/s ({d:.2} ms/tok) | hot_vram={d:.1}%\n", .{
         dec_tokens,
         max_draft,
         rounds,
         dec_ms,
         dec_tps,
         dec_ms / @as(f64, @floatFromInt(dec_tokens)),
+        model.hotExpertHitRatePct(),
     });
     std.debug.print("  accept={d}/{d} ({d:.1}%), avg_emit={d:.2} tok/round | draft={d:.2} ms/rd, verify={d:.2} ms/rd, commit={d:.2} ms/rd\n", .{
         total_accepted,
@@ -1420,7 +1439,7 @@ fn cmdQwen4Dflash2(allocator: std.mem.Allocator, model_dir: []const u8, dflash2_
     std.debug.print("\n", .{});
 }
 
-fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, anec_dir: []const u8) !void {
+fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, anec_dir_opt: ?[]const u8) !void {
     var ctx = try vk_ctx.VkCtx.init();
     defer ctx.deinit();
 
@@ -1429,29 +1448,36 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     defer model.deinit();
     model.startPleBackgroundWarmup();
     if (std.c.getenv("NANOVK_WAIT_PLE") != null) model.waitPleWarmup();
-    model.waitPleWarmup();
     const load_s = @as(f64, @floatFromInt(nowNs() - t_load0)) / 1e9;
 
-    const t_ane0 = nowNs();
-    var ane_lib = try ane_ctx.AneLib.open();
-    defer ane_lib.close();
-    var ane_bank = try qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib, anec_dir);
-    defer ane_bank.deinit();
-    const ane_load_s = @as(f64, @floatFromInt(nowNs() - t_ane0)) / 1e9;
-    const handles: u32 = 160 +
-        @as(u32, if (ane_bank.has_gdn_z) 60 else 0) +
-        @as(u32, if (ane_bank.has_gdn_out) 60 else 0) +
-        @as(u32, if (ane_bank.has_gdn_qkv) 30 else 0) +
-        @as(u32, if (ane_bank.has_attn_q) 10 else 0);
-    std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: SE=1 gdn_z={d} gdn_out={d} gdn_qkv={d} attn_q={d}, {d} handles)\n", .{
-        load_s,
-        ane_load_s,
-        @intFromBool(ane_bank.has_gdn_z),
-        @intFromBool(ane_bank.has_gdn_out),
-        @intFromBool(ane_bank.has_gdn_qkv),
-        @intFromBool(ane_bank.has_attn_q),
-        handles,
-    });
+    var ane_lib_opt: ?ane_ctx.AneLib = null;
+    var ane_bank_opt: ?qwen4_ane.AneSharedExpertBank = null;
+    defer if (ane_lib_opt) |*al| al.close();
+    defer if (ane_bank_opt) |*ab| ab.deinit();
+
+    if (anec_dir_opt) |anec_dir| {
+        const t_ane0 = nowNs();
+        ane_lib_opt = try ane_ctx.AneLib.open();
+        ane_bank_opt = try qwen4_ane.AneSharedExpertBank.init(allocator, &ane_lib_opt.?, anec_dir);
+        const ane_bank = ane_bank_opt.?;
+        const ane_load_s = @as(f64, @floatFromInt(nowNs() - t_ane0)) / 1e9;
+        const handles: u32 = 160 +
+            @as(u32, if (ane_bank.has_gdn_z) 60 else 0) +
+            @as(u32, if (ane_bank.has_gdn_out) 60 else 0) +
+            @as(u32, if (ane_bank.has_gdn_qkv) 30 else 0) +
+            @as(u32, if (ane_bank.has_attn_q) 10 else 0);
+        std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: SE=1 gdn_z={d} gdn_out={d} gdn_qkv={d} attn_q={d}, {d} handles)\n", .{
+            load_s,
+            ane_load_s,
+            @intFromBool(ane_bank.has_gdn_z),
+            @intFromBool(ane_bank.has_gdn_out),
+            @intFromBool(ane_bank.has_gdn_qkv),
+            @intFromBool(ane_bank.has_attn_q),
+            handles,
+        });
+    } else {
+        std.debug.print("Loaded Qwen4 ({d:.2} s, GPU-only prefill benchmark)\n", .{load_s});
+    }
 
     // Deterministic 512-token prompt (repeating realistic ChatML + code tokens)
     const base_seq = [_]u32{
@@ -1466,9 +1492,10 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     prompt[510] = 248045;
     prompt[511] = 74455;
 
-    // Warmup PLE pages & GPU pipelines
+    // Warmup PLE pages, GPU pipelines, & HotExpertCache
     model.resetCache();
     _ = try model.prefillChunk(&prompt, true, false, null);
+    _ = model.syncHotExperts();
 
     // 1. Baseline: S=16 chunked GPU-only (31x16 + 15 + 1 so S=1 writes exact logits_f32!)
     model.resetCache();
@@ -1501,6 +1528,38 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     const logits_gpu512 = try allocator.dupe(f32, model.logitsF32Slice());
     defer allocator.free(logits_gpu512);
 
+    const cosSim = struct {
+        fn f(a: []const f32, b: []const f32) struct { cos: f64, max_abs: f32 } {
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var mx: f32 = 0.0;
+            for (a, b) |x, y| {
+                dot += @as(f64, x) * @as(f64, y);
+                na += @as(f64, x) * @as(f64, x);
+                nb += @as(f64, y) * @as(f64, y);
+                const d = @abs(x - y);
+                if (d > mx) mx = d;
+            }
+            return .{ .cos = dot / (@sqrt(na) * @sqrt(nb) + 1e-12), .max_abs = mx };
+        }
+    }.f;
+
+    const cmp_g = cosSim(logits_s16, logits_gpu512);
+
+    if (ane_bank_opt == null) {
+        std.debug.print("\n=== Qwen4-35B-A3B 512-Token Prefill Benchmark ===\n", .{});
+        std.debug.print("1. GPU-only S=16x32:          {d:7.2} ms ({d:6.1} tok/s) | next_tok={d}\n", .{
+            ms_s16, 512000.0 / ms_s16, tok_s16,
+        });
+        std.debug.print("2. GPU-only S=512 (1 submit): {d:7.2} ms ({d:6.1} tok/s) | ple={d:.2} ms | next_tok={d} | vs S=16 cos={d:.6}, max_abs={d:.4}\n", .{
+            ms_gpu512, 512000.0 / ms_gpu512, gpu512_ple_sum / 3.0, tok_gpu512, cmp_g.cos, cmp_g.max_abs,
+        });
+        try model.profilePrefill512();
+        return;
+    }
+
+    const ane_bank = ane_bank_opt.?;
     // Quick sanity check: compare Dual-ANE vs GPU Shared Expert on layer 0 directly using the live mixed buffer!
     {
         const ps = model.prefill_scratch.?;
@@ -1559,24 +1618,6 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
     const st1_b = ane_ctx.readStats(1);
     const logits_ane512 = model.logitsF32Slice();
 
-    const cosSim = struct {
-        fn f(a: []const f32, b: []const f32) struct { cos: f64, max_abs: f32 } {
-            var dot: f64 = 0.0;
-            var na: f64 = 0.0;
-            var nb: f64 = 0.0;
-            var mx: f32 = 0.0;
-            for (a, b) |x, y| {
-                dot += @as(f64, x) * @as(f64, y);
-                na += @as(f64, x) * @as(f64, x);
-                nb += @as(f64, y) * @as(f64, y);
-                const d = @abs(x - y);
-                if (d > mx) mx = d;
-            }
-            return .{ .cos = dot / (@sqrt(na) * @sqrt(nb) + 1e-12), .max_abs = mx };
-        }
-    }.f;
-
-    const cmp_g = cosSim(logits_s16, logits_gpu512);
     const cmp_a = cosSim(logits_gpu512, logits_ane512);
 
     const ms_ane512 = ane512_tot / 3.0;
@@ -1758,8 +1799,9 @@ pub fn main(init: std.process.Init) !void {
         const gflops: f64 = if (args.len >= 5) try std.fmt.parseFloat(f64, args[4]) else 0.0;
         try cmdAneBench(allocator, args[2], iters, gflops);
     } else if (std.mem.eql(u8, cmd, "qwen4-prefill-bench")) {
-        if (args.len < 4) return error.MissingArgs;
-        try cmdQwen4PrefillBench(allocator, args[2], args[3]);
+        if (args.len < 3) return error.MissingArgs;
+        const anec_opt: ?[]const u8 = if (args.len >= 4) args[3] else null;
+        try cmdQwen4PrefillBench(allocator, args[2], anec_opt);
     } else if (std.mem.eql(u8, cmd, "qwen4-dflash2")) {
         if (args.len < 6) return error.MissingArgs;
         const max_tok = try std.fmt.parseInt(u32, args[5], 10);

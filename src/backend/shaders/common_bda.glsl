@@ -58,6 +58,14 @@ layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8B
     uint8_t v[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8BufRO {
+    int8_t v[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8BufWO {
+    int8_t v[];
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32BufRO {
     float v[];
 };

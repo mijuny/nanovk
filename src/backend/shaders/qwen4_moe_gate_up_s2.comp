@@ -1,0 +1,137 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Qwen4 S=2..8 Expert-Deduplicated MoE Fused Affine4 (g=64) Gate + Up + SiLU*Up!
+// Any expert routed by multiple tokens in [0..S-1] is loaded ONCE from PCIe/VRAM and applied to all matching tokens!
+// Duplicate token slots whose expert already ran in an earlier token exit immediately (zero weight reads!).
+// Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128).
+// Dispatch: (ceil(H / 4), S * 8, 1) = (128, S * 8, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;       // bf16 [S, K] (K = 2048)
+    uint64_t gw_addr;      // u32 [256, H, K/8]
+    uint64_t gs_addr;      // bf16 [256, H, K/64]
+    uint64_t gb_addr;      // bf16 [256, H, K/64]
+    uint64_t uw_addr;      // u32 [256, H, K/8]
+    uint64_t us_addr;      // bf16 [256, H, K/64]
+    uint64_t ub_addr;      // bf16 [256, H, K/64]
+    uint64_t idx_addr;     // u32 [S, 8]
+    uint64_t out_addr;     // bf16 [S, 8, H] (H = 512)
+    uint H;                // 512
+    uint K;                // 2048
+    uint top_k;            // 8
+    uint group_size;       // 64
+    uint64_t cache_slot_addr; // u32[256] hot-expert VRAM slot (0xFFFFFFFF=RAM), or 0 if disabled
+    uint64_t cache_pool_addr; // layer VRAM expert pool base (slot * 0x1B0000)
+} p;
+
+void main() {
+    uint j = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (j >= p.H) return;
+
+    uint slot = gl_WorkGroupID.y; // 0 .. S*8 - 1
+    uint S = gl_NumWorkGroups.y >> 3u;
+    uint s_primary = slot >> 3u;
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    uint expert = idx_b.v[slot];
+
+    // If any earlier token already selected this expert, exit immediately (zero weight reads!)
+    uint prior_end = s_primary << 3u;
+    for (uint k0 = 0u; k0 < prior_end; ++k0) {
+        if (idx_b.v[k0] == expert) return;
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    uint wpr = p.K >> 3u;               // 256 uvec4/row
+    uint gpr = p.K >> 6u;               // 32 groups/row
+
+    uint cslot = (p.cache_slot_addr != 0ul) ? UintBufRO(p.cache_slot_addr).v[expert] : 0xFFFFFFFFu;
+    bool in_vram = (cslot != 0xFFFFFFFFu);
+    uint64_t sb = p.cache_pool_addr + uint64_t(cslot) * 0x1B0000ul;
+    uint row = in_vram ? j : (expert * p.H + j);
+    uint w_v4_base = row * (wpr >> 2u); // 64 uvec4/row
+    uint g_base = row * gpr;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO gw_v4 = Uvec4BufRO(in_vram ? (sb + 0x000000ul) : p.gw_addr);
+    U16BufRO gs = U16BufRO(in_vram ? (sb + 0x080000ul) : p.gs_addr);
+    U16BufRO gb = U16BufRO(in_vram ? (sb + 0x088000ul) : p.gb_addr);
+    Uvec4BufRO uw_v4 = Uvec4BufRO(in_vram ? (sb + 0x090000ul) : p.uw_addr);
+    U16BufRO us = U16BufRO(in_vram ? (sb + 0x110000ul) : p.us_addr);
+    U16BufRO ub = U16BufRO(in_vram ? (sb + 0x118000ul) : p.ub_addr);
+
+    uint g0 = lane >> 1u;
+    uint g1 = 16u + g0;
+    float sc_g0 = bf16_to_f32(gs.v[g_base + g0]);
+    float bi_g0 = bf16_to_f32(gb.v[g_base + g0]);
+    float sc_g1 = bf16_to_f32(gs.v[g_base + g1]);
+    float bi_g1 = bf16_to_f32(gb.v[g_base + g1]);
+    float sc_u0 = bf16_to_f32(us.v[g_base + g0]);
+    float bi_u0 = bf16_to_f32(ub.v[g_base + g0]);
+    float sc_u1 = bf16_to_f32(us.v[g_base + g1]);
+    float bi_u1 = bf16_to_f32(ub.v[g_base + g1]);
+
+    // Coalesced 512-byte warp loads (4 full 128B cache lines per LDG.E.128!)
+    uvec4 gwa = gw_v4.v[w_v4_base + lane];
+    uvec4 gwb = gw_v4.v[w_v4_base + 32u + lane];
+    uvec4 uwa = uw_v4.v[w_v4_base + lane];
+    uvec4 uwb = uw_v4.v[w_v4_base + 32u + lane];
+
+#define ACC_W8(XGRP, OFF, PG, PU, DG, DU, XSUM) { \
+    uvec4 xv = x_v4.v[(XGRP) + (OFF)]; \
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+    (XSUM) += (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
+    (DG) += x0 * float(((PG) >>  0u) & 0xFu) + x1 * float(((PG) >>  4u) & 0xFu) \
+          + x2 * float(((PG) >>  8u) & 0xFu) + x3 * float(((PG) >> 12u) & 0xFu) \
+          + x4 * float(((PG) >> 16u) & 0xFu) + x5 * float(((PG) >> 20u) & 0xFu) \
+          + x6 * float(((PG) >> 24u) & 0xFu) + x7 * float(((PG) >> 28u) & 0xFu); \
+    (DU) += x0 * float(((PU) >>  0u) & 0xFu) + x1 * float(((PU) >>  4u) & 0xFu) \
+          + x2 * float(((PU) >>  8u) & 0xFu) + x3 * float(((PU) >> 12u) & 0xFu) \
+          + x4 * float(((PU) >> 16u) & 0xFu) + x5 * float(((PU) >> 20u) & 0xFu) \
+          + x6 * float(((PU) >> 24u) & 0xFu) + x7 * float(((PU) >> 28u) & 0xFu); \
+}
+
+#define EVAL_TOKEN(S_TOK, OUT_SLOT) { \
+    uint _xa = (S_TOK) * wpr + lane * 4u; \
+    uint _xb = _xa + 128u; \
+    float _dga = 0.0, _dua = 0.0, _xsa = 0.0; \
+    float _dgb = 0.0, _dub = 0.0, _xsb = 0.0; \
+    ACC_W8(_xa, 0u, gwa.x, uwa.x, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 1u, gwa.y, uwa.y, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 2u, gwa.z, uwa.z, _dga, _dua, _xsa) \
+    ACC_W8(_xa, 3u, gwa.w, uwa.w, _dga, _dua, _xsa) \
+    ACC_W8(_xb, 0u, gwb.x, uwb.x, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 1u, gwb.y, uwb.y, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 2u, gwb.z, uwb.z, _dgb, _dub, _xsb) \
+    ACC_W8(_xb, 3u, gwb.w, uwb.w, _dgb, _dub, _xsb) \
+    float _gv = subgroupAdd(fma(_dga, sc_g0, _xsa * bi_g0) + fma(_dgb, sc_g1, _xsb * bi_g1)); \
+    float _uv = subgroupAdd(fma(_dua, sc_u0, _xsa * bi_u0) + fma(_dub, sc_u1, _xsb * bi_u1)); \
+    if (lane == 0u) { \
+        float _gf = bf16_to_f32(f32_to_bf16(_gv)); \
+        float _uf = bf16_to_f32(f32_to_bf16(_uv)); \
+        U16BufWO(p.out_addr).v[(OUT_SLOT) * p.H + j] = f32_to_bf16((_gf / (1.0 + exp(-_gf))) * _uf); \
+    } \
+}
+
+    EVAL_TOKEN(s_primary, slot)
+
+    for (uint s2 = s_primary + 1u; s2 < S; ++s2) {
+        uint base2 = s2 << 3u;
+        for (uint k2 = 0u; k2 < 8u; ++k2) {
+            if (idx_b.v[base2 + k2] == expert) {
+                EVAL_TOKEN(s2, base2 + k2)
+                break;
+            }
+        }
+    }
+#undef EVAL_TOKEN
+#undef ACC_W8
+}
