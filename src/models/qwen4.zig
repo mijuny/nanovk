@@ -38,6 +38,8 @@ const spv_hc_up_gemm_xmx align(4) = @embedFile("spv_qwen4_hc_up_gemm_xmx").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
 const spv_gdn_conv align(4) = @embedFile("spv_qwen4_gdn_conv").*;
 const spv_gdn_delta align(4) = @embedFile("spv_qwen4_gdn_delta").*;
+const spv_gdn_wy_prep_xmx align(4) = @embedFile("spv_qwen4_gdn_wy_prep_xmx").*;
+const spv_gdn_chunk_xmx align(4) = @embedFile("spv_qwen4_gdn_chunk_xmx").*;
 const spv_rmsnorm_gated align(4) = @embedFile("spv_qwen4_rmsnorm_gated").*;
 const spv_attn_qk_rope align(4) = @embedFile("spv_qwen4_attn_qk_rope").*;
 const spv_attn_qk_rope_q8 align(4) = @embedFile("spv_qwen4_attn_qk_rope_q8").*;
@@ -204,6 +206,27 @@ const GdnDeltaPush = extern struct {
     b_addr: u64,
     A_log_addr: u64,
     dt_bias_addr: u64,
+    state_addr: u64,
+    state_out_addr: u64,
+    y_addr: u64,
+    S: u32,
+    flags: u32,
+};
+
+const GdnWyPrepPush = extern struct {
+    qkv_addr: u64,
+    a_addr: u64,
+    b_addr: u64,
+    A_log_addr: u64,
+    dt_bias_addr: u64,
+    wy_addr: u64,
+    S: u32,
+    _pad: u32 = 0,
+};
+
+const GdnChunkXmxPush = extern struct {
+    qkv_addr: u64,
+    wy_addr: u64,
     state_addr: u64,
     state_out_addr: u64,
     y_addr: u64,
@@ -874,6 +897,8 @@ pub const Pipelines = struct {
     ple_post: vk_ctx.ComputePipeline,
     gdn_conv: vk_ctx.ComputePipeline,
     gdn_delta: vk_ctx.ComputePipeline,
+    gdn_wy_prep_xmx: ?vk_ctx.ComputePipeline,
+    gdn_chunk_xmx: ?vk_ctx.ComputePipeline,
     rmsnorm_gated: vk_ctx.ComputePipeline,
     attn_qk_rope: vk_ctx.ComputePipeline,
     attn_qk_rope_q8: vk_ctx.ComputePipeline,
@@ -938,6 +963,8 @@ pub const Pipelines = struct {
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
             .gdn_conv = try ctx.createPipeline(&spv_gdn_conv, @sizeOf(GdnConvPush)),
             .gdn_delta = try ctx.createPipeline(&spv_gdn_delta, @sizeOf(GdnDeltaPush)),
+            .gdn_wy_prep_xmx = if (use_xmx) try ctx.createPipeline(&spv_gdn_wy_prep_xmx, @sizeOf(GdnWyPrepPush)) else null,
+            .gdn_chunk_xmx = if (use_xmx) try ctx.createPipeline(&spv_gdn_chunk_xmx, @sizeOf(GdnChunkXmxPush)) else null,
             .rmsnorm_gated = try ctx.createPipeline(&spv_rmsnorm_gated, @sizeOf(RmsNormGatedPush)),
             .attn_qk_rope = try ctx.createPipeline(&spv_attn_qk_rope, @sizeOf(AttnQkRopePush)),
             .attn_qk_rope_q8 = try ctx.createPipeline(&spv_attn_qk_rope_q8, @sizeOf(AttnQkRopeQ8Push)),
@@ -1026,6 +1053,8 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.ple_post);
         ctx.destroyPipeline(self.gdn_conv);
         ctx.destroyPipeline(self.gdn_delta);
+        if (self.gdn_wy_prep_xmx) |p| ctx.destroyPipeline(p);
+        if (self.gdn_chunk_xmx) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.rmsnorm_gated);
         ctx.destroyPipeline(self.attn_qk_rope);
         ctx.destroyPipeline(self.attn_qk_rope_q8);
@@ -4017,8 +4046,32 @@ pub const Qwen4Model = struct {
                     }
 
                     const cur_st = m.gdnStateAddr(gc);
-                    const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
-                    b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    if (S_a >= 64 and m.pipes.gdn_wy_prep_xmx != null and m.pipes.gdn_chunk_xmx != null) {
+                        const wy_pc = GdnWyPrepPush{
+                            .qkv_addr = base_a + pl_a.gdn_qkv_silu,
+                            .a_addr = base_a + pl_a.gdn_a,
+                            .b_addr = base_a + pl_a.gdn_b,
+                            .A_log_addr = lw.gdn_A_log,
+                            .dt_bias_addr = lw.gdn_dt_bias,
+                            .wy_addr = base_a + pl_a.moe_down_tmp,
+                            .S = S_a,
+                        };
+                        b.dispatch(m.pipes.gdn_wy_prep_xmx.?, &wy_pc, (S_a + 31) / 32, GDN_NV, 1);
+                        b.barrier();
+                        const ck_pc = GdnChunkXmxPush{
+                            .qkv_addr = base_a + pl_a.gdn_qkv_silu,
+                            .wy_addr = base_a + pl_a.moe_down_tmp,
+                            .state_addr = cur_st,
+                            .state_out_addr = cur_st,
+                            .y_addr = base_a + pl_a.gdn_y,
+                            .S = S_a,
+                            .flags = 3,
+                        };
+                        b.dispatch(m.pipes.gdn_chunk_xmx.?, &ck_pc, GDN_DV / 32, GDN_NV, 1);
+                    } else {
+                        const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
+                        b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    }
                     b.barrier();
 
                     const ng_pc = RmsNormGatedPush{ .x_addr = base_a + pl_a.gdn_y, .z_addr = base_a + pl_a.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base_a + pl_a.gdn_norm_out, .eps = RMS_EPS };
@@ -4519,8 +4572,32 @@ pub const Qwen4Model = struct {
                 if (lw.is_full_attn) continue;
                 const gc = self.gdn_caches[lw.gdn_idx];
                 const cur_st = self.gdnStateAddr(gc);
-                const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                if (S >= 64 and self.pipes.gdn_wy_prep_xmx != null and self.pipes.gdn_chunk_xmx != null) {
+                    const wy_pc = GdnWyPrepPush{
+                        .qkv_addr = base + pl.gdn_qkv_silu,
+                        .a_addr = base + pl.gdn_a,
+                        .b_addr = base + pl.gdn_b,
+                        .A_log_addr = lw.gdn_A_log,
+                        .dt_bias_addr = lw.gdn_dt_bias,
+                        .wy_addr = base + pl.moe_down_tmp,
+                        .S = S,
+                    };
+                    b.dispatch(self.pipes.gdn_wy_prep_xmx.?, &wy_pc, (S + 31) / 32, GDN_NV, 1);
+                    b.barrier();
+                    const ck_pc = GdnChunkXmxPush{
+                        .qkv_addr = base + pl.gdn_qkv_silu,
+                        .wy_addr = base + pl.moe_down_tmp,
+                        .state_addr = cur_st,
+                        .state_out_addr = cur_st,
+                        .y_addr = base + pl.gdn_y,
+                        .S = S,
+                        .flags = 3,
+                    };
+                    b.dispatch(self.pipes.gdn_chunk_xmx.?, &ck_pc, GDN_DV / 32, GDN_NV, 1);
+                } else {
+                    const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
+                    b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                }
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
@@ -5157,8 +5234,68 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         b.dispatch(pipes.attn_flash_q8.?, &fl_q8, ATTN_NH, (S + 31) / 32, 1);
         try b.submitAndWait();
         const cmp_q8 = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * ATTN_Q_DIM);
-        std.debug.print("  [6/6] qwen4_attn_flash_xmx (BF16 / Q8_0 KV):   cos={d:.6}/{d:.6} max_err={d:.5}/{d:.5}\n", .{ cmp_bf.cos, cmp_q8.cos, cmp_bf.max_err, cmp_q8.max_err });
+        std.debug.print("  [6/7] qwen4_attn_flash_xmx (BF16 / Q8_0 KV):   cos={d:.6}/{d:.6} max_err={d:.5}/{d:.5}\n", .{ cmp_bf.cos, cmp_q8.cos, cmp_bf.max_err, cmp_q8.max_err });
         if (cmp_bf.cos < 0.9999 or cmp_q8.cos < 0.9999) return error.XmxParityFailed;
+    }
+
+    // 7. Chunkwise WY XMX GatedDeltaNet vs sequential qwen4_gdn_delta (S=512, non-zero initial state!)
+    if (pipes.gdn_wy_prep_xmx != null and pipes.gdn_chunk_xmx != null) {
+        const S: u32 = 512;
+        const qkv_buf = try ctx.allocBuf(@as(u64, S) * GDN_CONV_DIM * 2);
+        defer ctx.freeBuf(qkv_buf);
+        const a_buf = try ctx.allocBuf(@as(u64, S) * GDN_NV * 2);
+        defer ctx.freeBuf(a_buf);
+        const b_buf = try ctx.allocBuf(@as(u64, S) * GDN_NV * 2);
+        defer ctx.freeBuf(b_buf);
+        const alog_buf = try ctx.allocBuf(GDN_NV * 2);
+        defer ctx.freeBuf(alog_buf);
+        const dtb_buf = try ctx.allocBuf(GDN_NV * 2);
+        defer ctx.freeBuf(dtb_buf);
+        const st_in = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_in);
+        const st_ref = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_ref);
+        const st_xmx = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_xmx);
+        const y_ref = try ctx.allocBuf(@as(u64, S) * GDN_VAL_DIM * 2);
+        defer ctx.freeBuf(y_ref);
+        const y_xmx = try ctx.allocBuf(@as(u64, S) * GDN_VAL_DIM * 2);
+        defer ctx.freeBuf(y_xmx);
+        const wy_buf = try ctx.allocBuf(10 * 1024 * 1024);
+        defer ctx.freeBuf(wy_buf);
+
+        // Fill realistic L2-normalized Q/K (norm ~1/sqrt(128) for Q, ~1 for K) & V, realistic gates
+        helper.fillBf16(qkv_buf.asSlice(u16).ptr, S * GDN_CONV_DIM, &rng, 0.12);
+        helper.fillBf16(a_buf.asSlice(u16).ptr, S * GDN_NV, &rng, 0.5);
+        helper.fillBf16(b_buf.asSlice(u16).ptr, S * GDN_NV, &rng, 0.5);
+        helper.fillBf16(alog_buf.asSlice(u16).ptr, GDN_NV, &rng, 0.5);
+        helper.fillBf16(dtb_buf.asSlice(u16).ptr, GDN_NV, &rng, 0.5);
+        for (st_in.asSlice(f32)) |*v| v.* = helper.lcg(&rng) * 0.05;
+
+        const dl_pc = GdnDeltaPush{ .qkv_addr = qkv_buf.addr, .a_addr = a_buf.addr, .b_addr = b_buf.addr, .A_log_addr = alog_buf.addr, .dt_bias_addr = dtb_buf.addr, .state_addr = st_in.addr, .state_out_addr = st_ref.addr, .y_addr = y_ref.addr, .S = S, .flags = 3 };
+        const wy_pc = GdnWyPrepPush{ .qkv_addr = qkv_buf.addr, .a_addr = a_buf.addr, .b_addr = b_buf.addr, .A_log_addr = alog_buf.addr, .dt_bias_addr = dtb_buf.addr, .wy_addr = wy_buf.addr, .S = S };
+        const ck_pc = GdnChunkXmxPush{ .qkv_addr = qkv_buf.addr, .wy_addr = wy_buf.addr, .state_addr = st_in.addr, .state_out_addr = st_xmx.addr, .y_addr = y_xmx.addr, .S = S, .flags = 3 };
+
+        try b.begin();
+        b.dispatch(pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+        b.dispatch(pipes.gdn_wy_prep_xmx.?, &wy_pc, (S + 31) / 32, GDN_NV, 1);
+        b.barrier();
+        b.dispatch(pipes.gdn_chunk_xmx.?, &ck_pc, GDN_DV / 32, GDN_NV, 1);
+        try b.submitAndWait();
+
+        const cmp_y = helper.compareBf16(y_ref.asSlice(u16).ptr, y_xmx.asSlice(u16).ptr, S * GDN_VAL_DIM);
+        const cmp_s = helper.compareF32(st_ref.asSlice(f32).ptr, st_xmx.asSlice(f32).ptr, GDN_NV * GDN_DV * GDN_DK);
+
+        // Quick 1-layer S=512 timing comparison
+        const seq_ns = try ctx.dispatchTimed(pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1, 3);
+        const prep_ns = try ctx.dispatchTimed(pipes.gdn_wy_prep_xmx.?, &wy_pc, (S + 31) / 32, GDN_NV, 1, 3);
+        const chk_ns = try ctx.dispatchTimed(pipes.gdn_chunk_xmx.?, &ck_pc, GDN_DV / 32, GDN_NV, 1, 3);
+        const seq_ms = seq_ns / 3.0 / 1e6;
+        const xmx_ms = (prep_ns + chk_ns) / 3.0 / 1e6;
+        std.debug.print("  [7/7] qwen4_gdn_chunk_xmx (S=512 Y / state):   cos={d:.6}/{d:.6} | XMX={d:.2} ms (prep={d:.2}+chk={d:.2}) vs seq={d:.2} ms -> {d:.2}x!\n", .{
+            cmp_y.cos, cmp_s.cos, xmx_ms, prep_ns / 3.0 / 1e6, chk_ns / 3.0 / 1e6, seq_ms, seq_ms / xmx_ms,
+        });
+        if (cmp_y.cos < 0.999 or cmp_s.cos < 0.999) return error.XmxParityFailed;
     }
 
     // 7. S=512 GEMM throughput comparison: qmm_affine8_gemm (XMX) vs qmm_affine8_s8 (scalar) on M=4096, K=2048

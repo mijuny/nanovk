@@ -41,8 +41,10 @@ shared float      s_l[32];
 shared float      s_alpha[32];
 shared uint       s_any_rescale;
 
+#define SG_BARRIER() controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
+
 uint pack_bf16x2(float a, float b) {
-    return uint(f32_to_bf16(a)) | (uint(f32_to_bf16(b)) << 16u);
+    return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
 }
 
 uvec4 dequant_i8x8_to_bf16v4(uint w0, uint w1, float sc) {
@@ -217,12 +219,12 @@ void main() {
 #define RESCALE_O(ACCA, ACCB) { \
                 coopMatStore((ACCA), sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor); \
                 coopMatStore((ACCB), sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor); \
-                barrier(); \
+                SG_BARRIER(); \
                 for (uint i = 0u; i < 8u; ++i) { \
                     uint idx = lane + i * 32u; \
                     sOut[out_base + idx] *= s_alpha[r_off + (idx >> 4u)]; \
                 } \
-                barrier(); \
+                SG_BARRIER(); \
                 coopMatLoad((ACCA), sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor); \
                 coopMatLoad((ACCB), sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor); \
             }
@@ -281,7 +283,7 @@ void main() {
 #define DUMP_O(ACCA, ACCB, DOFF) { \
         coopMatStore((ACCA), sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor); \
         coopMatStore((ACCB), sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor); \
-        barrier(); \
+        SG_BARRIER(); \
         for (uint i = 0u; i < 8u; ++i) { \
             uint r_q = r_q0 + i * 2u; \
             uint r_loc = q_sg_off + r_q; \
@@ -289,7 +291,7 @@ void main() {
             float inv_l = (gq < p.S && s_l[r_loc] > 0.0) ? (1.0 / s_l[r_loc]) : 0.0; \
             store_gated(gq, hq, d_sg + (DOFF) + r_d, sOut[out_base + r_q * 16u + r_d] * inv_l); \
         } \
-        barrier(); \
+        SG_BARRIER(); \
     }
     DUMP_O(O0a, O0b,   0u)
     DUMP_O(O1a, O1b,  16u)

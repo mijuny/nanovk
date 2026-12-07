@@ -25,44 +25,34 @@ layout(push_constant) uniform Params {
     uint64_t cache_pool_addr;  // unused
 } p;
 
-const uint SX_V4     = 9u;
-const uint SW_STRIDE = 72u;
+const uint SX_V4 = 9u;
+const uint SW_V4 = 9u;
 
-shared uint       s_sk[16];
-shared uvec4      sX[16 * SX_V4];      // 2.25 KiB [S=16, K=64] ColumnMajor matB!
-shared bfloat16_t sW[64 * SW_STRIDE];  // 9.0 KiB  [M=64, K=64]
-shared float      sOut[4 * 256];       // 4.0 KiB -> 15.3 KiB total!
+shared uint  s_sk[16];          // 64 B
+shared uvec4 sX[16 * SX_V4];    // 2,304 B [S=16, K=64] ColumnMajor matB!
+shared uvec4 sW0[64 * SW_V4];   // 9,216 B [M0=64, K=64] 128-bit uvec4 SLM stores!
+shared uvec4 sW1[64 * SW_V4];   // 9,216 B [M1=64, K=64]
+shared float sOut[4 * 128];     // 2,048 B -> 22,848 B total (< 24 KiB => 2 WGs/Xe-core!)
+
+#define SG_BARRIER() controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)
+
+uint pack_bf16x2_fast(float a, float b) {
+    return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
+}
+
+uvec4 unpack_u32_8_v4(uint word, float sc, float bi) {
+    return uvec4(
+        pack_bf16x2_fast(fma(float((word >>  0u) & 0xFu), sc, bi), fma(float((word >>  4u) & 0xFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((word >>  8u) & 0xFu), sc, bi), fma(float((word >> 12u) & 0xFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((word >> 16u) & 0xFu), sc, bi), fma(float((word >> 20u) & 0xFu), sc, bi)),
+        pack_bf16x2_fast(fma(float((word >> 24u) & 0xFu), sc, bi), fma(float((word >> 28u) & 0xFu), sc, bi))
+    );
+}
 
 void store_val(uint s_local, uint m_idx, float val, uint cnt) {
     if (s_local >= cnt || m_idx >= p.M) return;
     uint sk = s_sk[s_local];
     U16BufWO(p.out_addr).v[sk * p.M + m_idx] = f32_to_bf16(val);
-}
-
-#define UNPACK_U32_8(DST_BASE, WORD, SC, BI) { \
-    sW[(DST_BASE) + 0u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >>  0u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 1u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >>  4u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 2u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >>  8u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 3u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >> 12u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 4u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >> 16u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 5u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >> 20u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 6u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >> 24u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-    sW[(DST_BASE) + 7u] = bfloat16_t(uintBitsToFloat(floatBitsToUint(fma(float(((WORD) >> 28u) & 0xFu), (SC), (BI))) + 0x8000u)); \
-}
-
-#define RUN_MMA64(ACCA, ACCB) { \
-    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matAa; \
-    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matAb; \
-    coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB; \
-    for (uint ks = 0u; ks < 4u; ++ks) { \
-        uint _ksub = ks << 4u; \
-        uint _kv4 = ks << 1u; \
-        coopMatLoad(matAa, sW, (sg_m + 0u) * SW_STRIDE + _ksub, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
-        coopMatLoad(matAb, sW, (sg_m + 8u) * SW_STRIDE + _ksub, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
-        coopMatLoad(matB,  sX, _kv4,                             SX_V4,     gl_CooperativeMatrixLayoutColumnMajor); \
-        (ACCA) = coopMatMulAdd(matAa, matB, (ACCA)); \
-        (ACCB) = coopMatMulAdd(matAb, matB, (ACCB)); \
-    } \
 }
 
 void main() {
@@ -108,7 +98,7 @@ void main() {
     uint w_row_v4_1 = e_row1 * w_v4_per_row;
     uint g_row0 = e_row0 * gpr;
     uint g_row1 = e_row1 * gpr;
-    uint sw_dst = w_row_l * SW_STRIDE + w_half * 32u;
+    uint sw_dst = w_row_l * SW_V4 + w_half * 4u;
     uint sg_m = sg * 16u;
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
@@ -130,60 +120,63 @@ void main() {
 
         uint g = vi0 >> 3u;
         uint woff = (vi0 >> 2u) + w_half;
-        uvec4 ww1 = uvec4(0u);
-        float sc1 = 0.0, bi1 = 0.0;
         if (valid_w0) {
             uvec4 ww0 = w_v4.v[w_row_v4_0 + woff];
             float sc0 = bf16_to_f32(s_b.v[g_row0 + g]);
             float bi0 = bf16_to_f32(b_b.v[g_row0 + g]);
-            UNPACK_U32_8(sw_dst +  0u, ww0.x, sc0, bi0)
-            UNPACK_U32_8(sw_dst +  8u, ww0.y, sc0, bi0)
-            UNPACK_U32_8(sw_dst + 16u, ww0.z, sc0, bi0)
-            UNPACK_U32_8(sw_dst + 24u, ww0.w, sc0, bi0)
+            sW0[sw_dst + 0u] = unpack_u32_8_v4(ww0.x, sc0, bi0);
+            sW0[sw_dst + 1u] = unpack_u32_8_v4(ww0.y, sc0, bi0);
+            sW0[sw_dst + 2u] = unpack_u32_8_v4(ww0.z, sc0, bi0);
+            sW0[sw_dst + 3u] = unpack_u32_8_v4(ww0.w, sc0, bi0);
         } else {
-            for (uint i = 0u; i < 32u; ++i) sW[sw_dst + i] = bfloat16_t(0.0);
+            for (uint i = 0u; i < 4u; ++i) sW0[sw_dst + i] = uvec4(0u);
         }
         if (valid_w1) {
-            ww1 = w_v4.v[w_row_v4_1 + woff];
-            sc1 = bf16_to_f32(s_b.v[g_row1 + g]);
-            bi1 = bf16_to_f32(b_b.v[g_row1 + g]);
-        }
-        barrier();
-
-        RUN_MMA64(acc0a, acc0b)
-        barrier();
-
-        if (valid_w1) {
-            UNPACK_U32_8(sw_dst +  0u, ww1.x, sc1, bi1)
-            UNPACK_U32_8(sw_dst +  8u, ww1.y, sc1, bi1)
-            UNPACK_U32_8(sw_dst + 16u, ww1.z, sc1, bi1)
-            UNPACK_U32_8(sw_dst + 24u, ww1.w, sc1, bi1)
+            uvec4 ww1 = w_v4.v[w_row_v4_1 + woff];
+            float sc1 = bf16_to_f32(s_b.v[g_row1 + g]);
+            float bi1 = bf16_to_f32(b_b.v[g_row1 + g]);
+            sW1[sw_dst + 0u] = unpack_u32_8_v4(ww1.x, sc1, bi1);
+            sW1[sw_dst + 1u] = unpack_u32_8_v4(ww1.y, sc1, bi1);
+            sW1[sw_dst + 2u] = unpack_u32_8_v4(ww1.z, sc1, bi1);
+            sW1[sw_dst + 3u] = unpack_u32_8_v4(ww1.w, sc1, bi1);
         } else {
-            for (uint i = 0u; i < 32u; ++i) sW[sw_dst + i] = bfloat16_t(0.0);
+            for (uint i = 0u; i < 4u; ++i) sW1[sw_dst + i] = uvec4(0u);
         }
         barrier();
 
-        RUN_MMA64(acc1a, acc1b)
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> matA0a, matA0b, matA1a, matA1b;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        for (uint ks = 0u; ks < 4u; ++ks) {
+            uint kv4 = ks << 1u;
+            coopMatLoad(matB,   sX,  kv4,                      SX_V4, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(matA0a, sW0, (sg_m + 0u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA0b, sW0, (sg_m + 8u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            acc0a = coopMatMulAdd(matA0a, matB, acc0a);
+            acc0b = coopMatMulAdd(matA0b, matB, acc0b);
+            coopMatLoad(matA1a, sW1, (sg_m + 0u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA1b, sW1, (sg_m + 8u) * SW_V4 + kv4, SW_V4, gl_CooperativeMatrixLayoutRowMajor);
+            acc1a = coopMatMulAdd(matA1a, matB, acc1a);
+            acc1b = coopMatMulAdd(matA1b, matB, acc1b);
+        }
         barrier();
     }
 
-    uint out_base = sg * 256u;
-    uint mm = lane & 15u;
-    uint ss0 = lane >> 4u;
-    coopMatStore(acc0a, sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc0b, sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    barrier();
-    for (uint i = 0u; i < 8u; ++i) {
-        uint ss = ss0 + i * 2u;
-        store_val(ss, m0 + sg_m + mm, sOut[out_base + mm * 16u + ss], cnt);
+    uint out_base = sg * 128u;
+    uint mm8 = lane & 7u;
+    uint ss0 = lane >> 3u;
+#define DUMP_HALF(ACC, M_OFF) { \
+        coopMatStore((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        SG_BARRIER(); \
+        uint m_idx = m0 + (M_OFF) + sg_m + mm8; \
+        for (uint i = 0u; i < 4u; ++i) { \
+            uint ss = ss0 + i * 4u; \
+            store_val(ss, m_idx, sOut[out_base + mm8 * 16u + ss], cnt); \
+        } \
+        SG_BARRIER(); \
     }
-    barrier();
-
-    coopMatStore(acc1a, sOut, out_base,        16u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc1b, sOut, out_base + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    barrier();
-    for (uint i = 0u; i < 8u; ++i) {
-        uint ss = ss0 + i * 2u;
-        store_val(ss, m0 + 64u + sg_m + mm, sOut[out_base + mm * 16u + ss], cnt);
-    }
+    DUMP_HALF(acc0a,  0u)
+    DUMP_HALF(acc0b,  8u)
+    DUMP_HALF(acc1a, 64u)
+    DUMP_HALF(acc1b, 72u)
+#undef DUMP_HALF
 }
