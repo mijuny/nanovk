@@ -203,8 +203,14 @@ const GdnDeltaPush = extern struct {
     state_addr: u64,
     state_out_addr: u64,
     y_addr: u64,
+    z_addr: u64 = 0,
+    norm_w_addr: u64 = 0,
+    norm_out_addr: u64 = 0,
+    sync_addr: u64 = 0,
     S: u32,
     flags: u32,
+    eps: f32 = RMS_EPS,
+    _pad: u32 = 0,
 };
 
 const RmsNormGatedPush = extern struct {
@@ -1052,6 +1058,7 @@ const ScratchLayout = struct {
     gdn_b: u64, // bf16 [MAX_BATCH, 32]
     gdn_y: u64, // bf16 [MAX_BATCH, 4096]
     gdn_norm_out: u64, // bf16 [MAX_BATCH, 4096]
+    gdn_sync: u64, // [0..127]: u32 done_cnt[32]; [128..]: f32 wg_sq[MAX_BATCH, 32, 16]
     block_out: u64, // bf16 [MAX_BATCH, 2048]
 
     // FullAttention scratch
@@ -1133,6 +1140,7 @@ const ScratchLayout = struct {
         l.gdn_b = alloc(&off, B * GDN_NV * 2);
         l.gdn_y = alloc(&off, B * GDN_VAL_DIM * 2);
         l.gdn_norm_out = alloc(&off, B * GDN_VAL_DIM * 2);
+        l.gdn_sync = alloc(&off, 128 + @min(B, MAX_BATCH) * GDN_NV * 16 * 4);
         l.block_out = alloc(&off, B * DIM * 2);
 
         l.attn_qg = alloc(&off, B * ATTN_QG_DIM * 2);
@@ -3339,7 +3347,7 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                 b.barrier();
 
-                // Stage 2: Double-buffered GDN Recurrence (on spec_verify, writes post-S state to alt half -> O(1) commit on accept!)
+                // Stage 2: Double-buffered GDN Recurrence + Fused RMSNormGated (eliminates 30 dispatches + 30 barriers!)
                 const cur_st = self.gdnStateAddr(gc);
                 const out_st = if (spec_verify) self.gdnAltStateAddr(gc) else cur_st;
                 const dl_pc = GdnDeltaPush{
@@ -3351,21 +3359,15 @@ pub const Qwen4Model = struct {
                     .state_addr = cur_st,
                     .state_out_addr = out_st,
                     .y_addr = self.dAddr(self.sl.gdn_y),
-                    .S = S,
-                    .flags = 3, // write_y | write_state
-                };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
-                b.barrier();
-
-                // RMSNormGated (sigmoid(z)) -> fused out_proj + HC inject directly into hyper!
-                const ng_pc = RmsNormGatedPush{
-                    .x_addr = self.dAddr(self.sl.gdn_y),
                     .z_addr = self.dAddr(self.sl.gdn_z),
-                    .w_addr = lw.gdn_norm_w,
-                    .out_addr = self.dAddr(self.sl.gdn_norm_out),
+                    .norm_w_addr = lw.gdn_norm_w,
+                    .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
+                    .sync_addr = self.dAddr(self.sl.gdn_sync),
+                    .S = S,
+                    .flags = 7, // write_y | write_state | fuse_rmsnorm_gated
                     .eps = RMS_EPS,
                 };
-                b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
+                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
 
                 self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
@@ -4792,11 +4794,24 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                         b.barrier();
                         const cur_st = self.gdnStateAddr(gc);
-                        const dl_pc = GdnDeltaPush{ .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu), .a_addr = self.dAddr(self.sl.gdn_a), .b_addr = self.dAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = self.dAddr(self.sl.gdn_y), .S = S, .flags = 3 };
+                        const dl_pc = GdnDeltaPush{
+                            .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu),
+                            .a_addr = self.dAddr(self.sl.gdn_a),
+                            .b_addr = self.dAddr(self.sl.gdn_b),
+                            .A_log_addr = lw.gdn_A_log,
+                            .dt_bias_addr = lw.gdn_dt_bias,
+                            .state_addr = cur_st,
+                            .state_out_addr = cur_st,
+                            .y_addr = self.dAddr(self.sl.gdn_y),
+                            .z_addr = self.dAddr(self.sl.gdn_z),
+                            .norm_w_addr = lw.gdn_norm_w,
+                            .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
+                            .sync_addr = self.dAddr(self.sl.gdn_sync),
+                            .S = S,
+                            .flags = 7,
+                            .eps = RMS_EPS,
+                        };
                         b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
-                        b.barrier();
-                        const ng_pc = RmsNormGatedPush{ .x_addr = self.dAddr(self.sl.gdn_y), .z_addr = self.dAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.dAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
-                        b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
                         b.barrier();
                         self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                         b.barrier();
