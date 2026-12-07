@@ -1285,7 +1285,8 @@ pub const Qwen4Model = struct {
     gdn_state_stride: u64, // 60 MiB (offset between ping-pong halves)
     gdn_state_buf_idx: u1, // active GDN state buffer half (0 or 1)
     gdn_conv_slab: vk_ctx.GpuBuf, // conv states + histories + tiny spec qkv/a/b
-    attn_kv_slab: vk_ctx.GpuBuf, // 10 x 2 x [2, max_ctx, 256] bf16
+    attn_kv_slab: vk_ctx.GpuBuf, // 10 x 2 x [2, max_ctx, 256] (Q8 on discrete, BF16 on UMA)
+    one_kv_sz: u64, // byte stride of one K or V buffer in attn_kv_slab / mtp_kv_slab
     gdn_caches: [NUM_GDN_LAYERS]GdnCacheEntry,
     attn_caches: [NUM_ATTN_LAYERS]AttnCacheEntry,
     mtp_kv_slab: ?vk_ctx.GpuBuf,
@@ -1607,6 +1608,7 @@ pub const Qwen4Model = struct {
             .gdn_state_buf_idx = 0,
             .gdn_conv_slab = gdn_conv_slab,
             .attn_kv_slab = attn_kv_slab,
+            .one_kv_sz = one_kv_sz,
             .gdn_caches = gdn_caches,
             .attn_caches = attn_caches,
             .mtp_kv_slab = mtp_kv_slab,
@@ -2344,6 +2346,124 @@ pub const Qwen4Model = struct {
         };
         @memcpy(&snap.mtp_prev_tail, self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2]);
         return snap;
+    }
+
+    pub const KvBackup = struct {
+        buf: vk_ctx.GpuBuf,
+        pos: u32,
+        mtp_pos: u32,
+
+        pub fn deinit(self: *const KvBackup, ctx: *const vk_ctx.VkCtx) void {
+            ctx.freeBuf(self.buf);
+        }
+    };
+
+    fn recordKvTransfer(
+        self: *const Qwen4Model,
+        b: *vk_ctx.VkCtx.CmdBatch,
+        backup: *const KvBackup,
+        is_upload: bool,
+        copy_pos: u32,
+        copy_mtp_pos: u32,
+    ) void {
+        const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
+        const head_stride: u64 = @as(u64, self.max_ctx) * vec_bytes;
+        const scale_base: u64 = @as(u64, ATTN_NKV) * head_stride;
+        const scale_head_stride: u64 = @as(u64, self.max_ctx) * 4;
+        var packed_off: u64 = 0;
+
+        // 1. 10 FullAttention layers (20 K/V buffers)
+        for (0..NUM_ATTN_LAYERS * 2) |bi| {
+            const slab_base = @as(u64, bi) * self.one_kv_sz;
+            for (0..ATTN_NKV) |h| {
+                const data_copy = @as(u64, copy_pos) * vec_bytes;
+                const data_cap = @as(u64, backup.pos) * vec_bytes;
+                const slab_off = slab_base + @as(u64, h) * head_stride;
+                if (data_copy > 0) {
+                    if (is_upload) {
+                        b.copyBuf(backup.buf, packed_off, self.attn_kv_slab, slab_off, data_copy);
+                    } else {
+                        b.copyBuf(self.attn_kv_slab, slab_off, backup.buf, packed_off, data_copy);
+                    }
+                }
+                packed_off += data_cap;
+                if (self.kv_q8) {
+                    const sc_copy = @as(u64, copy_pos) * 4;
+                    const sc_cap = @as(u64, backup.pos) * 4;
+                    const sc_off = slab_base + scale_base + @as(u64, h) * scale_head_stride;
+                    if (sc_copy > 0) {
+                        if (is_upload) {
+                            b.copyBuf(backup.buf, packed_off, self.attn_kv_slab, sc_off, sc_copy);
+                        } else {
+                            b.copyBuf(self.attn_kv_slab, sc_off, backup.buf, packed_off, sc_copy);
+                        }
+                    }
+                    packed_off += sc_cap;
+                }
+            }
+        }
+
+        // 2. 1 MTP FullAttention layer (2 K/V buffers, if loaded)
+        if (self.mtp_kv_slab) |mkv| {
+            for (0..2) |bi| {
+                const slab_base = @as(u64, bi) * self.one_kv_sz;
+                for (0..ATTN_NKV) |h| {
+                    const data_copy = @as(u64, copy_mtp_pos) * vec_bytes;
+                    const data_cap = @as(u64, backup.mtp_pos) * vec_bytes;
+                    const slab_off = slab_base + @as(u64, h) * head_stride;
+                    if (data_copy > 0) {
+                        if (is_upload) {
+                            b.copyBuf(backup.buf, packed_off, mkv, slab_off, data_copy);
+                        } else {
+                            b.copyBuf(mkv, slab_off, backup.buf, packed_off, data_copy);
+                        }
+                    }
+                    packed_off += data_cap;
+                    if (self.kv_q8) {
+                        const sc_copy = @as(u64, copy_mtp_pos) * 4;
+                        const sc_cap = @as(u64, backup.mtp_pos) * 4;
+                        const sc_off = slab_base + scale_base + @as(u64, h) * scale_head_stride;
+                        if (sc_copy > 0) {
+                            if (is_upload) {
+                                b.copyBuf(backup.buf, packed_off, mkv, sc_off, sc_copy);
+                            } else {
+                                b.copyBuf(mkv, sc_off, backup.buf, packed_off, sc_copy);
+                            }
+                        }
+                        packed_off += sc_cap;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot live FullAttn + MTP KV caches [0..pos) into ONE pinned host-RAM Vulkan buffer via ONE DMA batch!
+    pub fn captureKvBackup(self: *const Qwen4Model, pos: u32, mtp_pos: u32) !KvBackup {
+        const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
+        const per_tok_per_buf: u64 = @as(u64, ATTN_NKV) * (vec_bytes + if (self.kv_q8) @as(u64, 4) else 0);
+        const attn_bytes: u64 = (NUM_ATTN_LAYERS * 2) * @as(u64, pos) * per_tok_per_buf;
+        const mtp_bytes: u64 = if (self.mtp_kv_slab != null) (2 * @as(u64, mtp_pos) * per_tok_per_buf) else 0;
+        const total_bytes: u64 = @max(@as(u64, 256), (attn_bytes + mtp_bytes + 255) & ~@as(u64, 255));
+
+        const buf = try self.ctx.allocBuf(total_bytes);
+        errdefer self.ctx.freeBuf(buf);
+        const backup = KvBackup{ .buf = buf, .pos = pos, .mtp_pos = mtp_pos };
+
+        var b = self.ctx.batch();
+        try b.begin();
+        self.recordKvTransfer(&b, &backup, false, pos, mtp_pos);
+        try b.submitAndWait();
+        return backup;
+    }
+
+    /// Restore FullAttn + MTP KV caches [0..restore_pos) from pinned host-RAM backup in ONE DMA batch!
+    pub fn restoreKvBackup(self: *Qwen4Model, backup: *const KvBackup, restore_pos: u32, restore_mtp_pos: u32) !void {
+        const p = @min(restore_pos, backup.pos);
+        const mp = @min(restore_mtp_pos, backup.mtp_pos);
+        var b = self.ctx.batch();
+        try b.begin();
+        self.recordKvTransfer(&b, backup, true, p, mp);
+        try b.submitAndWait();
     }
 
     pub fn restorePrefixSnapshot(self: *Qwen4Model, snap: *const PrefixSnapshot) void {

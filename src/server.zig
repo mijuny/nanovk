@@ -196,17 +196,52 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int) !HttpRequest {
     }
 }
 
-/// 3-slot monotonic Prefix KV/GDN Checkpoint Cache (~185 MiB total RAM -> <1 ms prefix restore!).
-/// Slot 0: system+tools prefix; Slot 1: previous prompt prefix; Slot 2: previous full turn end.
+/// 3-slot live monotonic Prefix KV/GDN Checkpoint Cache + 2-slot Pinned-RAM Archived Full-KV Cache!
+/// - Live slots share VRAM FullAttn/MTP KV (zero KV copy on monotonic turns):
+///     [0] system+tools prefix; [1] previous prompt end; [2] previous full turn end.
+/// - Archived sessions (up to 2, for >= 1024-token sessions) snapshot FullAttn+MTP KV into pinned host RAM
+///   in ONE ~6-10 ms PCIe DMA batch before a non-matching request (e.g., OpenCode's ~490-tok title generator
+///   or switching between OpenCode 13K and Pi 3K) resets live VRAM KV -> restores in ~12 ms instead of 24 s!
 const PrefixCache = struct {
+    const MAX_ARCHIVES: usize = 2;
+    const MIN_ARCHIVE_TOKENS: usize = 1024;
+
+    const ArchivedSession = struct {
+        kv: qwen4.Qwen4Model.KvBackup,
+        snaps: [2]?qwen4.Qwen4Model.PrefixSnapshot = .{ null, null }, // [0]=sys_end, [1]=deepest
+        last_used: u64 = 0,
+
+        fn deinit(self: *ArchivedSession, allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx) void {
+            self.kv.deinit(ctx);
+            for (&self.snaps) |*s| {
+                if (s.*) |*sp| {
+                    sp.deinit(allocator);
+                    s.* = null;
+                }
+            }
+        }
+    };
+
     allocator: std.mem.Allocator,
     slots: [3]?qwen4.Qwen4Model.PrefixSnapshot = .{ null, null, null },
+    archives: [MAX_ARCHIVES]?ArchivedSession = .{ null, null },
+    use_tick: u64 = 0,
 
     fn init(allocator: std.mem.Allocator) PrefixCache {
         return .{ .allocator = allocator };
     }
 
-    fn deinit(self: *PrefixCache) void {
+    fn deinit(self: *PrefixCache, ctx: *const vk_ctx.VkCtx) void {
+        self.clearLiveSlots();
+        for (&self.archives) |*a| {
+            if (a.*) |*arch| {
+                arch.deinit(self.allocator, ctx);
+                a.* = null;
+            }
+        }
+    }
+
+    fn clearLiveSlots(self: *PrefixCache) void {
         for (&self.slots) |*s| {
             if (s.*) |*snap| {
                 snap.deinit(self.allocator);
@@ -215,44 +250,175 @@ const PrefixCache = struct {
         }
     }
 
-    /// Find longest cached prefix strictly shorter than `prompt` (so at least 1 token runs for fresh logits).
-    /// Restores it into `model` and invalidates any deeper checkpoints whose FullAttn/MTP KV range will be overwritten.
-    fn restoreLongestPrefix(self: *PrefixCache, model: *qwen4.Qwen4Model, prompt: []const u32) usize {
-        var best_idx: ?usize = null;
-        var best_len: usize = 0;
+    /// Archive the current live session (sys_end + deepest) into pinned host RAM before overwriting VRAM KV!
+    fn archiveLiveSlots(self: *PrefixCache, model: *const qwen4.Qwen4Model, exclude_idx: ?usize) void {
+        var deepest_idx: ?usize = null;
+        var deepest_pos: u32 = 0;
         for (self.slots, 0..) |slot_opt, idx| {
-            const snap = slot_opt orelse continue;
-            if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
-            if (snap.tokens.len > best_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
-                best_len = snap.tokens.len;
-                best_idx = idx;
+            const sp = slot_opt orelse continue;
+            if (sp.pos > deepest_pos) {
+                deepest_pos = sp.pos;
+                deepest_idx = idx;
             }
         }
+        const di = deepest_idx orelse {
+            self.clearLiveSlots();
+            return;
+        };
+        if (deepest_pos < MIN_ARCHIVE_TOKENS) {
+            self.clearLiveSlots();
+            return;
+        }
 
-        if (best_idx) |bi| {
-            const snap = &self.slots[bi].?;
-            model.restorePrefixSnapshot(snap);
-            const restored_pos = snap.pos;
-            // Invalidate any checkpoint deeper than restored_pos (FullAttn/MTP KV beyond restored_pos will be overwritten!)
-            for (&self.slots) |*s| {
-                if (s.*) |*sp| {
-                    if (sp.pos > restored_pos) {
-                        sp.deinit(self.allocator);
-                        s.* = null;
+        // Choose archive slot (prefer empty, else LRU), skipping `exclude_idx` if switching from another archive
+        var target_opt: ?usize = null;
+        for (0..MAX_ARCHIVES) |ai| {
+            if (exclude_idx != null and ai == exclude_idx.?) continue;
+            if (self.archives[ai] == null) {
+                target_opt = ai;
+                break;
+            }
+        }
+        if (target_opt == null) {
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            for (0..MAX_ARCHIVES) |ai| {
+                if (exclude_idx != null and ai == exclude_idx.?) continue;
+                if (self.archives[ai]) |arch| {
+                    if (arch.last_used < oldest_tick) {
+                        oldest_tick = arch.last_used;
+                        target_opt = ai;
                     }
                 }
             }
-            return best_len;
         }
+        const target = target_opt orelse {
+            self.clearLiveSlots();
+            return;
+        };
 
-        // No prefix matched -> full reset & clear all checkpoints
-        model.resetCache();
-        for (&self.slots) |*s| {
-            if (s.*) |*sp| {
-                sp.deinit(self.allocator);
-                s.* = null;
+        const deepest = &self.slots[di].?;
+        const t0 = nowNs();
+        const kv = model.captureKvBackup(deepest.pos, deepest.mtp_pos) catch {
+            self.clearLiveSlots();
+            return;
+        };
+        const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+
+        if (self.archives[target]) |*old| {
+            old.deinit(self.allocator, model.ctx);
+            self.archives[target] = null;
+        }
+        self.use_tick += 1;
+        var new_arch = ArchivedSession{
+            .kv = kv,
+            .last_used = self.use_tick,
+        };
+        // Keep sys_end (slots[0]) + deepest checkpoint sharing the exact same pinned KV backup!
+        if (di != 0 and self.slots[0] != null) {
+            new_arch.snaps[0] = self.slots[0];
+            self.slots[0] = null;
+        }
+        new_arch.snaps[1] = self.slots[di];
+        self.slots[di] = null;
+        self.clearLiveSlots();
+        self.archives[target] = new_arch;
+
+        std.debug.print("  [kv-archive] saved slot {d}: {d} tok ({d:.1} MiB RAM) in {d:.1}ms\n", .{
+            target,
+            deepest_pos,
+            @as(f64, @floatFromInt(kv.buf.size)) / (1024.0 * 1024.0),
+            ms,
+        });
+    }
+
+    /// Find longest cached prefix strictly shorter than `prompt` (so at least 1 token runs for fresh logits).
+    /// Checks live VRAM slots first, then pinned-RAM archived sessions; preserves >=1024-tok live sessions before reset!
+    fn restoreLongestPrefix(self: *PrefixCache, model: *qwen4.Qwen4Model, prompt: []const u32) usize {
+        var best_live_idx: ?usize = null;
+        var best_live_len: usize = 0;
+        for (self.slots, 0..) |slot_opt, idx| {
+            const snap = slot_opt orelse continue;
+            if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
+            if (snap.tokens.len > best_live_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
+                best_live_len = snap.tokens.len;
+                best_live_idx = idx;
             }
         }
+
+        var best_arch_idx: ?usize = null;
+        var best_arch_si: usize = 0;
+        var best_arch_len: usize = 0;
+        for (self.archives, 0..) |arch_opt, ai| {
+            const arch = arch_opt orelse continue;
+            for (arch.snaps, 0..) |snap_opt, si| {
+                const snap = snap_opt orelse continue;
+                if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
+                if (snap.tokens.len > best_arch_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
+                    best_arch_len = snap.tokens.len;
+                    best_arch_idx = ai;
+                    best_arch_si = si;
+                }
+            }
+        }
+
+        // 1. Live VRAM hit (zero KV copy!)
+        if (best_live_idx) |bi| {
+            if (best_live_len >= best_arch_len) {
+                const snap = &self.slots[bi].?;
+                model.restorePrefixSnapshot(snap);
+                const restored_pos = snap.pos;
+                for (&self.slots) |*s| {
+                    if (s.*) |*sp| {
+                        if (sp.pos > restored_pos) {
+                            sp.deinit(self.allocator);
+                            s.* = null;
+                        }
+                    }
+                }
+                return best_live_len;
+            }
+        }
+
+        // 2. Archived pinned-RAM hit (restore FullAttn+MTP KV + GDN in ~12 ms!)
+        if (best_arch_idx) |ai| {
+            self.archiveLiveSlots(model, ai);
+            var arch = self.archives[ai].?;
+            self.archives[ai] = null;
+
+            const matched = &arch.snaps[best_arch_si].?;
+            const restored_pos = matched.pos;
+            const restored_len = matched.tokens.len;
+            const t0 = nowNs();
+            model.restoreKvBackup(&arch.kv, matched.pos, matched.mtp_pos) catch {
+                arch.deinit(self.allocator, model.ctx);
+                model.resetCache();
+                return 0;
+            };
+            model.restorePrefixSnapshot(matched);
+            const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+
+            // Promote valid archived checkpoints (pos <= restored_pos) back into live slots
+            if (arch.snaps[0]) |sp0| {
+                if (sp0.pos <= restored_pos) {
+                    self.slots[0] = sp0;
+                    arch.snaps[0] = null;
+                }
+            }
+            if (arch.snaps[1]) |sp1| {
+                if (sp1.pos <= restored_pos) {
+                    self.slots[2] = sp1;
+                    arch.snaps[1] = null;
+                }
+            }
+            arch.deinit(self.allocator, model.ctx);
+
+            std.debug.print("  [kv-archive] restored slot {d}: {d} tok in {d:.1}ms\n", .{ ai, restored_len, ms });
+            return restored_len;
+        }
+
+        // 3. No prefix matched -> archive current live session if >= 1024 tok, then reset live VRAM cache!
+        self.archiveLiveSlots(model, null);
+        model.resetCache();
         return 0;
     }
 
@@ -281,7 +447,7 @@ const ServerState = struct {
     started_at: i64,
 
     fn deinit(self: *ServerState) void {
-        self.prefix_cache.deinit();
+        self.prefix_cache.deinit(&self.ctx);
         if (self.ane_bank) |*b| b.deinit();
         if (self.ane_lib) |*l| l.close();
         self.tok.deinit();
@@ -467,18 +633,21 @@ fn prefillWithCache(
     stream: bool,
     prompt: []const u32,
     cached_len: usize,
+    sys_end_hint: usize,
     use_mtp: bool,
 ) !struct { logits_from_prefill_buf: bool, greedy_tok: u32, last_chunk_len: usize } {
     const m = &st.model;
     const total = prompt.len;
     const ane_ptr: ?*const qwen4_ane.AneSharedExpertBank = if (st.ane_bank) |*b| b else null;
 
-    // Identify end of turn 0 (`<|im_end|>\n` -> 248046, 198) for system+tools prefix caching!
-    var sys_end: usize = 0;
-    for (0..prompt.len) |i| {
-        if (prompt[i] == tok_mod.TOK_IM_END) {
-            sys_end = if (i + 1 < prompt.len and prompt[i + 1] == 198) i + 2 else i + 1;
-            break;
+    // Identify end of ALL leading system+tools turns for prefix caching (tools turn 0 + user-supplied system turn(s))!
+    var sys_end: usize = sys_end_hint;
+    if (sys_end == 0) {
+        for (0..prompt.len) |i| {
+            if (prompt[i] == tok_mod.TOK_IM_END) {
+                sys_end = if (i + 1 < prompt.len and prompt[i + 1] == 198) i + 2 else i + 1;
+                break;
+            }
         }
     }
     const want_sys_ckpt = (sys_end >= 64 and sys_end < prompt.len and cached_len < sys_end);
@@ -607,6 +776,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     // Build prompt token IDs
     var prompt_ids: []u32 = &.{};
+    var sys_end: usize = 0;
     var starts_in_reasoning = false;
     const tools_val = obj.get("tools");
 
@@ -664,6 +834,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
             return;
         };
         prompt_ids = rendered.ids;
+        sys_end = rendered.sys_end;
         starts_in_reasoning = rendered.starts_in_reasoning;
     }
     defer allocator.free(prompt_ids);
@@ -695,7 +866,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     const t_pre0 = nowNs();
     const cached_tokens = st.prefix_cache.restoreLongestPrefix(&st.model, prompt_ids);
     const use_mtp = st.cfg.use_mtp and st.model.mtp != null and !s_cfg.hasPenalties();
-    const pre_res = prefillWithCache(st, fd, stream, prompt_ids, cached_tokens, use_mtp) catch |err| {
+    const pre_res = prefillWithCache(st, fd, stream, prompt_ids, cached_tokens, sys_end, use_mtp) catch |err| {
         std.debug.print("[req] prefill error: {s}\n", .{@errorName(err)});
         return;
     };

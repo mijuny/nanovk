@@ -147,6 +147,7 @@ fn getObjString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 
 pub const RenderedPrompt = struct {
     ids: []u32,
+    sys_end: usize,
     starts_in_reasoning: bool,
     effort: Effort,
 };
@@ -360,6 +361,8 @@ pub fn renderChatPrompt(
         }
     }
     try tok.encodeAppend("<|im_end|>\n", true, &ids, allocator);
+    var sys_end: usize = ids.items.len;
+    var in_leading_sys = true;
 
     // Emit user-supplied conversation turns
     var fn_body: std.ArrayList(u8) = .empty;
@@ -368,15 +371,19 @@ pub fn renderChatPrompt(
             try tok.encodeAppend("<|im_start|>system\n", true, &ids, allocator);
             try tok.encodeAppend(m.content, false, &ids, allocator);
             try tok.encodeAppend("<|im_end|>\n", true, &ids, allocator);
+            if (in_leading_sys) sys_end = ids.items.len;
         } else if (std.mem.eql(u8, m.role, "user")) {
+            in_leading_sys = false;
             try tok.encodeAppend("<|im_start|>user\n", true, &ids, allocator);
             try tok.encodeAppend(m.content, false, &ids, allocator);
             try tok.encodeAppend("<|im_end|>\n", true, &ids, allocator);
         } else if (std.mem.eql(u8, m.role, "tool")) {
+            in_leading_sys = false;
             try tok.encodeAppend("<|im_start|>tool\n", true, &ids, allocator);
             try tok.encodeAppend(m.content, false, &ids, allocator);
             try tok.encodeAppend("\n<|im_end|>\n", true, &ids, allocator);
         } else {
+            in_leading_sys = false;
             // Historical assistant turn
             const r_trim = std.mem.trim(u8, m.reasoning, " \t\r\n");
             const c_trim = std.mem.trim(u8, m.content, " \t\r\n");
@@ -444,6 +451,7 @@ pub fn renderChatPrompt(
 
     return RenderedPrompt{
         .ids = try ids.toOwnedSlice(allocator),
+        .sys_end = sys_end,
         .starts_in_reasoning = starts_in_reasoning,
         .effort = effort,
     };
