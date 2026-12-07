@@ -1,124 +1,138 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="510" viewBox="0 0 1040 510">
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="540" viewBox="0 0 1040 540">
 <defs><style>
   .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
   .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
   .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 20px; font-weight: 700; }
-  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 400; }
-  .ptitle { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14.5px; font-weight: 700; }
-  .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; }
+  .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 400; }
+  .ptitle { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; }
+  .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
   .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
   .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 400; }
-  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; }
-  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 500; }
-  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
+  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; }
+  .valb { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; }
+  .hlab { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; }
+  .hsub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 9.8px; }
+  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 500; }
+  .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.8px; }
 </style></defs>
-<rect class="bg" x="1" y="1" width="1038" height="508" rx="12" ry="12"/>
-<text class="title" x="32" y="36">nanovk v0.5.0 — One Pure-Vulkan Binary Across Apple, AMD, and NVIDIA</text>
-<text class="subtitle" x="32" y="57">Qwen4-35B-A3B (Q4 MoE + Q8_0 KV + 1-Submit MTP + O(1) Suffix Lookup + 2-Slot KV Archive) · 83 Embedded GLSL 460 Shaders</text>
+<rect class="bg" x="1" y="1" width="1038" height="538" rx="12" ry="12"/>
+<text class="title" x="28" y="34">nanovk v0.6.0 — One Pure-Vulkan Binary Across 4 GPUs (Apple, AMD, NVIDIA)</text>
+<text class="subtitle" x="28" y="54">Qwen4-35B-A3B (Q4 MoE + Q8_0 KV + Pre-Recorded CBs + 1-Submit MTP + Continuous Micro-Batching + OpenAI &amp; Ollama API) · 91 Shaders</text>
 
-<!-- Vendor Legend -->
-<rect x="32" y="72" width="12" height="12" rx="3" fill="#d2a8ff"/>
-<text class="leg" x="50" y="82.5">Apple M1 Ultra 64 GB (UMA + Dual-ANE)</text>
-<rect x="336" y="72" width="12" height="12" rx="3" fill="#ff7b72"/>
-<text class="leg" x="354" y="82.5">AMD RX 9060 XT 16 GB (Mesa RADV Wave32)</text>
-<rect x="668" y="72" width="12" height="12" rx="3" fill="#56d364"/>
-<text class="leg" x="686" y="82.5">NVIDIA RTX 3070 Ti 8 GB (VRAM + PCIe 4.0)</text>
+<!-- Legend -->
+<rect x="28"  y="68" width="12" height="12" rx="3" fill="#3fb950"/>
+<text class="leg" x="45"  y="78.5">NVIDIA RTX 5090 32 GB (Full VRAM)</text>
+<rect x="286" y="68" width="12" height="12" rx="3" fill="#d2a8ff"/>
+<text class="leg" x="303" y="78.5">Apple M1 Ultra 64 GB (UMA + Dual-ANE)</text>
+<rect x="572" y="68" width="12" height="12" rx="3" fill="#ff7b72"/>
+<text class="leg" x="589" y="78.5">AMD RX 9060 XT 16 GB (RADV Wave32)</text>
+<rect x="836" y="68" width="12" height="12" rx="3" fill="#58a6ff"/>
+<text class="leg" x="853" y="78.5">RTX 3070 Ti 8 GB (PCIe)</text>
 
-<!-- Left Panel: Decode Throughput (0..180 tok/s, y=424..154 -> 1.5 px per tok/s) -->
-<rect class="panel" x="24" y="98" width="584" height="378" rx="8" ry="8"/>
-<text class="ptitle" x="44" y="122">Decode Throughput (tok/s, higher is better)</text>
+<!-- Left Panel: Single-Stream Decode (0..400 tok/s, y=444..144 -> 0.75 px per tok/s) -->
+<rect class="panel" x="24" y="94" width="536" height="408" rx="8" ry="8"/>
+<text class="ptitle" x="42" y="118">Single-Stream Decode Throughput (tok/s, higher is better)</text>
 
-<line x1="76" y1="424" x2="588" y2="424" stroke="#484f58" stroke-width="1"/>
-<text class="tick" x="68" y="428" text-anchor="end">0</text>
-<line x1="76" y1="364" x2="588" y2="364" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="68" y="368" text-anchor="end">40</text>
-<line x1="76" y1="304" x2="588" y2="304" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="68" y="308" text-anchor="end">80</text>
-<line x1="76" y1="244" x2="588" y2="244" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="68" y="248" text-anchor="end">120</text>
-<line x1="76" y1="184" x2="588" y2="184" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="68" y="188" text-anchor="end">160</text>
-<line x1="76" y1="146" x2="76" y2="424" stroke="#484f58" stroke-width="1.2"/>
+<line x1="68" y1="444" x2="540" y2="444" stroke="#484f58" stroke-width="1"/>
+<text class="tick" x="60" y="448" text-anchor="end">0</text>
+<line x1="68" y1="369" x2="540" y2="369" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="373" text-anchor="end">100</text>
+<line x1="68" y1="294" x2="540" y2="294" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="298" text-anchor="end">200</text>
+<line x1="68" y1="219" x2="540" y2="219" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="223" text-anchor="end">300</text>
+<line x1="68" y1="144" x2="540" y2="144" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="tick" x="60" y="148" text-anchor="end">400</text>
+<line x1="68" y1="138" x2="68" y2="444" stroke="#484f58" stroke-width="1.2"/>
 
-<!-- Group 1: Plain S=1 (M1U 80.5, RX9060 57.5, RTX3070Ti 45.7) -->
-<rect x="92"  y="303.3" width="32" height="120.7" rx="4" fill="#d2a8ff"/>
-<text class="val" x="108" y="296.5" text-anchor="middle">80.5</text>
-<rect x="128" y="337.8" width="32" height="86.2"  rx="4" fill="#ff7b72"/>
-<text class="val" x="144" y="331.0" text-anchor="middle">57.5</text>
-<rect x="164" y="355.4" width="32" height="68.6"  rx="4" fill="#56d364"/>
-<text class="val" x="180" y="348.6" text-anchor="middle">45.7</text>
-<text class="x1" x="144" y="445" text-anchor="middle">Plain S=1</text>
-<text class="x2" x="144" y="460" text-anchor="middle">CLI decode</text>
+<!-- Group 1: Plain S=1 (5090 233.1, M1U 82.9, RX9060 57.5, 3070Ti 47.5) -->
+<rect x="82"  y="269.2" width="28" height="174.8" rx="4" fill="#3fb950"/>
+<text class="val" x="96"  y="262.8" text-anchor="middle">233.1</text>
+<rect x="114" y="381.8" width="28" height="62.2"  rx="4" fill="#d2a8ff"/>
+<text class="val" x="128" y="375.4" text-anchor="middle">82.9</text>
+<rect x="146" y="400.9" width="28" height="43.1"  rx="4" fill="#ff7b72"/>
+<text class="val" x="160" y="394.5" text-anchor="middle">57.5</text>
+<rect x="178" y="408.4" width="28" height="35.6"  rx="4" fill="#58a6ff"/>
+<text class="val" x="192" y="402.0" text-anchor="middle">47.5</text>
+<text class="x1" x="144" y="466" text-anchor="middle">Plain S=1</text>
+<text class="x2" x="144" y="481" text-anchor="middle">CLI decode (pre-rec CB)</text>
 
-<!-- Group 2: Built-in MTP (M1U 109.2, RX9060 72.0, RTX3070Ti 51.8) -->
-<rect x="218" y="260.2" width="32" height="163.8" rx="4" fill="#d2a8ff"/>
-<text class="val" x="234" y="253.4" text-anchor="middle">109.2</text>
-<rect x="254" y="316.0" width="32" height="108.0" rx="4" fill="#ff7b72"/>
-<text class="val" x="270" y="309.2" text-anchor="middle">72.0</text>
-<rect x="290" y="346.3" width="32" height="77.7"  rx="4" fill="#56d364"/>
-<text class="val" x="306" y="339.5" text-anchor="middle">51.8</text>
-<text class="x1" x="270" y="445" text-anchor="middle">MTP gamma=1</text>
-<text class="x2" x="270" y="460" text-anchor="middle">CLI exact parity</text>
+<!-- Group 2: CLI MTP gamma=1 (5090 361.9, M1U 110.3, RX9060 72.0, 3070Ti 52.7) -->
+<rect x="238" y="172.6" width="28" height="271.4" rx="4" fill="#3fb950"/>
+<text class="val" x="252" y="166.2" text-anchor="middle">361.9</text>
+<rect x="270" y="361.3" width="28" height="82.7"  rx="4" fill="#d2a8ff"/>
+<text class="val" x="284" y="354.9" text-anchor="middle">110.3</text>
+<rect x="302" y="390.0" width="28" height="54.0"  rx="4" fill="#ff7b72"/>
+<text class="val" x="316" y="383.6" text-anchor="middle">72.0</text>
+<rect x="334" y="404.5" width="28" height="39.5"  rx="4" fill="#58a6ff"/>
+<text class="val" x="348" y="398.1" text-anchor="middle">52.7</text>
+<text class="x1" x="300" y="466" text-anchor="middle">CLI MTP γ=1</text>
+<text class="x2" x="300" y="481" text-anchor="middle">1-submit fused verify+draft</text>
 
-<!-- Group 3: Live SSE Code (M1U 109.8, RX9060 98.4, RTX3070Ti 50.8) -->
-<rect x="344" y="259.3" width="32" height="164.7" rx="4" fill="#d2a8ff"/>
-<text class="val" x="360" y="252.5" text-anchor="middle">109.8</text>
-<rect x="380" y="276.4" width="32" height="147.6" rx="4" fill="#ff7b72"/>
-<text class="val" x="396" y="269.6" text-anchor="middle">98.4</text>
-<rect x="416" y="347.8" width="32" height="76.2"  rx="4" fill="#56d364"/>
-<text class="val" x="432" y="341.0" text-anchor="middle">50.8</text>
-<text class="x1" x="396" y="445" text-anchor="middle">Live SSE Code</text>
-<text class="x2" x="396" y="460" text-anchor="middle">temp=0.6 / Q8 KV</text>
+<!-- Group 3: Live HTTP/SSE Peak (5090 324.1 JSON, M1U 171.3 Edit, RX9060 129.4 Edit, 3070Ti 57.9 JSON) -->
+<rect x="394" y="200.9" width="28" height="243.1" rx="4" fill="#3fb950"/>
+<text class="val" x="408" y="194.5" text-anchor="middle">324.1</text>
+<rect x="426" y="315.5" width="28" height="128.5" rx="4" fill="#d2a8ff"/>
+<text class="val" x="440" y="309.1" text-anchor="middle">171.3</text>
+<rect x="458" y="347.0" width="28" height="97.0"  rx="4" fill="#ff7b72"/>
+<text class="val" x="472" y="340.6" text-anchor="middle">129.4</text>
+<rect x="490" y="400.6" width="28" height="43.4"  rx="4" fill="#58a6ff"/>
+<text class="val" x="504" y="394.2" text-anchor="middle">57.9</text>
+<text class="x1" x="456" y="466" text-anchor="middle">Live HTTP/SSE</text>
+<text class="x2" x="456" y="481" text-anchor="middle">JSON / SSE Edit (Q8 KV)</text>
 
-<!-- Group 4: Live SSE File Edit (M1U 171.3, RX9060 124.9, RTX3070Ti 45.8) -->
-<rect x="470" y="167.1" width="32" height="256.9" rx="4" fill="#d2a8ff"/>
-<text class="val" x="486" y="160.3" text-anchor="middle">171.3</text>
-<rect x="506" y="236.7" width="32" height="187.3" rx="4" fill="#ff7b72"/>
-<text class="val" x="522" y="229.9" text-anchor="middle">124.9</text>
-<rect x="542" y="355.3" width="32" height="68.7"  rx="4" fill="#56d364"/>
-<text class="val" x="558" y="348.5" text-anchor="middle">45.8</text>
-<text class="x1" x="522" y="445" text-anchor="middle">Live SSE Edit</text>
-<text class="x2" x="522" y="460" text-anchor="middle">O(1) suffix lookup</text>
+<!-- Right Top Panel: 512-Token Prefill Throughput (horizontal bars, 0..8000 -> 240 px max) -->
+<rect class="panel" x="576" y="94" width="440" height="206" rx="8" ry="8"/>
+<text class="ptitle" x="594" y="118">512-Token Prefill Throughput (S=512 coopmat, tok/s)</text>
 
-<!-- Right Panel: S=512 Prefill Throughput (0..1800 tok/s, y=424..154 -> 0.15 px per tok/s) -->
-<rect class="panel" x="624" y="98" width="392" height="378" rx="8" ry="8"/>
-<text class="ptitle" x="644" y="122">512-Token Prefill Throughput (tok/s)</text>
+<!-- RTX 5090: 7811.0 -> w = 234.3 -->
+<text class="hlab" x="594" y="148">RTX 5090</text>
+<text class="hsub" x="594" y="160">32 GB · Tensor</text>
+<rect x="690" y="135" width="234.3" height="24" rx="4" fill="#3fb950"/>
+<text class="valb" x="932" y="151.5">7,811.0</text>
 
-<line x1="684" y1="424" x2="996" y2="424" stroke="#484f58" stroke-width="1"/>
-<text class="tick" x="676" y="428" text-anchor="end">0</text>
-<line x1="684" y1="364" x2="996" y2="364" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="676" y="368" text-anchor="end">400</text>
-<line x1="684" y1="304" x2="996" y2="304" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="676" y="308" text-anchor="end">800</text>
-<line x1="684" y1="244" x2="996" y2="244" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="676" y="248" text-anchor="end">1200</text>
-<line x1="684" y1="184" x2="996" y2="184" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
-<text class="tick" x="676" y="188" text-anchor="end">1600</text>
-<line x1="684" y1="146" x2="684" y2="424" stroke="#484f58" stroke-width="1.2"/>
+<!-- RX 9060 XT: 1641.5 -> w = 49.2 -->
+<text class="hlab" x="594" y="186">RX 9060 XT</text>
+<text class="hsub" x="594" y="198">16 GB · WMMA</text>
+<rect x="690" y="173" width="49.2" height="24" rx="4" fill="#ff7b72"/>
+<text class="valb" x="747" y="189.5">1,641.5 (311.9 ms)</text>
 
-<!-- Bar 1: RTX 3070 Ti 8GB (730.1 tok/s -> h=109.5, y=314.5) -->
-<rect x="706" y="314.5" width="52" height="109.5" rx="5" fill="#56d364"/>
-<text class="val" x="732" y="306.7" text-anchor="middle">730.1</text>
-<text class="x1" x="732" y="445" text-anchor="middle">RTX 3070 Ti</text>
-<text class="x2" x="732" y="460" text-anchor="middle">8 GB · Tensor</text>
+<!-- M1 Ultra Dual-ANE: 1013.7 -> w = 30.4 -->
+<text class="hlab" x="594" y="224">M1 Ultra</text>
+<text class="hsub" x="594" y="236">+ Dual-ANE 50/50</text>
+<rect x="690" y="211" width="30.4" height="24" rx="4" fill="#d2a8ff"/>
+<text class="valb" x="728" y="227.5">1,013.7 (505.1 ms)</text>
 
-<!-- Bar 2: M1 Ultra GPU-only (860.8 tok/s -> h=129.1, y=294.9) -->
-<rect x="778" y="294.9" width="52" height="129.1" rx="5" fill="#a371f7"/>
-<text class="val" x="804" y="287.1" text-anchor="middle">860.8</text>
-<text class="x1" x="804" y="445" text-anchor="middle">M1 Ultra</text>
-<text class="x2" x="804" y="460" text-anchor="middle">GPU only</text>
+<!-- RTX 3070 Ti: 787.5 -> w = 23.6 -->
+<text class="hlab" x="594" y="262">RTX 3070 Ti</text>
+<text class="hsub" x="594" y="274">8 GB · Tensor</text>
+<rect x="690" y="249" width="23.6" height="24" rx="4" fill="#58a6ff"/>
+<text class="valb" x="722" y="265.5">787.5 (650.2 ms)</text>
 
-<!-- Bar 3: M1 Ultra + Dual-ANE (1,004.2 tok/s -> h=150.6, y=273.4) -->
-<rect x="850" y="273.4" width="52" height="150.6" rx="5" fill="#d2a8ff"/>
-<text class="val" x="876" y="265.6" text-anchor="middle">1,004.2</text>
-<text class="x1" x="876" y="445" text-anchor="middle">M1 Ultra</text>
-<text class="x2" x="876" y="460" text-anchor="middle">+ Dual-ANE</text>
+<!-- Right Bottom Panel: RTX 5090 Continuous Micro-Batching B=1..8 (horizontal bars, 0..850 -> 240 px max) -->
+<rect class="panel" x="576" y="314" width="440" height="188" rx="8" ry="8"/>
+<text class="ptitle" x="594" y="338">RTX 5090 Continuous Micro-Batching (Live HTTP, agg tok/s)</text>
 
-<!-- Bar 4: RX 9060 XT 16GB WMMA (1,641.5 tok/s -> h=246.2, y=177.8) -->
-<rect x="922" y="177.8" width="52" height="246.2" rx="5" fill="#ff7b72"/>
-<text class="val" x="948" y="170.0" text-anchor="middle">1,641.5</text>
-<text class="x1" x="948" y="445" text-anchor="middle">RX 9060 XT</text>
-<text class="x2" x="948" y="460" text-anchor="middle">16 GB · WMMA</text>
+<!-- B=1: 219.8 -> w = 62.1 -->
+<text class="hlab" x="594" y="368">B = 1 slot</text>
+<rect x="672" y="354" width="62.1" height="22" rx="4" fill="#2ea043"/>
+<text class="valb" x="742" y="369.5">219.8 tok/s (219.8 /user)</text>
 
-<text class="foot" x="32" y="496">All three GPUs run identical pure-Vulkan BDA + VK_KHR_cooperative_matrix shaders; discrete GPUs automatically enable hybrid VRAM/PCIe + multi-slab HotExpertCache.</text>
+<!-- B=2: 392.0 -> w = 110.7 -->
+<text class="hlab" x="594" y="400">B = 2 slots</text>
+<rect x="672" y="386" width="110.7" height="22" rx="4" fill="#2ea043"/>
+<text class="valb" x="791" y="401.5">392.0 tok/s (196.0 /user)</text>
+
+<!-- B=4: 587.0 -> w = 165.7 -->
+<text class="hlab" x="594" y="432">B = 4 slots</text>
+<rect x="672" y="418" width="165.7" height="22" rx="4" fill="#3fb950"/>
+<text class="valb" x="846" y="433.5">587.0 tok/s (146.7 /user)</text>
+
+<!-- B=8: 783.3 -> w = 221.2 -->
+<text class="hlab" x="594" y="464">B = 8 slots</text>
+<rect x="672" y="450" width="221.2" height="22" rx="4" fill="#56d364"/>
+<text class="valb" x="901" y="465.5">783.3 tok/s</text>
+<text class="hsub" x="594" y="490">8× 32K isolated VRAM slots (23.0 GiB) · 476.3 agg tok/s on mixed distinct prompts · 0 leaks</text>
+
+<text class="foot" x="28" y="524">All 4 GPUs verified green on unified main v0.6.0 (c0cefd7): OpenAI /v1 + native Ollama /api, pre-recorded CBs, 64-split UMA &amp; discrete HotExpertCache.</text>
 </svg>

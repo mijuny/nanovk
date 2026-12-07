@@ -2,25 +2,25 @@
 
 **Zero-dependency Zig 0.16 + Pure-Vulkan BDA (`VK_KHR_buffer_device_address` + `VK_KHR_cooperative_matrix`) + Optional Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/SSE server — running one unified native binary across Apple Silicon (Linux/Asahi), AMD RDNA 4 (Mesa RADV), and NVIDIA RTX (Discrete VRAM + PCIe).**
 
-`nanovk` compiles into a single self-contained native binary with **86 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32` on Apple G13D, Wave32 WMMA on AMD RDNA 4, Tensor Cores on NVIDIA RTX Ampere through Blackwell), pre-recorded reusable Vulkan command buffers, continuous multi-slot GPU micro-batching (`1..8` concurrent requests with isolated per-slot VRAM state), automatic full-VRAM or hybrid VRAM + pinned-RAM slab allocation with a **multi-slab 64-bit BDA `HotExpertCache`** for discrete GPUs, asymmetric concurrent Dual-ANE (`accel0` + `accel1`, 320 H13J handles) prefill offload on Apple Silicon, symmetric **Q8_0 KV cache** with **GQA 8-Head Shared Split-KV FlashDecoding** (`32K-96K` context), a **2-slot pinned-RAM KV Archive** (instant 13-30 ms session switching), and a native Zig OpenAI + Ollama HTTP/SSE/NDJSON server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, GPU top-K candidate compaction, 1-submit fused speculative MTP verify+draft, O(1) hash-chained multi-length suffix prompt-lookup across the full context, exact rejection sampling, and optional stateless zero-retention mode via `--no-prefix-cache`) with zero Python runtime dependencies.
+`nanovk` compiles into a single self-contained native binary with **91 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32` on Apple G13D, Wave32 WMMA on AMD RDNA 4, Tensor Cores on NVIDIA RTX Ampere through Blackwell), pre-recorded reusable Vulkan command buffers, continuous multi-slot GPU micro-batching (`1..8` concurrent requests with isolated per-slot VRAM state), automatic full-VRAM or hybrid VRAM + pinned-RAM slab allocation with a **multi-slab 64-bit BDA `HotExpertCache`** for discrete GPUs, asymmetric concurrent Dual-ANE (`accel0` + `accel1`, 330 H13J handles) prefill offload on Apple Silicon, symmetric **Q8_0 KV cache** with **GQA 8-Head Shared Split-KV FlashDecoding** (`32K-96K` context), a **2-slot pinned-RAM KV Archive** (instant 13-30 ms session switching), and a native Zig OpenAI + Ollama HTTP/SSE/NDJSON server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, GPU top-K candidate compaction, 1-submit fused speculative MTP verify+draft, O(1) hash-chained multi-length suffix prompt-lookup across the full context, exact rejection sampling, and optional stateless zero-retention mode via `--no-prefix-cache`) with zero Python runtime dependencies.
 
 ---
 
-## Multi-Vendor Cross-Platform Summary (`v0.5.0`)
+## Multi-Vendor Cross-Platform Summary (`v0.6.0`)
 
 One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inkling-2-Mini** (NVFP4/MXFP8 MoE) across all three GPU vendors on Linux:
 
-![nanovk v0.5.0 Multi-GPU Comparison](docs/images/qwen4_multi_gpu_comparison.svg)
+![nanovk v0.6.0 Multi-GPU Comparison](docs/images/qwen4_multi_gpu_comparison.svg)
 
 | Workload (`Qwen4-35B-A3B`) | NVIDIA RTX 5090 32 GB (Full VRAM) | Apple M1 Ultra 64 GB (UMA + Dual-ANE) | AMD RX 9060 XT 16 GB (Mesa RADV Wave32) | NVIDIA RTX 3070 Ti 8 GB (VRAM + PCIe 4.0) |
 |---|---:|---:|---:|---:|
-| **512-Token Prefill (`S=512` `coopmat`)** | **7,811.0 tok/s** (`65.6 ms` Tensor) | **1,004.2 tok/s** (Dual-ANE) / `860.8` (GPU) | **1,641.5 tok/s** (`311.9 ms` WMMA) | **730.1 tok/s** (`701.3 ms` Tensor) |
-| **Live SSE File Edit (`O(1)` Suffix Lookup)** | Supported (`--no-prefix-cache` optional) | **171.3 tok/s** (`ng=378/35`, `100%` accept) | **124.9 tok/s** (`ng=1424/133`, `98.4%` accept) | **45.8 tok/s** (`ng=112/13`, `86.3%` accept) |
-| **Live SSE Codegen (`temp=0.6`, Q8_0 KV)** | **276.0 tok/s** (`spec=92.1%`, stateless) | **109.8 tok/s** (`0.28 s` TTFT, `96K` ctx) | **98.4 tok/s** (`hot=99.5%`, `64K` ctx) | **50.8 tok/s** (multi-turn, `32K` ctx) |
+| **512-Token Prefill (`S=512` `coopmat`)** | **7,811.0 tok/s** (`65.6 ms` Tensor) | **1,013.7 tok/s** (Dual-ANE) / `860.8` (GPU) | **1,641.5 tok/s** (`311.9 ms` WMMA) | **787.5 tok/s** (`650.2 ms` Tensor, `+7.9%`) |
+| **Live SSE File Edit (`O(1)` Suffix Lookup)** | Supported (`--no-prefix-cache` optional) | **171.3 tok/s** (`ng=378/35`, `100%` accept) | **129.4 tok/s** (`ng=1424/133`, `98.4%` accept) | **45.8 tok/s** (`ng=112/13`, `86.3%` accept) |
+| **Live HTTP Codegen / Ollama JSON (`Q8_0` KV)** | **324.1 tok/s** JSON / **276.0** Code | **109.8 tok/s** (`0.28 s` TTFT, `96K` ctx) | **98.4 tok/s** (`hot=99.5%`, `64K` ctx) | **57.9 tok/s** JSON / **50.8** multi-turn |
 | **Live HTTP Concurrent Micro-Batching (`B=8`)** | **476–783 agg tok/s** (`23.0 GiB`, 8x 32K) | Supported (`--max-batch-slots 1..8`) | Supported (`--max-batch-slots 1..8`) | Supported (`--max-batch-slots 1..8`) |
-| **CLI Built-in MTP (`gamma=1`, exact parity)** | **361.9 tok/s** (`2.76 ms/tok`, `99.2%` acc) | **109.2 tok/s** (`512/512` exact) | **72.0 tok/s** (`hot=96.6%`, 4,562 slots) | **51.8 tok/s** (`127/127` exact, `hot=61.0%`) |
-| **CLI Plain `S=1` Decode** | **233.1 tok/s** (`4.29 ms/tok`) | **80.5 tok/s** (`12.0 ms/tok`) | **57.5 tok/s** (`hot=96.8%`, 4,820 slots) | **45.7 tok/s** (`21.9 ms/tok`) |
-| **Long-Ctx Q8_0 Decode (GQA Split-KV)** | Supported (`32K–96K` Q8_0 KV) | **55.2 tok/s** @ `21.1K` ctx (**+31.4%**) | **75.9 / 58.5 tok/s** (`11.3K` OpenCode) | **43.5 tok/s** @ `10.2K` ctx |
+| **CLI Built-in MTP (`gamma=1`, exact parity)** | **361.9 tok/s** (`2.76 ms/tok`, `99.2%` acc) | **110.3 tok/s** (`512/512` exact, pre-rec CB) | **72.0 tok/s** (`hot=96.6%`, 4,562 slots) | **52.7 tok/s** (`accept=76.4%`, `hot=59.8%`) |
+| **CLI Plain `S=1` Decode** | **233.1 tok/s** (`4.29 ms/tok`) | **82.9 tok/s** (`12.1 ms/tok`, pre-rec CB) | **57.5 tok/s** (`hot=96.8%`, 4,820 slots) | **47.5 tok/s** (`21.0 ms/tok`, pre-rec CB) |
+| **Long-Ctx Q8_0 Decode (GQA Split-KV)** | Supported (`32K–96K` Q8_0 KV) | **63.5 tok/s** (`68.6` cached) @ `21.1K` (**+51%**) | **75.9 / 58.5 tok/s** (`11.3K` OpenCode) | **43.5 tok/s** @ `10.2K` ctx |
 | **2-Slot KV Archive Save / Restore** | Supported (or `--no-prefix-cache` wipe) | **13.5 ms** restore (`21.1K` tok, `367 ms` TTFT) | **22.0 ms** save (`11.6K` tok / `127 MiB`) | **29.6 ms** restore (`10.2K` tok, `554 ms` prefill) |
 | **Inkling-2-Mini Markov MTP / Plain** | Supported (full VRAM) | **112.1 / 40.8 tok/s** (`256/256` exact) | **42.1 / 36.6 tok/s** (`256/256` exact, `hot=98.9%`) | Supported (hybrid VRAM + NVFP4 cache) |
 | **Sustained Memory Bandwidth (BDA)** | **1,722.4 GB/s** (96.1% of 1,792 GB/s GDDR7) | **719.1 GB/s** (89.9% of 800 GB/s UMA) | **316.3 GB/s** (98.8% of 320 GB/s GDDR6) | **557 GB/s** GDDR6X + PCIe 4.0 x16 |
@@ -31,18 +31,19 @@ One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inklin
 
 All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP / hybrid suffix-lookup decode (`GEN == MTP`) in both BF16 KV and Q8_0 KV modes.
 
-| Model & Workload | `nanovk` v0.5.0 | Baseline Comparison | Speedup | Parity / Accuracy |
+| Model & Workload | `nanovk` v0.6.0 | Baseline Comparison | Speedup | Parity / Accuracy |
 |---|---:|---|---:|---|
 | **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`/`0.6`, 96K Q8 KV) | **171.3 / 171.1 tok/s** (`5.84 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **9.43x** | `100%` spec accept (`ng=378/35`), lossless rejection |
 | **Qwen4-35B-A3B** Live SSE Long-Distance File Edit (`8,329` ctx, Q8 KV) | **125.96 tok/s** (`7.94 ms/tok`) | `v0.3.0` 4K window (missed) | **~1.20x** | `98.4%` spec accept (`ng=369/35`, ~7.8K tokens back) |
 | **Qwen4-35B-A3B** Live SSE Direct Code & Tool Calls (`temp=0.6`, 96K Q8 KV) | **109.2–109.8 tok/s** (`0.28 s` TTFT) | `v0.1.0` server (`66–72 tok/s`) | **1.55x–1.65x** | Exact `read_file` XML tool call |
-| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`, 512 tok, Q8/BF16) | **103.2–106.0 tok/s** (`111.8` hybrid) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **5.68x–6.15x** | **512/512 exact** (`GEN == MTP` in Q8 & BF16) |
-| **Qwen4-35B-A3B** Long-Ctx Q8_0 Decode (`21,076` ctx, GQA Split-KV) | **55.15 tok/s** (`18.1 ms/tok`) | `v0.4.0` 18.3K ctx (`41.96 tok/s`) | **1.31x** | 8-head shared Split-KV saturates all 64 cores |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`, 512 tok, pre-rec CB) | **110.26 tok/s** (BF16) / **104.1** (Q8) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **6.07x** | **512/512 exact** (`GEN == MTP` in Q8 & BF16) |
+| **Qwen4-35B-A3B** Long-Ctx Q8_0 Decode (`21,071` ctx, 64-Split KV) | **63.45 tok/s** (`68.56` cached turn 2) | `v0.4.0` 18.3K (`41.96`) / `v0.5.0` (`55.15`) | **1.51x / 1.15x** | Contiguous 64-split KV + 1-exp softmax |
+| **Qwen4-35B-A3B** Long-Ctx Q8_0 Prefill (`21,071` tok, `cached=0`) | **619.0 tok/s** (`34.04 s` end-to-end) | `v0.5.0` (`38.04 s`, `554.1 tok/s`) | **1.12x** | ≤16 KiB zero-transpose FlashAttn-2 (`+30.9%` @ 4K) |
 | **Qwen4-35B-A3B** 2-Slot KV Archive Restore (`21,134` tok) | **13.5 ms** restore (`366.6 ms` TTFT) | `v0.4.0` cold re-prefill (`38.2 s`) | **104x** | Survived interleaved title call, exact needle recall |
 | **Qwen4-35B-A3B** CLI DFlash2 Block-8 Drafter (`p_min=0.85, max_d=2`) | **87.75 tok/s** (`2.22 tok/rd`) | M4 initial DFlash2 (`68.49 tok/s`) | **1.28x** | `512/512` exact (`max_d=7`), `sel=0.093 ms/rd` |
-| **Qwen4-35B-A3B** Plain `S=1` Decode (512 tok) | **80.50 tok/s** (`12.02–12.53 ms` step) | M2 initial Vulkan (`60.94 tok/s`) | **1.32x** | 16/16 `S=8`, 13/13 `commitSpec` (BF16 & Q8 KV) |
-| **Qwen4-35B-A3B** Asymmetric Dual-ANE + GPU `S=512` Prefill | **1,004.2 tok/s** (`509.85 ms`) | GPU `S=16` (`192.8 tok/s`) / `v0.2.0` (`898.7`) | **5.21x / 1.12x** | `next_tok=271` (Q8 KV: `999.8 tok/s`, `next_tok=271`) |
-| **Qwen4-35B-A3B** Cold Load (`96K` Q8 KV + MTP + 320 ANE, mmap PLE) | **8.68 s** (`1.05 GiB` KV @ 96K) | `mlx-lm` (`~27 s`, `31.49 GiB`) | **~3.1x faster** | 3x context window vs 32K BF16 at same `35.5 GiB` RSS |
+| **Qwen4-35B-A3B** Plain `S=1` Decode (512 tok, pre-rec CB) | **82.90 tok/s** (BF16) / **79.3** (Q8) | M2 initial Vulkan (`60.94 tok/s`) | **1.36x** | 16/16 `S=8`, 13/13 `commitSpec` (BF16 & Q8 KV) |
+| **Qwen4-35B-A3B** Dual-ANE 50/50 + GPU `S=512` Prefill (330 handles) | **1,013.7 tok/s** (`505.09 ms`) | GPU `S=16` (`192.8`) / `v0.3.0` (`1,004.2`) | **5.26x** | `next_tok=271`, `10x AttnFlash(4K)` `105.5 / 109.6 ms` |
+| **Qwen4-35B-A3B** Cold Load (`96K` Q8 KV + MTP + 330 ANE, mmap PLE) | **8.68 s** (`1.05 GiB` KV @ 96K) | `mlx-lm` (`~27 s`, `31.49 GiB`) | **~3.1x faster** | 3x context window vs 32K BF16 at same `35.5 GiB` RSS |
 | **Inkling-2-Mini** Markov MTP (`gamma=4`, 256 tok) | **112.09 tok/s** (`8.92 ms/tok`) | `omarchy-mlx` (`32.35 tok/s`) / `llama.cpp` (`13.58 tok/s`) | **3.46x / 8.25x** | 256/256 exact (`100%` accept) |
 | **Inkling-2-Mini** Plain `S=1` Decode (256 tok) | **40.79 tok/s** (`24.51 ms/tok`) | `llama.cpp` Vulkan (`13.58 tok/s`) | **3.00x** | 64/64 exact vs MLX (`cos=0.99996`) |
 | **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | **719.1 GB/s peak** (`709.0 GB/s` mean) | 800 GB/s M1 Ultra theoretical | **89.9% peak** | Exceeds M1 Ultra SLC |
@@ -53,10 +54,10 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 Measured on Arch/Omarchy Linux (`valimo`: Threadripper PRO 3995WX, 62 GiB RAM, **AMD Radeon RX 9060 XT 16 GB** Navi 44 / `RADV GFX1200`, ~10.6 GiB free VRAM with desktop running, ReBAR enabled).
 
-| Model & Workload | Prior `amd-rdna4` | Unified `main` `v0.5.0` | Gain | Notes |
+| Model & Workload | Prior `amd-rdna4` | Unified `main` `v0.6.0` | Gain | Notes |
 |---|---:|---:|---:|---|
-| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`TILE_T=16`/`BM=128` WMMA) | 1,511.8 tok/s (`338.7 ms`) | **1,641.5 tok/s** (`311.9 ms`) | **+8.6%** | `next_tok=271`, 5,566 hot slots (`9.17 GiB`) |
-| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`, 1,600 tok, 64K Q8 KV) | 121.45 tok/s | **124.92 tok/s** | **+2.9%** | `spec=98.4%`, `ng=1424/133`, `hot=97.5%`, KV archive 41 MiB in `6.0 ms` |
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`TILE_T=16`/`BM=128` WMMA) | 1,511.8 tok/s (`338.7 ms`) | **1,616.2–1,641.5 tok/s** (`311.9 ms`) | **+8.6%** | `next_tok=271`, 5,566 hot slots (`9.17 GiB`) |
+| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`, 1,600 tok, 64K Q8 KV) | 121.45 tok/s | **129.39 tok/s** | **+6.5%** | `spec=98.4%`, `ng=1424/133`, `hot=97.5%`, KV archive 41 MiB in `6.0 ms` |
 | **Qwen4-35B-A3B** Live SSE Hot Codegen (`temp=0.6`, 384 tok, 64K Q8 KV) | 91.83 tok/s | **98.38 tok/s** | **+7.1%** | 1-submit fused MTP, `spec=85.3%`, `hot=99.5%`, 5,091 slots (`8.39 GiB` / 3 slabs) |
 | **Qwen4-35B-A3B** Live `pi` CLI Tool Call + Thinking (`--thinking low`) | 63.4 / 61.4 tok/s (`8.60 s`) | **80.11 / 57.66 tok/s** (`6.77 s`) | **1.27x** | `2,240/4,313` prefix cached, exact values |
 | **Qwen4-35B-A3B** Live `opencode` CLI Tool Call (`11.3K` ctx) | 60.4 / 54.7 tok/s | **75.89 / 58.47 tok/s** | **+25.6%** | `8,692/11,339` cached (`3.19 s` pf), KV archive 126.9 MiB in `22.0 ms` |
@@ -72,7 +73,7 @@ Measured on Arch/Omarchy Linux (`valimo`: Threadripper PRO 3995WX, 62 GiB RAM, *
 
 Measured on Linux x86_64 with a single **NVIDIA GeForce RTX 5090 32 GB** (Blackwell SM 120, 170 SMs, 1,792 GB/s GDDR7, 96 MB L2). With `>= 20 GiB` free VRAM, `nanovk` automatically places all 40 trunk MoE layers, MTP, Q8_0 KV cache, and BF16 logits directly in `DEVICE_LOCAL` VRAM while keeping Layer-1 51B Per-Layer Embeddings zero-copy `mmap`-backed with background page warmup:
 
-| Model & Workload (`Qwen4-35B-A3B`, Full VRAM) | Initial Port (`v0.5.0`) | Optimized (`feat/rtx5090-ollama-api`) | Gain / Notes |
+| Model & Workload (`Qwen4-35B-A3B`, Full VRAM) | Initial Port (`v0.5.0`) | Unified `main` (`v0.6.0`) | Gain / Notes |
 |---|---:|---:|---|
 | **GPU-only `S=512` Prefill (`coopmat` Tensor Core)** | 2,188.7 tok/s (`NO_COOPMAT`) | **7,811.0 tok/s** (`65.55 ms`) | **3.57x**, `BK=64` 8-sg GEMM + 1,024-WG `gdn_delta_p`, `next_tok=271`, `cos=0.9709` |
 | **CLI Built-in MTP (`gamma=1`, 511 tok, pre-recorded CBs)** | 219.15 tok/s (`9.01 ms/rd`) | **361.92 tok/s** (`2.76 ms/tok`) | **+65.1%**, `verify=5.47 ms/rd`, `99.2%` accept, `255/255` exact parity |
@@ -89,12 +90,12 @@ Measured on Linux x86_64 with a single **NVIDIA GeForce RTX 5090 32 GB** (Blackw
 
 Measured on Arch/Omarchy Linux (`roihu`: x86_64, 64 GiB RAM, **NVIDIA GeForce RTX 3070 Ti 8 GB** Ampere, ~4.2–5.5 GiB free VRAM with desktop running) — fitting a **20.03 GiB** 35B MoE model + 32K Q8_0 KV cache + 968 dynamic hot experts inside an 8 GB VRAM card:
 
-| Model & Workload (`Qwen4-35B-A3B`, 8 GB VRAM) | `v0.5.0` Measured | Notes |
+| Model & Workload (`Qwen4-35B-A3B`, 8 GB VRAM) | `v0.6.0` Measured | Notes |
 |---|---:|---|
-| **GPU-only `S=512` Prefill (`coopmat` Tensor Core)** | **730.1 tok/s** (`701.3 ms`) | 7.10x over `S=16` (`102.8 tok/s`), `next_tok=271`, `cos=0.9658` |
-| **CLI Built-in MTP (`gamma=1`, 128 tok)** | **51.81 tok/s** (`19.3 ms/tok`) | **127/127 exact** `GEN == MTP`, `accept=82.9%`, `hot=61.0%` (1,153 slots / `1.90 GiB`) |
-| **CLI Plain `S=1` Decode** | **45.74 tok/s** (`21.9 ms/tok`) | 100% bit-for-bit token parity with MTP |
-| **Live `:8098` Multi-Turn Recall (`32K` Q8_0 KV)** | **50.8 tok/s** (`mtp=100%`) | 968 global hot slots (`1.60 GiB` VRAM), exact recall across switches |
+| **GPU-only `S=512` Prefill (`coopmat` Tensor Core)** | **787.5 tok/s** (`650.2 ms`, **+7.9%**) | `BK=64` `qmm_affine8_gemm_p` + 256-WG `gdn_delta`, `next_tok=271`, **`cos=0.9799`** |
+| **CLI Built-in MTP (`gamma=1`, 128 tok, pre-rec CB)** | **52.71 tok/s** (`19.0 ms/tok`) | `gamma=1 == gamma=0` 128/128 exact, `accept=76.4%`, `hot=59.8%` (1,431 slots / `2.36 GiB`) |
+| **CLI Plain `S=1` Decode (pre-rec CB)** | **47.54 tok/s** (`21.0 ms/tok`) | `81x HC S=1/S=2: 1.49 / 1.66 ms`, `30x GDN: 2.65 ms`, `10x FullAttn: 0.71 ms` |
+| **Live `:8098` Ollama `/api/chat` JSON & Multi-Turn (`32K` Q8 KV)** | **57.91 tok/s** JSON / **50.8** multi-turn | Exact `{"ok": true, "city": "Paris"}` + `thinking`, `spec=96.0%`, 1,265 hot slots (`2.08 GiB`) |
 | **Live `:8098` SSE File Edit (`PromptLookupIndex`)** | **45.84 tok/s** | `spec=86.3%`, `ng=112/13` suffix lookup hits, exact edit |
 | **Live `:8098` OpenCode `13K` / `10.2K` Context Decode** | **43.5 tok/s** (`554 ms` prefill) | GQA 8-Head Shared Split-KV (`+45%` vs 16-WG SDPA at 12K+ ctx) |
 | **Live `:8098` 2-Slot KV Archive Restore (`13K` / `10.2K` / `2.1K`)** | **29.6 ms** (`10.2K`) / **26.6 ms** (`2.1K`) | `54x` faster TTFT (`25.7 s -> 476 ms` on 13K OpenCode switch), exact recall |
@@ -112,16 +113,17 @@ Measured on Arch/Omarchy Linux (`roihu`: x86_64, 64 GiB RAM, **NVIDIA GeForce RT
 
 ![Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux)](docs/images/qwen4_prefill_throughput.svg)
 
-### Live OpenAI/SSE Server Progression on M1 Ultra (`v0.1.0` -> `v0.5.0`, `--max-ctx 98304 --kv-q8`)
+### Live OpenAI/SSE Server Progression on M1 Ultra (`v0.1.0` -> `v0.6.0`, `--max-ctx 98304 --kv-q8`)
 
-| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` (`32K` BF16) | `v0.3.0` (`32K` BF16) | `v0.4.0` (`96K` Q8_0) | `v0.5.0` (`96K` Q8_0 + Split-KV + Archive) |
-|---|---:|---:|---:|---:|
-| Direct code (`temp=0.6`, 384 tok, SSE) | 67.9 tok/s (`0.65 s`) | 106.73 tok/s (`0.287 s`) | **109.81 tok/s** (`0.282 s`) | **109.8 tok/s** (`0.28 s` TTFT) |
-| Tool call (`temp=0.6`, `prompt=175`, SSE) | 71.9 tok/s (`1.64 s`) | 107.61 tok/s | **109.19 tok/s** | **109.2 tok/s** (exact `read_file`) |
-| Verbatim file edit (SSE, suffix lookup) | — | 118.17 tok/s | 155.38 tok/s | **171.29 tok/s** (`ng=378/35`, `100%` accept) |
-| Long-distance file edit (`prompt=8,329`) | — | — (missed 4K cap) | **125.96 tok/s** | **126.0 tok/s** (`98.4%` accept, ~7.8K back) |
-| Long-context Q8_0 decode (`18K–21K` ctx) | — | — | 41.96 tok/s (`18.3K`) | **55.15 tok/s** (`21.1K` — **+31.4%** via Split-KV) |
-| Interleaved `21K` session switch TTFT | — | — | 38.2 s (cold re-prefill) | **366.6 ms** (`13.5 ms` KV-archive restore — **104x**) |
+| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` (`32K` BF16) | `v0.3.0` (`32K` BF16) | `v0.4.0` (`96K` Q8_0) | `v0.5.0` (`96K` Q8_0) | `v0.6.0` (Pre-Rec CB + 64-Split + ≤16K FlashAttn) |
+|---|---:|---:|---:|---:|---:|
+| Direct code (`temp=0.6`, 384 tok, SSE) | 67.9 tok/s (`0.65 s`) | 106.73 tok/s (`0.287 s`) | **109.81 tok/s** (`0.282 s`) | **109.8 tok/s** | **109.8 tok/s** (`110.3` CLI MTP, `82.9` S=1) |
+| Tool call (`temp=0.6`, `prompt=175`, SSE) | 71.9 tok/s (`1.64 s`) | 107.61 tok/s | **109.19 tok/s** | **109.2 tok/s** | **109.2 tok/s** (OpenAI `/v1` + Ollama `/api`) |
+| Verbatim file edit (SSE, suffix lookup) | — | 118.17 tok/s | 155.38 tok/s | **171.29 tok/s** | **171.3 tok/s** (`ng=378/35`, `100%` accept) |
+| Long-distance file edit (`prompt=8,329`) | — | — (missed 4K cap) | **125.96 tok/s** | **126.0 tok/s** | **126.0 tok/s** (`98.4%` accept, ~7.8K back) |
+| Long-context Q8_0 decode (`18K–21K` ctx) | — | — | 41.96 tok/s (`18.3K`) | 55.15 tok/s (`21.1K`) | **63.45 tok/s** (`68.56` cached — **+51% vs v0.4.0**) |
+| Long-context Q8_0 prefill (`21.1K` cold) | — | — | — | 38.04 s (`554.1 tok/s`) | **34.04 s** (**619.0 tok/s**, `-4.0 s`) |
+| Interleaved `21K` session switch TTFT | — | — | 38.2 s (cold re-prefill) | **366.6 ms** (`13.5 ms`) | **366.6 ms** (`13.5 ms` KV-archive restore — **104x**) |
 
 ---
 
@@ -227,7 +229,7 @@ sequenceDiagram
 ```text
 .
 ├── build.zig                    # Zig 0.16 build + automatic glslc SPIR-V compilation & embedding
-├── build.zig.zon                # v0.5.0
+├── build.zig.zon                # v0.6.0
 ├── LICENSE                      # MIT
 ├── docs/images/                 # Cross-platform & progression SVG benchmark charts
 ├── scripts/
@@ -247,7 +249,7 @@ sequenceDiagram
 │   ├── backend/
 │   │   ├── vk_ctx.zig           # Vulkan 1.3 BDA + coopmat + Wave32 subgroupSizeControl + PCI bus selection
 │   │   ├── ane_ctx.zig          # Dynamic libane.so Dual-ANE wrapper + hardware telemetry
-│   │   └── shaders/             # 86 GLSL 460 compute shaders + common_bda.glsl
+│   │   └── shaders/             # 91 GLSL 460 compute shaders + common_bda.glsl
 │   └── models/
 │       ├── qwen4.zig            # Qwen4-35B-A3B trunk + MTP + Q8_0 Split-KV + HotExpertCache + Dual-ANE
 │       ├── qwen4_ane.zig        # Dual-ANE 5-bank (320-handle) loader & persistent Session
@@ -280,7 +282,7 @@ zig build test -Doptimize=ReleaseFast
 zig build -Doptimize=ReleaseFast
 ```
 
-All **86 GLSL compute shaders** are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/nanovk`.
+All **91 GLSL compute shaders** are compiled automatically by `build.zig` via `glslc --target-env=vulkan1.3 -O` and embedded directly into `./zig-out/bin/nanovk`.
 
 ---
 
@@ -402,7 +404,7 @@ curl -s http://127.0.0.1:8098/api/chat \
 | **M9 (`v0.3.0`)** | `f178941` | **1,004.2 tok/s** Asymmetric Dual-ANE prefill (320 handles, double-buffered Q4 MoE + zero-spill FlashAttn-2), **860.7 eff. tok/s** live 4K HTTP, **118.2 tok/s** live hybrid 6-gram + MTP SSE |
 | **M10 (`v0.4.0`)** | `1462835` | **96K Q8_0 KV cache** (`1.05 GiB`, 512/512 exact), **O(1) multi-length suffix lookup** (`K=4..11`, **155.4 tok/s** file edits, **126.0 tok/s** at 8.3K ctx), 33-WG `S>=4` HC (`S=8: 47.43 ms`), upgraded DFlash2 (**87.75 tok/s**) |
 | **M11 (`v0.5.0`)** | `18d922e` | **Multi-Vendor Unified Pure-Vulkan Engine (Apple + AMD + NVIDIA):** hybrid discrete VRAM/PCIe allocator + multi-slab 64-bit BDA `HotExpertCache` (Qwen4 & Inkling-2-Mini NVFP4), AMD RDNA 4 Wave32 `subgroupSizeControl` (**1,641.5 tok/s** `S=512` WMMA prefill, **124.9 tok/s** SSE edit, **98.4 tok/s** SSE codegen, **42.1 tok/s** Inkling-2-Mini MTP on RX 9060 XT 16 GB), portable Tensor Core `coopmat` (**730.1 tok/s** prefill, **51.8 tok/s** MTP on RTX 3070 Ti 8 GB), GQA 8-Head Shared Split-KV SDPA (**+31.4%** 21K decode & **171.3 tok/s** SSE edit on M1 Ultra), 2-slot pinned-RAM KV archive (**13.5 ms** 21K / **29.6 ms** 10K restore), and OpenAI `reasoning_effort` aliases |
-| **M12 (`feat/rtx5090-ollama-api`)** | `95611bf`..`15763b8` | **Blackwell RTX 5090 Optimization, Pre-Recorded CBs, Continuous Micro-Batching, Native Ollama API & Stateless Hardening:** fixed Blackwell SM 120 `Xid 109` fault in `qwen4_attn_flash_p.comp`, auto full-VRAM mode + VRAM `logits_bf16` + background PLE warmup, zero-smem 260-WG split-K=8 HC shaders, 4-stream HC up prefetch, warp-parallel `S=2..8` MoE dedup + 2-step prefetch, fused `rmsnorm_gated` into `gdn_delta` (-30 dispatches/-30 barriers), pre-recorded ping/pong Vulkan command buffers (`step_cbs` & `multi_cbs`), Blackwell `BK=64` 8-subgroup padded `qmm_affine8_gemm_p` + 1,024-WG `qwen4_gdn_delta_p` (**7,811.0 tok/s** `S=512` prefill, **361.9 tok/s** CLI MTP `gamma=1`, **233.1 tok/s** plain `S=1`, **549.7 agg tok/s** `B=8` distinct GPU batch, **476–783 agg tok/s** live `B=8` HTTP, **1,722.4 GB/s** BDA membw on RTX 5090 32 GB), full native Ollama API (`/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`), PCI bus GPU selection (`--gpu`), continuous micro-batching (`--max-batch-slots <1..8>` with isolated per-slot VRAM & `scrubSlot()`), and stateless zero-retention hardening (`--no-prefix-cache`, `ZeroingAllocator`, `scrubSessionMemory()`, `127.0.0.1` default, `--io-timeout`, opt-in CORS) |
+| **M12 (`v0.6.0`)** | `c0cefd7` | **Blackwell RTX 5090 + Apple M1 Ultra UMA Round 2 + Pre-Recorded CBs + Continuous Micro-Batching + Native Ollama API (4 GPUs Unified):** fixed Blackwell SM 120 `Xid 109` fault in `qwen4_attn_flash_p.comp`, auto full-VRAM mode + VRAM `logits_bf16` + background PLE warmup, zero-smem 260-WG split-K=8 HC shaders (`*_d.comp`), warp-parallel `S=2..8` MoE dedup + 2-step prefetch, discrete fused `rmsnorm_gated` in `gdn_delta` (-30 dispatches/-30 barriers), 64B-aligned pre-recorded ping/pong Vulkan command buffers (`step_cbs` & `multi_cbs`), Blackwell `BK=64` 8-subgroup `qmm_affine8_gemm_p` + 1,024-WG `qwen4_gdn_delta_p` (**7,811.0 tok/s** prefill, **361.9 tok/s** MTP, **233.1 tok/s** plain `S=1`, **476–783 agg tok/s** live `B=8` HTTP, **1,722.4 GB/s** membw on RTX 5090; **787.5 tok/s** prefill & **57.9 tok/s** Ollama JSON on RTX 3070 Ti; **1,616–1,641.5 tok/s** prefill & **129.4 tok/s** live file-edit on RX 9060 XT), Apple G13D contiguous 64-split KV + 1-exp softmax + ≤16 KiB zero-transpose FlashAttn-2 (`+30.9%` @ 4K) + even-S shared expert + 50/50 Dual-ANE `attn_q` (**63.5 / 68.6 tok/s** 21K decode, **1,013.7 tok/s** Dual-ANE prefill, **110.3 tok/s** CLI MTP, **82.9 tok/s** plain `S=1`, 512/512 exact on M1 Ultra), native Ollama API (`/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`), PCI bus GPU selection (`--gpu`), continuous micro-batching (`--max-batch-slots <1..8>`), and stateless zero-retention hardening (`--no-prefix-cache`, `ZeroingAllocator`, `scrubSessionMemory()`) |
 
 ---
 

@@ -5,23 +5,25 @@
   .subtitle { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 400; }
   .axis-label { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; }
   .tick { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
-  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
-  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 400; }
-  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 700; }
+  .x1 { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; }
+  .x2 { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 400; }
+  .val { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.8px; font-weight: 700; }
   .ref { fill: #d2a8ff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; }
-  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; }
+  .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1038" height="493" rx="12" ry="12"/>
-<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux)</text>
-<text class="subtitle" x="76" y="60">GPU VK_KHR_cooperative_matrix (double-buffered Q4 MoE + FlashAttn-2) + Asymmetric Dual-ANE (320 H13J handles)</text>
-<rect x="76.0" y="76" width="12" height="12" rx="3" fill="#6e7681"/>
-<text class="leg" x="94.0" y="86.5">M2 S=16 baseline</text>
-<rect x="228.4" y="76" width="12" height="12" rx="3" fill="#388bfd"/>
-<text class="leg" x="246.4" y="86.5">GPU only (S=512)</text>
-<rect x="380.8" y="76" width="12" height="12" rx="3" fill="#a371f7"/>
-<text class="leg" x="398.8" y="86.5">GPU + Dual-ANE (S=512)</text>
-<rect x="577.6" y="76" width="12" height="12" rx="3" fill="#d2a8ff"/>
-<text class="leg" x="595.6" y="86.5">v0.3.0 / M9 (1,004 tok/s)</text>
+<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux, v0.6.0)</text>
+<text class="subtitle" x="76" y="60">GPU VK_KHR_cooperative_matrix (≤16 KiB Zero-Transpose FlashAttn-2 +30.9% at 4K) + Dual-ANE 50/50 attn_q (330 H13J handles)</text>
+<rect x="76"  y="76" width="12" height="12" rx="3" fill="#6e7681"/>
+<text class="leg" x="94"  y="86.5">M2 S=16 baseline</text>
+<rect x="228" y="76" width="12" height="12" rx="3" fill="#388bfd"/>
+<text class="leg" x="246" y="86.5">GPU only (S=512)</text>
+<rect x="380" y="76" width="12" height="12" rx="3" fill="#a371f7"/>
+<text class="leg" x="398" y="86.5">GPU + Dual-ANE (S=512)</text>
+<rect x="576" y="76" width="12" height="12" rx="3" fill="#d2a8ff"/>
+<text class="leg" x="594" y="86.5">v0.6.0 (1,013.7 tok/s · 21K 619 tok/s)</text>
+
+<!-- Y axis: 0..1050, y=416..127.25 (0.275 px per tok/s) -->
 <line x1="76" y1="416.0" x2="1004" y2="416.0" stroke="#484f58" stroke-width="1"/>
 <text class="tick" x="66" y="420.0" text-anchor="end">0</text>
 <line x1="76" y1="361.0" x2="1004" y2="361.0" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
@@ -37,49 +39,67 @@
 <text class="axis-label" x="22" y="265.0" text-anchor="middle" transform="rotate(-90 22 265.0)">Tokens / sec</text>
 <line x1="76" y1="141.0" x2="1004" y2="141.0" stroke="#d2a8ff" stroke-width="1.5" stroke-dasharray="6 4" opacity="0.85"/>
 <text class="ref" x="84" y="135.0">1,000 tok/s milestone</text>
-<rect x="92.0" y="363.0" width="52.3" height="53.0" rx="5" ry="5" fill="#6e7681"/>
-<text class="val" x="118.2" y="355.0" text-anchor="middle">192.8</text>
-<text class="x1" x="118.2" y="438.0" text-anchor="middle">M2</text>
-<text class="x2" x="118.2" y="455.0" text-anchor="middle">GPU S=16</text>
-<rect x="176.4" y="350.6" width="52.3" height="65.4" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="202.5" y="342.6" text-anchor="middle">238.0</text>
-<text class="x1" x="202.5" y="438.0" text-anchor="middle">M3b</text>
-<text class="x2" x="202.5" y="455.0" text-anchor="middle">GPU</text>
-<rect x="260.8" y="339.0" width="52.3" height="77.0" rx="5" ry="5" fill="#a371f7"/>
-<text class="val" x="286.9" y="331.0" text-anchor="middle">280.0</text>
-<text class="x1" x="286.9" y="438.0" text-anchor="middle">M3b</text>
-<text class="x2" x="286.9" y="455.0" text-anchor="middle">+Dual-ANE</text>
-<rect x="345.1" y="275.7" width="52.3" height="140.3" rx="5" ry="5" fill="#a371f7"/>
-<text class="val" x="371.3" y="267.7" text-anchor="middle">510.1</text>
-<text class="x1" x="371.3" y="438.0" text-anchor="middle">M3c</text>
-<text class="x2" x="371.3" y="455.0" text-anchor="middle">+Dual-ANE</text>
-<rect x="429.5" y="225.4" width="52.3" height="190.6" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="455.6" y="217.4" text-anchor="middle">693.0</text>
-<text class="x1" x="455.6" y="438.0" text-anchor="middle">M5</text>
-<text class="x2" x="455.6" y="455.0" text-anchor="middle">GPU</text>
-<rect x="513.8" y="212.3" width="52.3" height="203.7" rx="5" ry="5" fill="#a371f7"/>
-<text class="val" x="540.0" y="204.3" text-anchor="middle">740.8</text>
-<text class="x1" x="540.0" y="438.0" text-anchor="middle">M5</text>
-<text class="x2" x="540.0" y="455.0" text-anchor="middle">+Dual-ANE</text>
-<rect x="598.2" y="179.0" width="52.3" height="237.0" rx="5" ry="5" fill="#a371f7"/>
-<text class="val" x="624.4" y="171.0" text-anchor="middle">862.0</text>
-<text class="x1" x="624.4" y="438.0" text-anchor="middle">M7</text>
-<text class="x2" x="624.4" y="455.0" text-anchor="middle">+Dual-ANE</text>
-<rect x="682.6" y="184.6" width="52.3" height="231.4" rx="5" ry="5" fill="#388bfd"/>
-<text class="val" x="708.7" y="176.6" text-anchor="middle">841.4</text>
-<text class="x1" x="708.7" y="438.0" text-anchor="middle">v0.2.0</text>
-<text class="x2" x="708.7" y="455.0" text-anchor="middle">GPU only</text>
-<rect x="766.9" y="168.9" width="52.3" height="247.1" rx="5" ry="5" fill="#a371f7"/>
-<text class="val" x="793.1" y="160.9" text-anchor="middle">898.7</text>
-<text class="x1" x="793.1" y="438.0" text-anchor="middle">v0.2.0</text>
-<text class="x2" x="793.1" y="455.0" text-anchor="middle">+Dual-ANE</text>
-<rect x="851.3" y="179.3" width="52.3" height="236.7" rx="5" ry="5" fill="#58a6ff"/>
-<text class="val" x="877.5" y="171.3" text-anchor="middle">860.8</text>
-<text class="x1" x="877.5" y="438.0" text-anchor="middle">v0.3.0</text>
-<text class="x2" x="877.5" y="455.0" text-anchor="middle">GPU only</text>
-<rect x="935.7" y="139.8" width="52.3" height="276.2" rx="5" ry="5" fill="#d2a8ff"/>
-<text class="val" x="961.8" y="131.8" text-anchor="middle">1,004.2</text>
-<text class="x1" x="961.8" y="438.0" text-anchor="middle">v0.3.0</text>
-<text class="x2" x="961.8" y="455.0" text-anchor="middle">+Dual-ANE</text>
+
+<!-- 12 bars across x=90..992 (step=76, width=48) -->
+<rect x="90"  y="363.0" width="48" height="53.0"  rx="5" fill="#6e7681"/>
+<text class="val" x="114" y="355.0" text-anchor="middle">192.8</text>
+<text class="x1" x="114" y="438" text-anchor="middle">M2</text>
+<text class="x2" x="114" y="454" text-anchor="middle">GPU S=16</text>
+
+<rect x="166" y="350.6" width="48" height="65.4"  rx="5" fill="#388bfd"/>
+<text class="val" x="190" y="342.6" text-anchor="middle">238.0</text>
+<text class="x1" x="190" y="438" text-anchor="middle">M3b</text>
+<text class="x2" x="190" y="454" text-anchor="middle">GPU</text>
+
+<rect x="242" y="339.0" width="48" height="77.0"  rx="5" fill="#a371f7"/>
+<text class="val" x="266" y="331.0" text-anchor="middle">280.0</text>
+<text class="x1" x="266" y="438" text-anchor="middle">M3b</text>
+<text class="x2" x="266" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="318" y="275.7" width="48" height="140.3" rx="5" fill="#a371f7"/>
+<text class="val" x="342" y="267.7" text-anchor="middle">510.1</text>
+<text class="x1" x="342" y="438" text-anchor="middle">M3c</text>
+<text class="x2" x="342" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="394" y="225.4" width="48" height="190.6" rx="5" fill="#388bfd"/>
+<text class="val" x="418" y="217.4" text-anchor="middle">693.0</text>
+<text class="x1" x="418" y="438" text-anchor="middle">M5</text>
+<text class="x2" x="418" y="454" text-anchor="middle">GPU</text>
+
+<rect x="470" y="212.3" width="48" height="203.7" rx="5" fill="#a371f7"/>
+<text class="val" x="494" y="204.3" text-anchor="middle">740.8</text>
+<text class="x1" x="494" y="438" text-anchor="middle">M5</text>
+<text class="x2" x="494" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="546" y="179.0" width="48" height="237.0" rx="5" fill="#a371f7"/>
+<text class="val" x="570" y="171.0" text-anchor="middle">862.0</text>
+<text class="x1" x="570" y="438" text-anchor="middle">M7</text>
+<text class="x2" x="570" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="622" y="184.6" width="48" height="231.4" rx="5" fill="#388bfd"/>
+<text class="val" x="646" y="176.6" text-anchor="middle">841.4</text>
+<text class="x1" x="646" y="438" text-anchor="middle">v0.2.0</text>
+<text class="x2" x="646" y="454" text-anchor="middle">GPU only</text>
+
+<rect x="698" y="168.9" width="48" height="247.1" rx="5" fill="#a371f7"/>
+<text class="val" x="722" y="160.9" text-anchor="middle">898.7</text>
+<text class="x1" x="722" y="438" text-anchor="middle">v0.2.0</text>
+<text class="x2" x="722" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="774" y="179.3" width="48" height="236.7" rx="5" fill="#58a6ff"/>
+<text class="val" x="798" y="171.3" text-anchor="middle">860.8</text>
+<text class="x1" x="798" y="438" text-anchor="middle">v0.3.0</text>
+<text class="x2" x="798" y="454" text-anchor="middle">GPU only</text>
+
+<rect x="850" y="139.8" width="48" height="276.2" rx="5" fill="#a371f7"/>
+<text class="val" x="874" y="131.8" text-anchor="middle">1,004.2</text>
+<text class="x1" x="874" y="438" text-anchor="middle">v0.3.0</text>
+<text class="x2" x="874" y="454" text-anchor="middle">+Dual-ANE</text>
+
+<rect x="926" y="137.2" width="48" height="278.8" rx="5" fill="#d2a8ff"/>
+<text class="val" x="950" y="129.2" text-anchor="middle">1,013.7</text>
+<text class="x1" x="950" y="438" text-anchor="middle">v0.6.0</text>
+<text class="x2" x="950" y="454" text-anchor="middle">50/50 ANE</text>
+
 <line x1="76" y1="112.0" x2="76" y2="416.0" stroke="#484f58" stroke-width="1.2"/>
 </svg>
