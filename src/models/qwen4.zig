@@ -1508,13 +1508,28 @@ pub const Qwen4Model = struct {
         dispatches: u32 = 0,
         barriers: u32 = 0,
         cand_delta: f32 = -1.0,
+        mtp_bk: u8 = 255,
     };
 
-    fn splitBucket(p: u32) usize {
-        if (p >= 2048) return 3;
-        if (p >= 768) return 2;
-        if (p >= 256) return 1;
-        return 0;
+    fn splitBucket(self: *const Qwen4Model, p: u32, S: u32) usize {
+        if (self.ctx.info.is_discrete) {
+            if (p >= 2048) return 3;
+            if (p >= 768) return 2;
+            if (p >= 256) return 1;
+            return 0;
+        }
+        if (p < 1024) return 0;
+        if (S == 1) {
+            if (p >= 8192) return 3;
+            if (p >= 2048) return 2;
+            return 1;
+        }
+        if (S == 2) {
+            if (p >= 4096) return 2;
+            return 1;
+        }
+        if (p >= 2048) return 2;
+        return 1;
     }
 
     fn loadQuant(store: *const weights.WeightStore, comptime fmt: []const u8, args: anytype) !QuantLinear {
@@ -2211,7 +2226,7 @@ pub const Qwen4Model = struct {
             ple_arr[i] = @as(u64, sl_id) * 9 * HC_DIM * 2;
         }
 
-        const bk = splitBucket(max_pos);
+        const bk = self.splitBucket(max_pos, S);
         const cb_slot = &self.multi_cbs[S - 1][bk];
         if (cb_slot.cb == null or cb_slot.cand_delta != self.cand_delta) {
             if (cb_slot.cb == null) cb_slot.cb = try self.ctx.allocCmdBuf();
@@ -2841,8 +2856,16 @@ pub const Qwen4Model = struct {
         pos_addr: u64,
     ) void {
         const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
-        const use_split = (S <= MAX_BATCH and pos0 >= 256 and split_addr != 0);
-        const num_splits: u32 = if (pos0 >= 2048) 24 else if (pos0 >= 768) 16 else 8;
+        const split_thresh: u32 = if (self.ctx.info.is_discrete) 256 else 1024;
+        const use_split = (S <= MAX_BATCH and pos0 >= split_thresh and split_addr != 0);
+        const num_splits: u32 = if (self.ctx.info.is_discrete)
+            (if (pos0 >= 2048) 24 else if (pos0 >= 768) 16 else 8)
+        else if (S == 1)
+            (if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else 16)
+        else if (S == 2)
+            (if (pos0 >= 4096) 32 else 16)
+        else
+            (if (pos0 >= 2048) 24 else 16);
         if (self.kv_q8) {
             var pc = AttnSdpaQ8Push{
                 .q_addr = q_addr,
@@ -3934,8 +3957,9 @@ pub const Qwen4Model = struct {
         // Eliminates ~1,400 CPU vkCmd* recording calls per token; dynamic pos/mtp_pos read from 16-byte step_ctrl.
         const is_s1_plain = (S == 1 and compute_logits and !write_logits_f32 and !spec_verify and spec_fuse_drafts == 0 and self.dflash_tap_addr == 0);
         const is_s2_mtp1 = (S == 2 and compute_logits and !write_logits_f32 and spec_verify and spec_fuse_drafts == 1 and self.mtp != null and self.dflash_tap_addr == 0);
-        const trunk_bk = splitBucket(self.pos);
-        const can_prerecord = (self.gdn_state_override_off == 0) and (is_s1_plain or (is_s2_mtp1 and trunk_bk == splitBucket(self.mtp_pos + 1)));
+        const trunk_bk = self.splitBucket(self.pos, S);
+        const mtp_bk: u8 = if (is_s2_mtp1) @intCast(self.splitBucket(self.mtp_pos + 1, 1)) else 0;
+        const can_prerecord = (self.gdn_state_override_off == 0) and (is_s1_plain or is_s2_mtp1);
 
         var dispatches: u32 = 0;
         var barriers: u32 = 0;
@@ -3946,7 +3970,7 @@ pub const Qwen4Model = struct {
             ctrl[2] = self.mtp_pos + 1;
             const mode_idx: usize = if (is_s2_mtp1) 1 else 0;
             const slot = &self.step_cbs[mode_idx][self.gdn_state_buf_idx][trunk_bk];
-            if (slot.cb == null or slot.cand_delta != self.cand_delta) {
+            if (slot.cb == null or slot.cand_delta != self.cand_delta or slot.mtp_bk != mtp_bk) {
                 if (slot.cb == null) slot.cb = try self.ctx.allocCmdBuf();
                 var rb = self.ctx.batchFor(slot.cb);
                 try rb.beginReusable();
@@ -3955,6 +3979,7 @@ pub const Qwen4Model = struct {
                 slot.dispatches = rb.dispatches;
                 slot.barriers = rb.barriers;
                 slot.cand_delta = self.cand_delta;
+                slot.mtp_bk = mtp_bk;
             }
             try self.ctx.submitReusableAndWait(slot.cb);
             dispatches = slot.dispatches;
@@ -4201,8 +4226,8 @@ pub const Qwen4Model = struct {
                 .H = SHARED_INTER,
                 .K = DIM,
             };
-            if (S == 2) {
-                b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+            if (S >= 2 and (S & 1) == 0) {
+                b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, S / 2, 1);
             } else if (S == 3) {
                 b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
             } else {
@@ -5131,15 +5156,15 @@ pub const Qwen4Model = struct {
                     self.recordHcMixOn(&b, lw.attn_hc, base, pl, base + pl.hyper, S);
                     try b.submitAndWait();
 
-                    // Asymmetric 75/25 split q_proj: GPU runs q[0..383] + k[0..511] + v[0..511] (~2.17 ms) || accel1 runs q[384..511] (~1.05 ms)!
+                    // 50/50 Dual-ANE split q_proj: GPU runs q[0..255] + k[0..511] + v[0..511] || Dual-ANE runs q[256..511]!
                     try b.begin();
-                    self.dispatchQmm8(&b, lw.q_proj, base + pl.mixed, base + pl.attn_qg, ATTN_QG_DIM, DIM, 64, 384, 0);
+                    self.dispatchQmm8(&b, lw.q_proj, base + pl.mixed, base + pl.attn_qg, ATTN_QG_DIM, DIM, 64, 256, 0);
                     self.dispatchQmm8(&b, lw.k_proj, base + pl.mixed, base + pl.attn_k, ATTN_KV_DIM, DIM, 64, S, 0);
                     self.dispatchQmm8(&b, lw.v_proj, base + pl.mixed, base + pl.attn_v, ATTN_KV_DIM, DIM, 64, S, 0);
                     try b.submitAsync();
 
                     const tq0 = nowNs();
-                    try ane_sess.runAttnQ128OnDie1(l, mixed_host + 384 * DIM, attn_qg_host + 384 * ATTN_QG_DIM);
+                    try ane_sess.runAttnQ256(l, mixed_host + 256 * DIM, attn_qg_host + 256 * ATTN_QG_DIM);
                     ane_ns += nowNs() - tq0;
 
                     try b.wait();
@@ -5411,6 +5436,20 @@ pub const Qwen4Model = struct {
             try b.submitAndWait();
             std.debug.print("    10x FullAttention:    {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
         }
+        // 3b. 10x AttnFlash long-ctx probe (pos0=3584, kv=4096, S=512)
+        if (self.ctx.info.has_coop_mat and self.max_ctx >= 4096) {
+            const t0 = nowNs();
+            try b.begin();
+            for (0..NUM_LAYERS) |l| {
+                const lw = self.layers[l];
+                if (!lw.is_full_attn) continue;
+                const ac = self.attn_caches[lw.attn_idx];
+                self.dispatchAttnFlash(&b, ac, base + pl.attn_q, base + pl.attn_qg, base + pl.attn_out, 3584, S);
+                b.barrier();
+            }
+            try b.submitAndWait();
+            std.debug.print("    10x AttnFlash(4K):    {d:7.2} ms\n", .{@as(f64, @floatFromInt(nowNs() - t0)) / 1e6});
+        }
         // 4. 40x Routed MoE split (router vs gate_up+down) + Shared Expert
         {
             const t0 = nowNs();
@@ -5622,8 +5661,8 @@ pub const Qwen4Model = struct {
                         const rp0 = MoeRouterPush{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = lw.router_w, .idx_out_addr = self.dAddr(self.sl.router_logits), .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = if (S == 3) 3 else if (pair_r) 2 else 0 };
                         b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, if (S == 3) 1 else if (pair_r) (S / 2) else S, 1);
                         const sh_gu = ShGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sh_gate.w, .gs_addr = lw.sh_gate.s, .gb_addr = lw.sh_gate.b, .uw_addr = lw.sh_up.w, .us_addr = lw.sh_up.s, .ub_addr = lw.sh_up.b, .out_addr = self.dAddr(self.sl.sh_mid), .H = SHARED_INTER, .K = DIM };
-                        if (S == 2) {
-                            b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+                        if (S >= 2 and (S & 1) == 0) {
+                            b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, S / 2, 1);
                         } else if (S == 3) {
                             b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
                         } else {

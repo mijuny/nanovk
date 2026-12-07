@@ -1477,7 +1477,7 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
             @as(u32, if (ane_bank.has_gdn_z) 60 else 0) +
             @as(u32, if (ane_bank.has_gdn_out) 60 else 0) +
             @as(u32, if (ane_bank.has_gdn_qkv) 30 else 0) +
-            @as(u32, if (ane_bank.has_attn_q) 10 else 0);
+            @as(u32, if (ane_bank.has_attn_q) 20 else 0);
         std.debug.print("Loaded Qwen4 ({d:.2} s) + Dual-ANE bank ({d:.2} s: SE=1 gdn_z={d} gdn_out={d} gdn_qkv={d} attn_q={d}, {d} handles)\n", .{
             load_s,
             ane_load_s,

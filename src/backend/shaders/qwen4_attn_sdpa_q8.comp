@@ -5,8 +5,8 @@
 // - Vectorized 128-bit Q load (uvec4 = 8 bf16/lane) + 64-bit K/V loads (uvec2 = 8 int8/lane)!
 // - ZERO per-element dequant multiply: 1 scalar k_scale after subgroupAdd(dot) and 1 scalar bv = beta * v_scale!
 // - phase == 0 (short ctx): 1-pass 8-subgroup Split-K FlashDecoding, dispatch (16, S, 1)
-// - phase == 1 (long ctx >= 256): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in L1 -> 8x less DRAM BW!),
-//   dispatch (2, S, num_splits) where num_splits <= 24 -> saturates all 48-64 GPU cores at 12K-96K context!
+// - phase == 1 (long ctx): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in L1 -> 8x less DRAM BW!),
+//   contiguous KV chunks per split, dispatch (2, S, num_splits) where num_splits <= 64!
 // - phase == 2 (long ctx reduce): merges num_splits partials + fused sigmoid gate, dispatch (16, S, 1)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,18 +22,18 @@ layout(push_constant) uniform Params {
     uint pos0;
     uint max_ctx;
     float scale;             // 0.0625
-    uint num_splits;         // 1..24
+    uint num_splits;         // 1..64
     uint phase;              // 0 = 1-pass, 1 = GQA Split-KV map, 2 = Split-KV reduce+gate
     uint _pad;
     uint64_t pos_addr;       // optional: u32[1] dynamic pos0 for pre-recorded command buffers
 } p;
 
-shared float s_m[24];
-shared float s_l[24];
+shared float s_m[64];
+shared float s_l[64];
 shared float s_a[8][256];
 
 void run_kv_loop(
-    uint64_t kv_off, uint kv_h, uint my_pos, uint kp_start, uint kp_step, uint lane,
+    uint64_t kv_off, uint kv_h, uint kp_start, uint kp_end, uint kp_step, uint lane,
     float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7,
     out float m, out float l,
     out float a0, out float a1, out float a2, out float a3,
@@ -51,7 +51,7 @@ void run_kv_loop(
     a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0;
     a4 = 0.0; a5 = 0.0; a6 = 0.0; a7 = 0.0;
 
-    for (uint kp = kp_start; kp <= my_pos; kp += kp_step) {
+    for (uint kp = kp_start; kp < kp_end; kp += kp_step) {
         uint off_v2 = kv_base_v2 + kp * 32u + lane;
         uvec2 kv = k_v2.v[off_v2];
         int kx = int(kv.x);
@@ -66,9 +66,15 @@ void run_kv_loop(
                     + q7 * float(bitfieldExtract(ky, 24, 8));
         float score = subgroupAdd(dot_p) * (k_sc.v[sc_base + kp] * p.scale);
 
-        float m_new = max(m, score);
-        float alpha = (l > 0.0) ? exp(m - m_new) : 0.0;
-        float beta = exp(score - m_new);
+        float alpha = 1.0;
+        float beta;
+        if (score > m) {
+            alpha = (l > 0.0) ? exp(m - score) : 0.0;
+            beta = 1.0;
+            m = score;
+        } else {
+            beta = exp(score - m);
+        }
         float bv = beta * v_sc.v[sc_base + kp];
 
         uvec2 vv = v_v2.v[off_v2];
@@ -83,7 +89,6 @@ void run_kv_loop(
         a6 = fma(a6, alpha, bv * float(bitfieldExtract(vy, 16, 8)));
         a7 = fma(a7, alpha, bv * float(bitfieldExtract(vy, 24, 8)));
         l = fma(l, alpha, beta);
-        m = m_new;
     }
 }
 
@@ -143,7 +148,11 @@ void main() {
     float m, l, a0, a1, a2, a3, a4, a5, a6, a7;
     if (p.phase == 1u) {
         uint sp = gl_WorkGroupID.z;
-        run_kv_loop(kv_off, kv_h, my_pos, sp, p.num_splits, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
+        uint total_kv = my_pos + 1u;
+        uint chunk = (total_kv + p.num_splits - 1u) / p.num_splits;
+        uint kp_start = sp * chunk;
+        uint kp_end = min(kp_start + chunk, total_kv);
+        run_kv_loop(kv_off, kv_h, kp_start, kp_end, 1u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
 
         uint part_idx = (s * 16u + hq) * p.num_splits + sp;
         Vec4BufRW split_v4 = Vec4BufRW(p.split_addr);
@@ -157,7 +166,7 @@ void main() {
         return;
     }
 
-    run_kv_loop(kv_off, kv_h, my_pos, sg, 8u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
+    run_kv_loop(kv_off, kv_h, sg, my_pos + 1u, 8u, lane, q0, q1, q2, q3, q4, q5, q6, q7, m, l, a0, a1, a2, a3, a4, a5, a6, a7);
 
     if (lane == 0u) {
         s_m[sg] = m;
