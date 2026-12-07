@@ -17,9 +17,9 @@ pub const Effort = enum {
     }
 
     pub fn parse(s: []const u8) !Effort {
-        if (std.mem.eql(u8, s, "off")) return .off;
-        if (std.mem.eql(u8, s, "low")) return .low;
-        if (std.mem.eql(u8, s, "high")) return .high;
+        if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "none")) return .off;
+        if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "minimal")) return .low;
+        if (std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "medium")) return .high;
         if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
         return error.InvalidReasoningEffort;
     }
