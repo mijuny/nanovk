@@ -782,6 +782,7 @@ fn cmdQwen4Mtp(
                     draft_ns_sum += nowNs() - td1;
                 }
             }
+            if ((rounds & 15) == 0) _ = model.syncHotExperts();
         }
     } else if ((max_draft == 2 or max_draft == 0) and gen_ids.items.len < max_tokens) {
         const adaptive_mode = (max_draft == 0);
@@ -973,6 +974,7 @@ fn cmdQwen4Mtp(
                     }
                 }
             }
+            if ((rounds & 15) == 0) _ = model.syncHotExperts();
         }
     } else while (gen_ids.items.len < max_tokens) {
         const rem: u32 = @intCast(max_tokens - gen_ids.items.len);
