@@ -6,6 +6,7 @@ const qwen4_ane = @import("models/qwen4_ane.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
 const sampler = @import("sampler.zig");
+const prompt_lookup = @import("prompt_lookup.zig");
 
 const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -277,10 +278,12 @@ const ServerState = struct {
     ane_lib: ?ane_ctx.AneLib = null,
     ane_bank: ?qwen4_ane.AneSharedExpertBank = null,
     prefix_cache: PrefixCache,
+    lookup_idx: prompt_lookup.PromptLookupIndex,
     req_counter: u64 = 0,
     started_at: i64,
 
     fn deinit(self: *ServerState) void {
+        self.lookup_idx.deinit(self.allocator);
         self.prefix_cache.deinit();
         if (self.ane_bank) |*b| b.deinit();
         if (self.ane_lib) |*l| l.close();
@@ -842,8 +845,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     const sw_ptr: ?*SseWriter = if (sse_writer) |*sw| sw else null;
     const t_gen0 = nowNs();
-    var mtp_rounds: u32 = 0;
+    var mtp_drafted: u32 = 0;
     var mtp_accepted: u32 = 0;
+    var ngram_hits: u32 = 0;
+    var ngram_accepted: u32 = 0;
 
     // Emit the first token sampled from prefill
     if (max_tokens > 0) {
@@ -857,103 +862,210 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         stopped = true;
     }
 
-    // 2. Decode loop: built-in MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!) or plain S=1
-    var pending_prev_draft: ?u32 = null;
+    // 2. Decode loop: Built-in MTP gamma=1 + Zero-Cost O(1) Multi-Length Suffix Prompt-Lookup Hybrid!
+    //    Maintains exact greedy & exact lossless temp>0 sampling AND exact MTP KV cache sync across all modes.
+    var pending_obs_toks: [qwen4.MAX_BATCH]u32 = undefined;
+    var pending_obs_len: usize = 0;
     var pending_commit: ?struct { pos0: u32, S: u32, keep: u32 } = null;
+    var ngram_cooldown: u32 = 0;
+    var ngram_miss_streak: u32 = 0;
+    var ngram_hit_streak: u32 = 0;
+    st.lookup_idx.reset();
+
     while (!stopped and completion_tokens < max_tokens and st.model.pos + 3 < st.model.max_ctx) {
         if (use_mtp) {
-            mtp_rounds += 1;
-            var seed_buf: [2]u32 = undefined;
-            const seed: []const u32 = if (pending_prev_draft) |pd| blk: {
-                st.model.copyTailToMtpIn(0);
-                st.model.copyTrunkHyperToMtpIn(1, 1);
-                seed_buf = .{ pd, cur_tok };
-                break :blk seed_buf[0..2];
-            } else blk: {
-                st.model.copyTailToMtpIn(0);
-                seed_buf[0] = cur_tok;
-                break :blk seed_buf[0..1];
-            };
+            const eff_pos: u32 = if (pending_commit) |pc| pc.pos0 + pc.keep else st.model.pos;
+            const rem_budget: usize = max_tokens - completion_tokens;
 
-            var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
-            if (pending_commit) |pc| {
-                st.model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, 1, &draft_arr) catch break;
-                pending_commit = null;
-            } else {
-                st.model.mtpDraftChain(seed, 1, &draft_arr) catch break;
+            // A. Zero-cost Multi-Length Suffix Prompt-Lookup (full context in ~1 us, K=4..11, disabled in <think>!)
+            var ng_k: usize = 0;
+            var ng_draft: [qwen4.MAX_BATCH]u32 = undefined;
+            if (parser.state != .reasoning and ngram_cooldown == 0 and rem_budget >= 5 and all_tokens.items.len >= 10 and eff_pos + 14 < st.model.max_ctx) {
+                st.lookup_idx.indexUpTo(allocator, all_tokens.items) catch {};
+                const min_mlen: usize = if (ngram_hit_streak >= 2) 4 else if (ngram_hit_streak >= 1) 5 else 6;
+                const mres = st.lookup_idx.match(all_tokens.items, cur_tok, min_mlen, 7, 11, rem_budget, &ng_draft);
+                ng_k = mres.draft_len;
             }
+            if (ngram_cooldown > 0) ngram_cooldown -= 1;
 
-            var draft_tok: u32 = draft_arr[0];
-            var q_dist: sampler.FilteredDist = .{};
-            if (!s_cfg.isGreedy()) {
-                q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                draft_tok = q_dist.sample(&rng);
-            }
-
-            const pos0 = st.model.pos;
-            const verify_in = [_]u32{ cur_tok, draft_tok };
-            const vr = st.model.stepBatch(&verify_in, true, false, true) catch break;
-
-            var accepted = false;
-            var tok1: u32 = 0;
-            var tok2: u32 = 0;
-
-            if (s_cfg.isGreedy()) {
-                tok1 = vr.next_toks[0];
-                if (tok1 == draft_tok) {
-                    accepted = true;
-                    tok2 = vr.next_toks[1];
+            if (ng_k >= 3) {
+                ngram_hits += 1;
+                // Flush any deferred trunk commit and observe prior accepted tokens into MTP KV (zero logits/MoE!)
+                if (pending_commit) |pc| {
+                    if (pending_obs_len > 0) {
+                        st.model.mtpCommitAndObserve(pc.pos0, pc.S, pc.keep, pending_obs_toks[0..pending_obs_len]) catch break;
+                        pending_obs_len = 0;
+                    } else {
+                        st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch break;
+                    }
+                    pending_commit = null;
+                } else if (pending_obs_len > 0) {
+                    st.model.mtpObserveBatch(pending_obs_toks[0..pending_obs_len]) catch break;
+                    pending_obs_len = 0;
                 }
-            } else {
-                const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
-                const p_d = p0.probOf(draft_tok);
-                const q_d = q_dist.probOf(draft_tok);
-                if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
-                    accepted = true;
-                    tok1 = draft_tok;
-                    const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
-                    tok2 = p1.sample(&rng);
+
+                // Stage (mtp_prev_tail, cur_tok) into mtp_hidden_in[0] BEFORE stepBatch overwrites sl.hyper!
+                st.model.copyTailToMtpIn(0);
+                pending_obs_toks[0] = cur_tok;
+                pending_obs_len = 1;
+
+                const pos0 = st.model.pos;
+                var batch_toks: [qwen4.MAX_BATCH]u32 = undefined;
+                batch_toks[0] = cur_tok;
+                for (0..ng_k) |j| batch_toks[1 + j] = ng_draft[j];
+                const vr = st.model.stepBatch(batch_toks[0 .. ng_k + 1], true, false, true) catch break;
+
+                var n_acc: u32 = 0;
+                var bonus: u32 = 0;
+                if (s_cfg.isGreedy()) {
+                    while (n_acc < ng_k and vr.next_toks[n_acc] == ng_draft[n_acc]) : (n_acc += 1) {}
+                    bonus = vr.next_toks[n_acc];
                 } else {
-                    accepted = false;
-                    tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
+                    var rejected = false;
+                    for (0..ng_k) |j| {
+                        const pj = buildDistFromModel(&st.model, j, false, s_cfg, null);
+                        const p_d = pj.probOf(ng_draft[j]);
+                        if (p_d > 0.0 and (p_d >= 1.0 or rng.random().float(f32) < p_d)) {
+                            n_acc += 1;
+                        } else {
+                            bonus = sampler.sampleExcluding(&pj, ng_draft[j], &rng);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        const p_last = buildDistFromModel(&st.model, ng_k, false, s_cfg, null);
+                        bonus = p_last.sample(&rng);
+                    }
                 }
-            }
 
-            const keep: u32 = if (accepted) 2 else 1;
-            pending_commit = .{ .pos0 = pos0, .S = 2, .keep = keep };
+                const keep: u32 = n_acc + 1;
+                pending_commit = .{ .pos0 = pos0, .S = @intCast(ng_k + 1), .keep = keep };
+                ngram_accepted += n_acc;
+                mtp_drafted += @intCast(ng_k);
+                mtp_accepted += n_acc;
+                if (n_acc < 3) {
+                    const shift: u5 = @intCast(@min(ngram_miss_streak, 3));
+                    ngram_cooldown = @as(u32, 8) << shift;
+                    ngram_miss_streak += 1;
+                    ngram_hit_streak = 0;
+                } else {
+                    ngram_miss_streak = 0;
+                    ngram_hit_streak += 1;
+                }
 
-            if (accepted) {
-                mtp_accepted += 1;
                 all_tokens.append(allocator, cur_tok) catch {};
-                all_tokens.append(allocator, tok1) catch {};
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = tok1;
-
-                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
-                    stopped = true;
-                };
+                for (0..n_acc) |j| {
+                    st.model.copyTrunkHyperToMtpIn(j, 1 + j);
+                    pending_obs_toks[1 + j] = ng_draft[j];
+                    all_tokens.append(allocator, ng_draft[j]) catch {};
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(ng_draft[j], st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                }
+                pending_obs_len = 1 + n_acc;
+                st.model.saveTrunkTail(n_acc);
                 if (!stopped and completion_tokens < max_tokens) {
-                    emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(bonus, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                 }
                 if (sw_ptr) |sw| sw.flush() catch {
                     stopped = true;
                 };
-                cur_tok = tok2;
+                cur_tok = bonus;
             } else {
-                all_tokens.append(allocator, cur_tok) catch {};
-                st.model.mtp_pos = pos0;
-                st.model.saveTrunkTail(0);
-                pending_prev_draft = null;
+                // B. Built-in MTP gamma=1 (greedy & GPU-compacted exact rejection sampling!)
+                mtp_drafted += 1;
+                st.model.copyTailToMtpIn(pending_obs_len);
+                pending_obs_toks[pending_obs_len] = cur_tok;
+                const seed = pending_obs_toks[0 .. pending_obs_len + 1];
+                pending_obs_len = 0;
 
-                emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
-                    stopped = true;
-                };
-                if (sw_ptr) |sw| sw.flush() catch {
-                    stopped = true;
-                };
-                cur_tok = tok1;
+                var draft_arr: [qwen4.MAX_BATCH]u32 = undefined;
+                if (pending_commit) |pc| {
+                    st.model.mtpCommitAndDraft(pc.pos0, pc.S, pc.keep, seed, 1, &draft_arr) catch break;
+                    pending_commit = null;
+                } else {
+                    st.model.mtpDraftChain(seed, 1, &draft_arr) catch break;
+                }
+
+                var draft_tok: u32 = draft_arr[0];
+                var q_dist: sampler.FilteredDist = .{};
+                if (!s_cfg.isGreedy()) {
+                    q_dist = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                    draft_tok = q_dist.sample(&rng);
+                }
+
+                const pos0 = st.model.pos;
+                const verify_in = [_]u32{ cur_tok, draft_tok };
+                const vr = st.model.stepBatch(&verify_in, true, false, true) catch break;
+
+                var accepted = false;
+                var tok1: u32 = 0;
+                var tok2: u32 = 0;
+
+                if (s_cfg.isGreedy()) {
+                    tok1 = vr.next_toks[0];
+                    if (tok1 == draft_tok) {
+                        accepted = true;
+                        tok2 = vr.next_toks[1];
+                    }
+                } else {
+                    const p0 = buildDistFromModel(&st.model, 0, false, s_cfg, null);
+                    const p_d = p0.probOf(draft_tok);
+                    const q_d = q_dist.probOf(draft_tok);
+                    if (q_d > 0.0 and (p_d >= q_d or rng.random().float(f32) * q_d < p_d)) {
+                        accepted = true;
+                        tok1 = draft_tok;
+                        const p1 = buildDistFromModel(&st.model, 1, false, s_cfg, null);
+                        tok2 = p1.sample(&rng);
+                    } else {
+                        accepted = false;
+                        tok1 = sampler.sampleResidual(&p0, &q_dist, &rng);
+                    }
+                }
+
+                const keep: u32 = if (accepted) 2 else 1;
+                pending_commit = .{ .pos0 = pos0, .S = 2, .keep = keep };
+
+                if (accepted) {
+                    mtp_accepted += 1;
+                    all_tokens.append(allocator, cur_tok) catch {};
+                    all_tokens.append(allocator, tok1) catch {};
+                    st.model.copyTrunkHyperToMtpIn(0, 0);
+                    pending_obs_toks[0] = tok1;
+                    pending_obs_len = 1;
+                    st.model.saveTrunkTail(1);
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (!stopped and completion_tokens < max_tokens) {
+                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                            stopped = true;
+                        };
+                    }
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok2;
+                } else {
+                    all_tokens.append(allocator, cur_tok) catch {};
+                    st.model.mtp_pos = pos0;
+                    pending_obs_len = 0;
+                    st.model.saveTrunkTail(0);
+
+                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        stopped = true;
+                    };
+                    if (sw_ptr) |sw| sw.flush() catch {
+                        stopped = true;
+                    };
+                    cur_tok = tok1;
+                }
             }
         } else {
             // Plain S=1 decode
@@ -980,7 +1092,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
     const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
-    const acc_pct = if (mtp_rounds > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_rounds)) else 0.0;
+    const acc_pct = if (mtp_drafted > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_drafted)) else 0.0;
 
     if (stream) {
         if (sw_ptr) |sw| {
@@ -993,16 +1105,22 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         writeAll(fd, "data: [DONE]\n\n") catch {};
     }
 
-    // Flush final deferred MTP commit, save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
+    // Flush final deferred MTP commit (+ any pending MTP KV observations), save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
     if (pending_commit) |pc| {
-        st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+        if (pending_obs_len > 0) {
+            st.model.mtpCommitAndObserve(pc.pos0, pc.S, pc.keep, pending_obs_toks[0..pending_obs_len]) catch {};
+        } else {
+            st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+        }
+    } else if (pending_obs_len > 0) {
+        st.model.mtpObserveBatch(pending_obs_toks[0..pending_obs_len]) catch {};
     }
     if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
         st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
     }
     _ = st.model.syncHotExperts();
 
-    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, mtp={d:.1}%, hot_vram={d:.1}%) | finish={s}\n", .{
+    std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, spec={d:.1}% ng={d}/{d}, hot_vram={d:.1}%) | finish={s}\n", .{
         st.req_counter,
         prompt_ids.len,
         cached_tokens,
@@ -1010,6 +1128,8 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         completion_tokens,
         gen_tok_s,
         acc_pct,
+        ngram_accepted,
+        ngram_hits,
         st.model.hotExpertHitRatePct(),
         finish_reason,
     });
@@ -1105,6 +1225,7 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         .ane_lib = ane_lib,
         .ane_bank = ane_bank,
         .prefix_cache = PrefixCache.init(allocator),
+        .lookup_idx = try prompt_lookup.PromptLookupIndex.init(allocator),
         .started_at = unixSec(),
     };
     defer state.deinit();
@@ -1164,7 +1285,9 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
             defer mbuf.deinit(allocator);
             var ts_b: [64]u8 = undefined;
             const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
-            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(allocator, ts_s) catch continue;
+            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
             mbuf.appendSlice(allocator, ts_s) catch continue;
             mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
             chat_mod.appendJsonString(&mbuf, allocator, cfg.model_dir) catch continue;

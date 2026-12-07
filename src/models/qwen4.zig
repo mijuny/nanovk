@@ -2535,7 +2535,7 @@ pub const Qwen4Model = struct {
         out_draft: *[MAX_BATCH]u32,
     ) !void {
         const mtp = self.mtp orelse return error.MtpNotLoaded;
-        std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= 2);
+        std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= MAX_BATCH);
         std.debug.assert(num_draft >= 1 and num_draft < MAX_BATCH);
 
         const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
@@ -2545,9 +2545,19 @@ pub const Qwen4Model = struct {
         try b.begin();
 
         // 1. MTP draft chain (starts immediately with ZERO commit barrier stall!)
+        // When `seed_len > 1`, run KV-only catchup on `0..seed_len-1` (zero MoE/SDPA!) + `S=1` draft on `seed_len-1`!
         var cur_pos = self.mtp_pos;
         const seed_len: u32 = @intCast(seed_tokens.len);
-        self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), seed_len, cur_pos, self.sAddr(self.sl.mtp_draft_toks), true);
+        if (seed_len > 1) {
+            const obs_len: u32 = seed_len - 1;
+            self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), obs_len, cur_pos, 0, false);
+            b.barrier();
+            const last_tok_addr = self.sAddr(self.sl.tok_ids) + @as(u64, obs_len) * 4;
+            const last_hid_addr = self.sAddr(self.sl.mtp_hidden_in) + @as(u64, obs_len) * HC_DIM * 2;
+            self.recordMtpStep(&b, mtp, last_tok_addr, last_hid_addr, 1, cur_pos + obs_len, self.sAddr(self.sl.mtp_draft_toks), true);
+        } else {
+            self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), 1, cur_pos, self.sAddr(self.sl.mtp_draft_toks), true);
+        }
         cur_pos += seed_len;
         for (1..num_draft) |k| {
             b.barrier();
@@ -2566,9 +2576,33 @@ pub const Qwen4Model = struct {
         for (0..num_draft) |k| out_draft[k] = d_ptr[k];
     }
 
+    /// Fused Trunk GDN Commit + KV-only MTP Observe in ONE SINGLE Vulkan submit (no logits/MoE)!
+    pub fn mtpCommitAndObserve(
+        self: *Qwen4Model,
+        commit_pos0: u32,
+        commit_S: u32,
+        commit_keep: u32,
+        obs_tokens: []const u32,
+    ) !void {
+        const mtp = self.mtp orelse return error.MtpNotLoaded;
+        std.debug.assert(obs_tokens.len <= MAX_BATCH);
+
+        var b = self.ctx.batch();
+        try b.begin();
+        if (obs_tokens.len > 0) {
+            const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
+            for (obs_tokens, 0..) |t, i| tok_dst[i] = t;
+            const obs_len: u32 = @intCast(obs_tokens.len);
+            self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), obs_len, self.mtp_pos, 0, false);
+        }
+        self.recordCommitSpec(&b, commit_pos0, commit_S, commit_keep);
+        try b.submitAndWait();
+        self.mtp_pos += @intCast(obs_tokens.len);
+    }
+
     pub fn mtpDraftChain(self: *Qwen4Model, seed_tokens: []const u32, num_draft: u32, out_draft: *[MAX_BATCH]u32) !void {
         const mtp = self.mtp orelse return error.MtpNotLoaded;
-        std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= 2);
+        std.debug.assert(seed_tokens.len >= 1 and seed_tokens.len <= MAX_BATCH);
         std.debug.assert(num_draft >= 1 and num_draft < MAX_BATCH);
 
         const tok_dst: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.tok_ids))));
@@ -2580,7 +2614,16 @@ pub const Qwen4Model = struct {
 
         // Step 0: seed_tokens[0..seed_len] + mtp_hidden_in -> draft_toks[0]
         const seed_len: u32 = @intCast(seed_tokens.len);
-        self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), seed_len, cur_pos, self.sAddr(self.sl.mtp_draft_toks), true);
+        if (seed_len > 1) {
+            const obs_len: u32 = seed_len - 1;
+            self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), obs_len, cur_pos, 0, false);
+            b.barrier();
+            const last_tok_addr = self.sAddr(self.sl.tok_ids) + @as(u64, obs_len) * 4;
+            const last_hid_addr = self.sAddr(self.sl.mtp_hidden_in) + @as(u64, obs_len) * HC_DIM * 2;
+            self.recordMtpStep(&b, mtp, last_tok_addr, last_hid_addr, 1, cur_pos + obs_len, self.sAddr(self.sl.mtp_draft_toks), true);
+        } else {
+            self.recordMtpStep(&b, mtp, self.sAddr(self.sl.tok_ids), self.sAddr(self.sl.mtp_hidden_in), 1, cur_pos, self.sAddr(self.sl.mtp_draft_toks), true);
+        }
         cur_pos += seed_len;
 
         // Steps 1..num_draft-1: chain draft_toks[k-1] + mtp_own_hidden -> draft_toks[k] directly on GPU!
