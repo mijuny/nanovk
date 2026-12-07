@@ -848,7 +848,7 @@ pub const Pipelines = struct {
     qmm_affine8_s2: vk_ctx.ComputePipeline,
     qmm_affine8_s3: vk_ctx.ComputePipeline,
     qmm_affine8_s8: vk_ctx.ComputePipeline,
-    qmm_affine8_gemm: vk_ctx.ComputePipeline,
+    qmm_affine8_gemm: ?vk_ctx.ComputePipeline,
     qmm_affine6: vk_ctx.ComputePipeline,
     qmm_affine6_s12: vk_ctx.ComputePipeline,
     qmm_affine6_s2: vk_ctx.ComputePipeline,
@@ -864,7 +864,7 @@ pub const Pipelines = struct {
     hc_up_s3: vk_ctx.ComputePipeline,
     hc_norm_down: vk_ctx.ComputePipeline,
     hc_norm_down_s2: vk_ctx.ComputePipeline,
-    hc_up_gemm: vk_ctx.ComputePipeline,
+    hc_up_gemm: ?vk_ctx.ComputePipeline,
     ple_post: vk_ctx.ComputePipeline,
     gdn_conv: vk_ctx.ComputePipeline,
     gdn_delta: vk_ctx.ComputePipeline,
@@ -873,10 +873,10 @@ pub const Pipelines = struct {
     attn_qk_rope_q8: vk_ctx.ComputePipeline,
     attn_sdpa: vk_ctx.ComputePipeline,
     attn_sdpa_q8: vk_ctx.ComputePipeline,
-    attn_flash: vk_ctx.ComputePipeline,
-    attn_flash_q8: vk_ctx.ComputePipeline,
+    attn_flash: ?vk_ctx.ComputePipeline,
+    attn_flash_q8: ?vk_ctx.ComputePipeline,
     moe_router: vk_ctx.ComputePipeline,
-    moe_router_gemm: vk_ctx.ComputePipeline,
+    moe_router_gemm: ?vk_ctx.ComputePipeline,
     moe_gate_up: vk_ctx.ComputePipeline,
     moe_gate_up_s2: vk_ctx.ComputePipeline,
     moe_down_combine: vk_ctx.ComputePipeline,
@@ -888,18 +888,19 @@ pub const Pipelines = struct {
     moe_group: vk_ctx.ComputePipeline,
     moe_gate_up_batched: vk_ctx.ComputePipeline,
     moe_down_batched: vk_ctx.ComputePipeline,
-    moe_gate_up_gemm: vk_ctx.ComputePipeline,
-    moe_down_gemm: vk_ctx.ComputePipeline,
+    moe_gate_up_gemm: ?vk_ctx.ComputePipeline,
+    moe_down_gemm: ?vk_ctx.ComputePipeline,
     mtp_prep: vk_ctx.ComputePipeline,
     dflash_tap: vk_ctx.ComputePipeline,
 
     fn init(ctx: *const vk_ctx.VkCtx) !Pipelines {
+        const use_cm16 = ctx.info.has_coop_mat_16x16;
         return .{
             .qmm_affine8 = try ctx.createPipeline(&spv_qmm_affine8, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s2 = try ctx.createPipeline(&spv_qmm_affine8_s2, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s3 = try ctx.createPipeline(&spv_qmm_affine8_s3, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s8 = try ctx.createPipeline(&spv_qmm_affine8_s8, @sizeOf(QmmAffine8Push)),
-            .qmm_affine8_gemm = try ctx.createPipeline(&spv_qmm_affine8_gemm, @sizeOf(QmmAffine8Push)),
+            .qmm_affine8_gemm = if (use_cm16) try ctx.createPipeline(&spv_qmm_affine8_gemm, @sizeOf(QmmAffine8Push)) else null,
             .qmm_affine6 = try ctx.createPipeline(&spv_qmm_affine6, @sizeOf(QmmAffine6Push)),
             .qmm_affine6_s12 = try ctx.createPipeline(&spv_qmm_affine6_s12, @sizeOf(QmmAffine6Push)),
             .qmm_affine6_s2 = try ctx.createPipeline(&spv_qmm_affine6_s2, @sizeOf(QmmAffine6Push)),
@@ -915,10 +916,10 @@ pub const Pipelines = struct {
             .hc_up_s3 = try ctx.createPipeline(&spv_hc_up_s3, @sizeOf(HcFusePush)),
             .hc_norm_down = try ctx.createPipeline(&spv_hc_norm_down, @sizeOf(HcNormDownPush)),
             .hc_norm_down_s2 = try ctx.createPipeline(&spv_hc_norm_down_s2, @sizeOf(HcNormDownPush)),
-            .hc_up_gemm = try ctx.createPipeline(
+            .hc_up_gemm = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_hc_up_gemm else &spv_hc_up_gemm_p,
                 @sizeOf(HcUpGemmPush),
-            ),
+            ) else null,
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
             .gdn_conv = try ctx.createPipeline(&spv_gdn_conv, @sizeOf(GdnConvPush)),
             .gdn_delta = try ctx.createPipeline(&spv_gdn_delta, @sizeOf(GdnDeltaPush)),
@@ -927,16 +928,16 @@ pub const Pipelines = struct {
             .attn_qk_rope_q8 = try ctx.createPipeline(&spv_attn_qk_rope_q8, @sizeOf(AttnQkRopeQ8Push)),
             .attn_sdpa = try ctx.createPipeline(&spv_attn_sdpa, @sizeOf(AttnSdpaPush)),
             .attn_sdpa_q8 = try ctx.createPipeline(&spv_attn_sdpa_q8, @sizeOf(AttnSdpaQ8Push)),
-            .attn_flash = try ctx.createPipeline(
+            .attn_flash = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_attn_flash else &spv_attn_flash_p,
                 if (ctx.info.has_apple_frag_rc) @sizeOf(AttnFlashPush) else @sizeOf(AttnFlashQ8Push),
-            ),
-            .attn_flash_q8 = try ctx.createPipeline(
+            ) else null,
+            .attn_flash_q8 = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_attn_flash_q8 else &spv_attn_flash_p,
                 @sizeOf(AttnFlashQ8Push),
-            ),
+            ) else null,
             .moe_router = try ctx.createPipeline(&spv_moe_router, @sizeOf(MoeRouterPush)),
-            .moe_router_gemm = try ctx.createPipeline(if (ctx.info.has_apple_frag_rc) &spv_moe_router_gemm else &spv_moe_router_gemm_p, @sizeOf(MoeRouterGemmPush)),
+            .moe_router_gemm = if (use_cm16) try ctx.createPipeline(if (ctx.info.has_apple_frag_rc) &spv_moe_router_gemm else &spv_moe_router_gemm_p, @sizeOf(MoeRouterGemmPush)) else null,
             .moe_gate_up = try ctx.createPipeline(
                 if (ctx.info.is_discrete) &spv_moe_gate_up_d else &spv_moe_gate_up,
                 @sizeOf(MoeGateUpPush),
@@ -954,14 +955,14 @@ pub const Pipelines = struct {
             .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
-            .moe_gate_up_gemm = try ctx.createPipeline(
+            .moe_gate_up_gemm = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_moe_gate_up_gemm else &spv_moe_gate_up_gemm_p,
                 @sizeOf(MoeGateUpBatchedPush),
-            ),
-            .moe_down_gemm = try ctx.createPipeline(
+            ) else null,
+            .moe_down_gemm = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_moe_down_gemm else &spv_moe_down_gemm_p,
                 @sizeOf(MoeDownBatchedPush),
-            ),
+            ) else null,
             .mtp_prep = try ctx.createPipeline(&spv_mtp_prep, @sizeOf(MtpPrepPush)),
             .dflash_tap = try ctx.createPipeline(&spv_dflash_tap, @sizeOf(DflashTapPush)),
         };
@@ -972,7 +973,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.qmm_affine8_s2);
         ctx.destroyPipeline(self.qmm_affine8_s3);
         ctx.destroyPipeline(self.qmm_affine8_s8);
-        ctx.destroyPipeline(self.qmm_affine8_gemm);
+        if (self.qmm_affine8_gemm) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.qmm_affine6);
         ctx.destroyPipeline(self.qmm_affine6_s12);
         ctx.destroyPipeline(self.qmm_affine6_s2);
@@ -988,7 +989,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.hc_up_s3);
         ctx.destroyPipeline(self.hc_norm_down);
         ctx.destroyPipeline(self.hc_norm_down_s2);
-        ctx.destroyPipeline(self.hc_up_gemm);
+        if (self.hc_up_gemm) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.ple_post);
         ctx.destroyPipeline(self.gdn_conv);
         ctx.destroyPipeline(self.gdn_delta);
@@ -997,10 +998,10 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.attn_qk_rope_q8);
         ctx.destroyPipeline(self.attn_sdpa);
         ctx.destroyPipeline(self.attn_sdpa_q8);
-        ctx.destroyPipeline(self.attn_flash);
-        ctx.destroyPipeline(self.attn_flash_q8);
+        if (self.attn_flash) |p| ctx.destroyPipeline(p);
+        if (self.attn_flash_q8) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_router);
-        ctx.destroyPipeline(self.moe_router_gemm);
+        if (self.moe_router_gemm) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_gate_up);
         ctx.destroyPipeline(self.moe_gate_up_s2);
         ctx.destroyPipeline(self.moe_down_combine);
@@ -1012,8 +1013,8 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_group);
         ctx.destroyPipeline(self.moe_gate_up_batched);
         ctx.destroyPipeline(self.moe_down_batched);
-        ctx.destroyPipeline(self.moe_gate_up_gemm);
-        ctx.destroyPipeline(self.moe_down_gemm);
+        if (self.moe_gate_up_gemm) |p| ctx.destroyPipeline(p);
+        if (self.moe_down_gemm) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.mtp_prep);
         ctx.destroyPipeline(self.dflash_tap);
     }
@@ -1500,8 +1501,9 @@ pub const Qwen4Model = struct {
     }
 
     pub fn initOptsFull(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, model_dir: []const u8, max_ctx: u32, load_mtp: bool, kv_q8_arg: bool) !Qwen4Model {
-        // Default to symmetric Q8_0 KV on discrete GPUs (unless NANOVK_KV_BF16=1) so 32K ctx + HotExpertCache fit cleanly in 8 GiB VRAM!
-        const kv_q8 = (kv_q8_arg or (std.c.getenv("NANOVK_KV_Q8") != null) or ctx.info.is_discrete) and (std.c.getenv("NANOVK_KV_BF16") == null);
+        // Default to symmetric Q8_0 KV on discrete GPUs and <=24 GiB UMA heaps (unless NANOVK_KV_BF16=1)
+        const low_mem_uma = !ctx.info.is_discrete and ctx.info.device_local_bytes <= 24 * 1024 * 1024 * 1024;
+        const kv_q8 = (kv_q8_arg or (std.c.getenv("NANOVK_KV_Q8") != null) or ctx.info.is_discrete or low_mem_uma) and (std.c.getenv("NANOVK_KV_BF16") == null);
         const one_kv_data_sz: u64 = (@as(u64, ATTN_NKV) * max_ctx * ATTN_HD * (if (kv_q8) @as(u64, 1) else @as(u64, 2)) + 255) & ~@as(u64, 255);
         const one_kv_sc_sz: u64 = if (kv_q8) ((@as(u64, ATTN_NKV) * max_ctx * 4 + 255) & ~@as(u64, 255)) else 0;
         const per_layer_kv_sz: u64 = 2 * one_kv_data_sz + 2 * one_kv_sc_sz;
@@ -1876,8 +1878,8 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.qmm_affine8_s2, &pc, (M + 3) / 4, 1, 1);
         } else if (S == 3) {
             b.dispatch(self.pipes.qmm_affine8_s3, &pc, (M + 3) / 4, 1, 1);
-        } else if (S >= 32 and M >= 256) {
-            b.dispatch(self.pipes.qmm_affine8_gemm, &pc, (M + 63) / 64, (S + 63) / 64, 1);
+        } else if (S >= 32 and M >= 256 and self.pipes.qmm_affine8_gemm != null) {
+            b.dispatch(self.pipes.qmm_affine8_gemm.?, &pc, (M + 63) / 64, (S + 63) / 64, 1);
         } else {
             b.dispatch(self.pipes.qmm_affine8_s8, &pc, (M + 3) / 4, (S + 7) / 8, 1);
         }
@@ -2142,7 +2144,7 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .S = S,
             };
-            b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8 else self.pipes.attn_flash, &pc, ATTN_NH, (S + 31) / 32, 1);
+            b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH, (S + 31) / 32, 1);
         } else if (self.kv_q8) {
             const pc = AttnFlashQ8Push{
                 .q_addr = q_addr,
@@ -2157,7 +2159,7 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .S = S,
             };
-            b.dispatch(self.pipes.attn_flash_q8, &pc, ATTN_NH, (S + 15) / 16, 1);
+            b.dispatch(self.pipes.attn_flash_q8.?, &pc, ATTN_NH, (S + 15) / 16, 1);
         } else {
             const pc = AttnFlashPush{
                 .q_addr = q_addr,
@@ -2170,7 +2172,7 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .S = S,
             };
-            b.dispatch(self.pipes.attn_flash, &pc, ATTN_NH, (S + 15) / 16, 1);
+            b.dispatch(self.pipes.attn_flash.?, &pc, ATTN_NH, (S + 15) / 16, 1);
         }
     }
 
@@ -2187,7 +2189,7 @@ pub const Qwen4Model = struct {
         const base = ps.addr;
         const c_slot = self.expSlotAddr(l);
         const c_pool = self.expPoolAddr(l);
-        if (S >= 32 and self.ctx.info.has_coop_mat) {
+        if (S >= 32 and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
             const total_pairs = S * TOP_K;
             const max_tiles = @min(total_pairs, NUM_EXPERTS + (total_pairs + 15) / 16);
             const grp_pc = MoeGroupPush{
@@ -2223,7 +2225,7 @@ pub const Qwen4Model = struct {
                 .cache_slot_addr = c_slot,
                 .cache_pool_addr = c_pool,
             };
-            b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
+            b.dispatchIndirect(self.pipes.moe_gate_up_gemm.?, &gu_b, ps, pl.moe_num_tiles + 4);
             b.barrier();
 
             const dn_b = MoeDownBatchedPush{
@@ -2241,7 +2243,7 @@ pub const Qwen4Model = struct {
                 .cache_slot_addr = c_slot,
                 .cache_pool_addr = c_pool,
             };
-            b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
+            b.dispatchIndirect(self.pipes.moe_down_gemm.?, &dn_b, ps, pl.moe_num_tiles + 16);
         } else {
             const gu_pc = MoeGateUpPush{
                 .x_addr = base + pl.mixed,
@@ -2929,10 +2931,10 @@ pub const Qwen4Model = struct {
     /// `seed_tokens` (len 1 normally: `[anchor]`, or len 2 on all-accept: `[prev_last_draft, anchor]`)
     /// is paired with `mtp_hidden_in[0..seed_tokens.len]`.
     pub fn startPleBackgroundWarmup(self: *Qwen4Model) void {
-        // On discrete GPUs, ~18 GiB of MoE weights are already pinned in host RAM; avoid prefaulting
-        // another 14 GiB of PLE shards in the background (prevents swap thrashing on 64 GiB hosts)
-        // unless explicitly requested via NANOVK_WAIT_PLE=1.
-        if (self.ctx.info.is_discrete and std.c.getenv("NANOVK_WAIT_PLE") == null) return;
+        // Skip background 11.9 GiB PLE prefaulting on discrete GPUs and <=24 GiB UMA heaps
+        // (e.g. 32 GiB laptops) to prevent swap thrashing unless NANOVK_WAIT_PLE=1 is set.
+        const tight_ram = self.ctx.info.is_discrete or (self.ctx.info.device_local_bytes <= 24 * 1024 * 1024 * 1024);
+        if (tight_ram and std.c.getenv("NANOVK_WAIT_PLE") == null) return;
         self.ple_table.startBackgroundWarmup();
     }
 
@@ -3741,7 +3743,7 @@ pub const Qwen4Model = struct {
         b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
         b.barrier();
 
-        if (S >= 32) {
+        if (S >= 32 and self.pipes.qmm_affine8_gemm != null) {
             // Split-K = 8 on hc.down (M=256, K=8192 -> 4*8*8 = 256 WGs = full 64-core M1 Ultra saturation!)
             // Partials f32[8, S, 256] (4 MiB) fit safely in unused pl.gdn_qkv (8 MiB)!
             const sk: u32 = 8;
@@ -3758,7 +3760,7 @@ pub const Qwen4Model = struct {
                 .S = S,
                 .out_mode = 2,
             };
-            b.dispatch(self.pipes.qmm_affine8_gemm, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
+            b.dispatch(self.pipes.qmm_affine8_gemm.?, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
             if (hc.inject.w != 0) {
                 self.dispatchQmm8(b, hc.inject, base + pl.hc_normed, inj_out, HC_COUNT, HC_DIM, 64, S, 3);
             }
@@ -3786,7 +3788,7 @@ pub const Qwen4Model = struct {
             b.barrier();
         }
 
-        if (S >= 32) {
+        if (S >= 32 and self.pipes.hc_up_gemm != null) {
             const up_g = HcUpGemmPush{
                 .down_act_addr = base + pl.hc_down_act,
                 .up_w_addr = hc.up.w,
@@ -3798,7 +3800,7 @@ pub const Qwen4Model = struct {
                 .S = S,
                 .eps = RMS_EPS,
             };
-            b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
+            b.dispatch(self.pipes.hc_up_gemm.?, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
         } else {
             const up_pc = HcFusePush{
                 .a_addr = base + pl.hc_down_act,
@@ -4002,7 +4004,7 @@ pub const Qwen4Model = struct {
                     m.dispatchAttnQkRope(b, ac, base_a + pl_a.attn_qg, base_a + pl_a.attn_k, base_a + pl_a.attn_v, lw.q_norm, lw.k_norm, base_a + pl_a.attn_q, m.pos, S_a);
                     b.barrier();
 
-                    if (S_a >= 32 and m.ctx.info.has_coop_mat) {
+                    if (S_a >= 32 and m.pipes.attn_flash != null) {
                         m.dispatchAttnFlash(b, ac, base_a + pl_a.attn_q, base_a + pl_a.attn_qg, base_a + pl_a.attn_out, m.pos, S_a);
                     } else {
                         m.dispatchAttnSdpa(b, ac, base_a + pl_a.attn_q, base_a + pl_a.attn_qg, base_a + pl_a.attn_out, base_a + pl_a.attn_split, m.pos, S_a);
@@ -4029,9 +4031,9 @@ pub const Qwen4Model = struct {
                 const lw = self.layers[l];
                 recordTokenMixerAndMlpHc(self, &b, l, base, pl, S, tok_ids_addr, ple_emb_addr);
 
-                if (S >= 32 and self.ctx.info.has_coop_mat) {
+                if (S >= 32 and self.pipes.moe_router_gemm != null) {
                     const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
-                    b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                    b.dispatch(self.pipes.moe_router_gemm.?, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
                 } else {
                     const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
                     b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
@@ -4286,9 +4288,9 @@ pub const Qwen4Model = struct {
                 // Submit B (ASYNC): Borealis GPU runs coopmat router + indirect Routed MoE || Dual-ANE runs Shared Expert!
                 const tb0 = nowNs();
                 try b.begin();
-                if (self.ctx.info.has_apple_frag_rc) {
+                if (self.ctx.info.has_apple_frag_rc and self.pipes.moe_router_gemm != null) {
                     const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
-                    b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                    b.dispatch(self.pipes.moe_router_gemm.?, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
                 } else {
                     const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
                     b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
@@ -4386,12 +4388,16 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 for ([_]HcWeights{ self.layers[l].attn_hc, self.layers[l].mlp_hc }) |hc| {
-                    const sk: u32 = 8;
-                    const down_pc = QmmAffine8Push{ .x_addr = base + pl.hc_normed, .w_addr = hc.down.w, .s_addr = hc.down.s, .b_addr = hc.down.b, .y_addr = base + pl.hc_down_act, .extra_addr = base + pl.gdn_qkv, .M = HC_LOWRANK, .K = HC_DIM, .group_size = 64, .S = S, .out_mode = 2 };
-                    b.dispatch(self.pipes.qmm_affine8_gemm, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
-                    b.barrier();
-                    const red_pc = HcFusePush{ .a_addr = base + pl.gdn_qkv, .b_addr = base + pl.hc_down_act, .c_addr = 0, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = S * HC_LOWRANK, .lowrank = sk, .eps = 2.0, .mode = 3 };
-                    b.dispatch(self.pipes.hc_fuse, &red_pc, (S * HC_LOWRANK + 127) / 128, 1, 1);
+                    if (self.pipes.qmm_affine8_gemm) |gemm| {
+                        const sk: u32 = 8;
+                        const down_pc = QmmAffine8Push{ .x_addr = base + pl.hc_normed, .w_addr = hc.down.w, .s_addr = hc.down.s, .b_addr = hc.down.b, .y_addr = base + pl.hc_down_act, .extra_addr = base + pl.gdn_qkv, .M = HC_LOWRANK, .K = HC_DIM, .group_size = 64, .S = S, .out_mode = 2 };
+                        b.dispatch(gemm, &down_pc, (HC_LOWRANK + 63) / 64, (S + 63) / 64, sk);
+                        b.barrier();
+                        const red_pc = HcFusePush{ .a_addr = base + pl.gdn_qkv, .b_addr = base + pl.hc_down_act, .c_addr = 0, .d_addr = 0, .e_addr = 0, .f_addr = 0, .dim = S * HC_LOWRANK, .lowrank = sk, .eps = 2.0, .mode = 3 };
+                        b.dispatch(self.pipes.hc_fuse, &red_pc, (S * HC_LOWRANK + 127) / 128, 1, 1);
+                    } else {
+                        self.dispatchQmm8(&b, hc.down, base + pl.hc_normed, base + pl.hc_down_act, HC_LOWRANK, HC_DIM, 64, S, 2);
+                    }
                     b.barrier();
                 }
             }
@@ -4415,8 +4421,13 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 for ([_]HcWeights{ self.layers[l].attn_hc, self.layers[l].mlp_hc }) |hc| {
-                    const up_g = HcUpGemmPush{ .down_act_addr = base + pl.hc_down_act, .up_w_addr = hc.up.w, .up_s_addr = hc.up.s, .up_b_addr = hc.up.b, .normed_addr = base + pl.hc_normed, .mixed_addr = base + pl.mixed, .dim = DIM, .S = S, .eps = RMS_EPS };
-                    b.dispatch(self.pipes.hc_up_gemm, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
+                    if (self.pipes.hc_up_gemm) |up_gemm| {
+                        const up_g = HcUpGemmPush{ .down_act_addr = base + pl.hc_down_act, .up_w_addr = hc.up.w, .up_s_addr = hc.up.s, .up_b_addr = hc.up.b, .normed_addr = base + pl.hc_normed, .mixed_addr = base + pl.mixed, .dim = DIM, .S = S, .eps = RMS_EPS };
+                        b.dispatch(up_gemm, &up_g, (DIM + 63) / 64, (S + 63) / 64, 1);
+                    } else {
+                        const up_pc = HcFusePush{ .a_addr = base + pl.hc_down_act, .b_addr = hc.up.w, .c_addr = hc.up.s, .d_addr = hc.up.b, .e_addr = base + pl.hc_normed, .f_addr = base + pl.mixed, .dim = DIM, .lowrank = HC_LOWRANK, .eps = RMS_EPS, .mode = 1 };
+                        b.dispatch(self.pipes.hc_fuse, &up_pc, (DIM + 3) / 4, S, 1);
+                    }
                     b.barrier();
                 }
             }
@@ -4511,7 +4522,7 @@ pub const Qwen4Model = struct {
                 b.barrier();
                 self.dispatchAttnQkRope(&b, ac, base + pl.attn_qg, base + pl.attn_k, base + pl.attn_v, lw.q_norm, lw.k_norm, base + pl.attn_q, 0, S);
                 b.barrier();
-                if (self.ctx.info.has_coop_mat) {
+                if (self.pipes.attn_flash != null) {
                     self.dispatchAttnFlash(&b, ac, base + pl.attn_q, base + pl.attn_qg, base + pl.attn_out, 0, S);
                 } else {
                     self.dispatchAttnSdpa(&b, ac, base + pl.attn_q, base + pl.attn_qg, base + pl.attn_out, base + pl.attn_split, 0, S);
@@ -4529,9 +4540,9 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                if (self.ctx.info.has_coop_mat) {
+                if (self.pipes.moe_router_gemm) |rg| {
                     const rg_pc = MoeRouterGemmPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .out_addr = base + pl.router_logits, .dim = DIM, .num_experts = NUM_EXPERTS, .S = S };
-                    b.dispatch(self.pipes.moe_router_gemm, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
+                    b.dispatch(rg, &rg_pc, (NUM_EXPERTS + 31) / 32, (S + 63) / 64, 1);
                 } else {
                     const rp0 = MoeRouterPush{ .x_addr = base + pl.mixed, .w_addr = lw.router_w, .idx_out_addr = base + pl.router_logits, .w_out_addr = 0, .dim = DIM, .num_experts = NUM_EXPERTS, .top_k = TOP_K, .phase = 0 };
                     b.dispatch(self.pipes.moe_router, &rp0, NUM_EXPERTS / 4, S, 1);
@@ -4551,12 +4562,12 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                if (self.ctx.info.has_coop_mat) {
+                if (self.pipes.moe_gate_up_gemm) |gu_gemm| {
                     const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
                     b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
                     b.barrierIndirect();
                     const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
-                    b.dispatchIndirect(self.pipes.moe_gate_up_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
+                    b.dispatchIndirect(gu_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
                 } else {
                     const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
                     b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
@@ -4570,9 +4581,9 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                if (self.ctx.info.has_coop_mat) {
+                if (self.pipes.moe_down_gemm) |dn_gemm| {
                     const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
-                    b.dispatchIndirect(self.pipes.moe_down_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
+                    b.dispatchIndirect(dn_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
                 } else {
                     const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
                     b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);

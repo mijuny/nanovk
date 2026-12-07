@@ -57,6 +57,8 @@ pub const DeviceInfo = struct {
     max_shared_memory_size: u32,
     subgroup_size: u32,
     native_subgroup_size: u32,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
     force_subgroup_size_32: bool,
     has_compute_full_subgroups: bool,
     timestamp_period_ns: f32,
@@ -71,6 +73,9 @@ pub const DeviceInfo = struct {
     has_storage_16bit: bool,
     has_storage_8bit: bool,
     has_coop_mat: bool,
+    has_coop_mat_16x16: bool,
+    has_coop_mat_8x16: bool,
+    has_coop_mat_bf16: bool,
     has_apple_frag_rc: bool,
 
     pub fn nameSlice(self: *const DeviceInfo) []const u8 {
@@ -225,6 +230,46 @@ pub const VkCtx = struct {
         // Enable exact required Vulkan 1.1 + 1.2 + 1.3 + CooperativeMatrix compute/BDA features
         const enable_coop = has_coop_ext and f_coop.cooperativeMatrix == vk.VK_TRUE and
             f12.vulkanMemoryModel == vk.VK_TRUE and f12.vulkanMemoryModelDeviceScope == vk.VK_TRUE;
+
+        var has_coop_16x16 = false;
+        var has_coop_8x16 = false;
+        var has_coop_bf16 = false;
+        if (enable_coop) {
+            const PfnGetCoopProps = *const fn (vk.VkPhysicalDevice, *u32, ?[*]vk.VkCooperativeMatrixPropertiesKHR) callconv(.c) vk.VkResult;
+            if (vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")) |raw_fn| {
+                const get_coop: PfnGetCoopProps = @ptrCast(raw_fn);
+                var n_modes: u32 = 0;
+                if (get_coop(phys, &n_modes, null) == vk.VK_SUCCESS and n_modes > 0) {
+                    var modes_buf: [64]vk.VkCooperativeMatrixPropertiesKHR = undefined;
+                    var count_m: u32 = @min(n_modes, modes_buf.len);
+                    for (0..count_m) |mi| {
+                        modes_buf[mi] = std.mem.zeroes(vk.VkCooperativeMatrixPropertiesKHR);
+                        modes_buf[mi].sType = vk.VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    }
+                    const m_res = get_coop(phys, &count_m, &modes_buf);
+                    if (m_res == vk.VK_SUCCESS or m_res == vk.VK_INCOMPLETE) {
+                        for (modes_buf[0..count_m]) |cm| {
+                            if (cm.scope != vk.VK_SCOPE_SUBGROUP_KHR) continue;
+                            const is_f16_f32 = (cm.AType == vk.VK_COMPONENT_TYPE_FLOAT16_KHR and
+                                cm.BType == vk.VK_COMPONENT_TYPE_FLOAT16_KHR and
+                                cm.CType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR and
+                                cm.ResultType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR);
+                            const is_bf16_f32 = (@as(u32, @intCast(cm.AType)) == 1000141000 and
+                                @as(u32, @intCast(cm.BType)) == 1000141000 and
+                                cm.CType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR and
+                                cm.ResultType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR);
+                            if (is_f16_f32 and cm.MSize == 16 and cm.NSize == 16 and cm.KSize == 16) {
+                                has_coop_16x16 = true;
+                            }
+                            if ((is_f16_f32 or is_bf16_f32) and cm.MSize == 8 and cm.NSize == 16 and cm.KSize == 16) {
+                                has_coop_8x16 = true;
+                                if (is_bf16_f32) has_coop_bf16 = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         var en_coop = std.mem.zeroes(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR);
         en_coop.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
@@ -384,7 +429,10 @@ pub const VkCtx = struct {
             (sg_ctrl_props.minSubgroupSize <= 32) and
             (sg_ctrl_props.maxSubgroupSize >= 32) and
             ((sg_ctrl_props.requiredSubgroupSizeStages & vk.VK_SHADER_STAGE_COMPUTE_BIT) != 0);
-        const force_sg32 = (subgroup_props.subgroupSize != 32) and can_force_sg32;
+        // Force SIMD32 whenever the driver defaults away from 32 (AMD RDNA Wave64) OR supports
+        // variable subgroup sizes (Intel ANV Xe2/Xe3 min=16..max=32), since compute kernels assume 32 lanes.
+        const variable_sg = (sg_ctrl_props.minSubgroupSize != 32) or (sg_ctrl_props.maxSubgroupSize != 32);
+        const force_sg32 = ((subgroup_props.subgroupSize != 32) or variable_sg) and can_force_sg32;
 
         var info = DeviceInfo{
             .name = undefined,
@@ -397,6 +445,8 @@ pub const VkCtx = struct {
             .max_shared_memory_size = props2.properties.limits.maxComputeSharedMemorySize,
             .subgroup_size = if (force_sg32) 32 else subgroup_props.subgroupSize,
             .native_subgroup_size = subgroup_props.subgroupSize,
+            .min_subgroup_size = sg_ctrl_props.minSubgroupSize,
+            .max_subgroup_size = sg_ctrl_props.maxSubgroupSize,
             .force_subgroup_size_32 = force_sg32,
             .has_compute_full_subgroups = f13.computeFullSubgroups == vk.VK_TRUE,
             .timestamp_period_ns = props2.properties.limits.timestampPeriod,
@@ -411,6 +461,9 @@ pub const VkCtx = struct {
             .has_storage_16bit = f11.storageBuffer16BitAccess == vk.VK_TRUE,
             .has_storage_8bit = f12.storageBuffer8BitAccess == vk.VK_TRUE,
             .has_coop_mat = enable_coop,
+            .has_coop_mat_16x16 = has_coop_16x16,
+            .has_coop_mat_8x16 = has_coop_8x16,
+            .has_coop_mat_bf16 = has_coop_bf16,
             .has_apple_frag_rc = (props2.properties.vendorID == 0x106B),
         };
         for (props2.properties.deviceName, 0..) |ch, i| {
@@ -458,7 +511,18 @@ pub const VkCtx = struct {
 
         // On discrete GPUs, DEVICE_LOCAL | HOST_VISIBLE is often a tiny 256 MiB BAR1 aperture;
         // prefer pure HOST_VISIBLE | HOST_COHERENT (system RAM heap) so we never exhaust BAR1.
+        // On integrated UMA GPUs (Apple / Intel ANV), prefer HOST_CACHED first so CPU reads of
+        // mapped buffers (scratch, logits, KV archive) avoid slow uncached WC reads (unless NANOVK_UMA_WC=1).
         if (!self.info.is_discrete) {
+            if (std.c.getenv("NANOVK_UMA_WC") == null) {
+                const uma_cached = preferred | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                for (0..self.mem_props.memoryTypeCount) |i| {
+                    const bit = @as(u32, 1) << @intCast(i);
+                    if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & uma_cached) == uma_cached) {
+                        return @intCast(i);
+                    }
+                }
+            }
             for (0..self.mem_props.memoryTypeCount) |i| {
                 const bit = @as(u32, 1) << @intCast(i);
                 if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & preferred) == preferred) {
