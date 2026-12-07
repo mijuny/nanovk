@@ -90,6 +90,8 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_moe_down_gemm_p", .src = "src/backend/shaders/qwen4_moe_down_gemm_p.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_gemm_xmx", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm_xmx.comp" },
     .{ .name = "spv_qwen4_moe_down_gemm_xmx", .src = "src/backend/shaders/qwen4_moe_down_gemm_xmx.comp" },
+    .{ .name = "spv_qwen4_moe_down_fused_xmx16", .src = "src/backend/shaders/qwen4_moe_down_fused_xmx16.comp" },
+    .{ .name = "spv_qwen4_moe_gate_up_xmx16", .src = "src/backend/shaders/qwen4_moe_gate_up_xmx16.comp" },
     .{ .name = "spv_qwen4_mtp_prep", .src = "src/backend/shaders/qwen4_mtp_prep.comp" },
     .{ .name = "spv_qwen4_dflash_tap", .src = "src/backend/shaders/qwen4_dflash_tap.comp" },
     .{ .name = "spv_dflash2_conv", .src = "src/backend/shaders/dflash2_conv.comp" },

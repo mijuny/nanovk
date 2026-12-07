@@ -21,7 +21,7 @@ layout(push_constant) uniform Params {
 } p;
 
 void main() {
-    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     uint batch = gl_WorkGroupID.y;
     if (row >= p.M) return;
 
@@ -41,7 +41,7 @@ void main() {
     uint g_base = row * groups_per_row;
 
     float acc = 0.0;
-    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+    for (uint vi = lane; vi < v4w_per_row; vi += gl_SubgroupSize) {
         uvec4 ww = w_v4.v[w_base + vi];
         uint g = vi >> g_shift;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);

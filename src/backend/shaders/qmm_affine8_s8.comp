@@ -22,17 +22,25 @@ layout(push_constant) uniform Params {
 
 #define ACC_ROW8(ROW_IDX, XOFF, ACC_VAR) { \
     uvec4 xv = x_v4.v[(ROW_IDX) * v4x_per_row + (XOFF)]; \
-    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
-    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
-    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
-    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
-    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
-    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
-    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
-    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
-    float dot = (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3) + (x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7); \
-    float xsum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
-    ACC_VAR = fma(dot, sc, fma(xsum, bi, ACC_VAR)); \
+    float d_a, s_a; \
+    { \
+        float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+        float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+        float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+        d_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s_a = x0 + x1 + x2 + x3; \
+    } \
+    float d_b, s_b; \
+    { \
+        float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+        float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+        float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+        float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+        d_b = x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7; \
+        s_b = x4 + x5 + x6 + x7; \
+    } \
+    ACC_VAR = fma(d_a + d_b, sc, fma(s_a + s_b, bi, ACC_VAR)); \
 }
 
 #define STORE_ROW8(LOCAL_S, ACC_VAR) { \
@@ -64,7 +72,7 @@ layout(push_constant) uniform Params {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     uint s0 = gl_WorkGroupID.y * 8u;
     if (row >= p.M || s0 >= p.S) return;
     uint s_cnt = min(8u, p.S - s0);
@@ -86,7 +94,7 @@ void main() {
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
 
-    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+    for (uint vi = lane; vi < v4w_per_row; vi += gl_SubgroupSize) {
         uvec4 ww = w_v4.v[w_base + vi];
         uint g = vi >> g_shift;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);
