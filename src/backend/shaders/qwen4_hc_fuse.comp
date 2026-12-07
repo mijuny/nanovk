@@ -114,39 +114,28 @@ void main() {
         U16BufRO norm_buf = U16BufRO(p.e_addr);
         uint g = lane >> 3u; // group_size=64 -> 8 lanes per group!
 
-        // Issue ALL 4 streams' weight/scale/bias loads in parallel (1 GDDR7 latency trip instead of 4!)
-        uint r0 = d;
-        uint r1 = p.dim + d;
-        uint r2 = 2u * p.dim + d;
-        uint r3 = 3u * p.dim + d;
-        uvec2 ww0 = w_v2.v[r0 * 32u + lane];
-        uvec2 ww1 = w_v2.v[r1 * 32u + lane];
-        uvec2 ww2 = w_v2.v[r2 * 32u + lane];
-        uvec2 ww3 = w_v2.v[r3 * 32u + lane];
-        float sc0 = bf16_to_f32(s_buf.v[r0 * 4u + g]), bi0 = bf16_to_f32(b_buf.v[r0 * 4u + g]);
-        float sc1 = bf16_to_f32(s_buf.v[r1 * 4u + g]), bi1 = bf16_to_f32(b_buf.v[r1 * 4u + g]);
-        float sc2 = bf16_to_f32(s_buf.v[r2 * 4u + g]), bi2 = bf16_to_f32(b_buf.v[r2 * 4u + g]);
-        float sc3 = bf16_to_f32(s_buf.v[r3 * 4u + g]), bi3 = bf16_to_f32(b_buf.v[r3 * 4u + g]);
-
         float mixed_acc = 0.0;
-#define HC_UP_CH(WW, SC, BI, ROW) { \
-            float dot = x0 * float(((WW).x >>  0u) & 0xFFu) + x1 * float(((WW).x >>  8u) & 0xFFu) \
-                      + x2 * float(((WW).x >> 16u) & 0xFFu) + x3 * float(((WW).x >> 24u) & 0xFFu) \
-                      + x4 * float(((WW).y >>  0u) & 0xFFu) + x5 * float(((WW).y >>  8u) & 0xFFu) \
-                      + x6 * float(((WW).y >> 16u) & 0xFFu) + x7 * float(((WW).y >> 24u) & 0xFFu); \
-            float u_val = subgroupAdd(fma(dot, (SC), xsum * (BI))); \
-            if (lane == 0u) { \
-                float u_bf = bf16_to_f32(f32_to_bf16(u_val)); \
-                float sig_u = 1.0 / (1.0 + exp(-u_bf)); \
-                float n_val = bf16_to_f32(norm_buf.v[s * (4u * p.dim) + (ROW)]); \
-                mixed_acc = fma(sig_u, n_val, mixed_acc); \
-            } \
+        for (uint c = 0u; c < 4u; ++c) {
+            uint row = c * p.dim + d;
+            uvec2 ww = w_v2.v[row * 32u + lane];
+            float sc = bf16_to_f32(s_buf.v[row * 4u + g]);
+            float bi = bf16_to_f32(b_buf.v[row * 4u + g]);
+            float dot = x0 * float((ww.x >>  0u) & 0xFFu)
+                      + x1 * float((ww.x >>  8u) & 0xFFu)
+                      + x2 * float((ww.x >> 16u) & 0xFFu)
+                      + x3 * float((ww.x >> 24u) & 0xFFu)
+                      + x4 * float((ww.y >>  0u) & 0xFFu)
+                      + x5 * float((ww.y >>  8u) & 0xFFu)
+                      + x6 * float((ww.y >> 16u) & 0xFFu)
+                      + x7 * float((ww.y >> 24u) & 0xFFu);
+            float u_val = subgroupAdd(fma(dot, sc, xsum * bi));
+            if (lane == 0u) {
+                float u_bf = bf16_to_f32(f32_to_bf16(u_val));
+                float sig_u = 1.0 / (1.0 + exp(-u_bf));
+                float n_val = bf16_to_f32(norm_buf.v[s * (4u * p.dim) + row]);
+                mixed_acc = fma(sig_u, n_val, mixed_acc);
+            }
         }
-        HC_UP_CH(ww0, sc0, bi0, r0)
-        HC_UP_CH(ww1, sc1, bi1, r1)
-        HC_UP_CH(ww2, sc2, bi2, r2)
-        HC_UP_CH(ww3, sc3, bi3, r3)
-#undef HC_UP_CH
         if (lane == 0u) {
             U16BufWO(p.f_addr).v[s * p.dim + d] = f32_to_bf16(mixed_acc * 0.25);
         }

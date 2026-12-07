@@ -12,7 +12,9 @@ const c_posix = @cImport({
 });
 
 const spv_qmm_affine8 align(4) = @embedFile("spv_qmm_affine8").*;
+const spv_qmm_affine8_d align(4) = @embedFile("spv_qmm_affine8_d").*;
 const spv_qmm_affine8_s2 align(4) = @embedFile("spv_qmm_affine8_s2").*;
+const spv_qmm_affine8_s2_d align(4) = @embedFile("spv_qmm_affine8_s2_d").*;
 const spv_qmm_affine8_s3 align(4) = @embedFile("spv_qmm_affine8_s3").*;
 const spv_qmm_affine8_s8 align(4) = @embedFile("spv_qmm_affine8_s8").*;
 const spv_qmm_affine8_gemm align(4) = @embedFile("spv_qmm_affine8_gemm").*;
@@ -27,8 +29,10 @@ const spv_embed_affine8 align(4) = @embedFile("spv_embed_affine8").*;
 const spv_silu_mul_bf16 align(4) = @embedFile("spv_silu_mul_bf16").*;
 const spv_argmax_softcap align(4) = @embedFile("spv_inkling_argmax_softcap").*;
 const spv_hc_fuse align(4) = @embedFile("spv_qwen4_hc_fuse").*;
+const spv_hc_fuse_d align(4) = @embedFile("spv_qwen4_hc_fuse_d").*;
 const spv_hc_norm_s3 align(4) = @embedFile("spv_qwen4_hc_norm_s3").*;
 const spv_hc_up_s2 align(4) = @embedFile("spv_qwen4_hc_up_s2").*;
+const spv_hc_up_s2_d align(4) = @embedFile("spv_qwen4_hc_up_s2_d").*;
 const spv_hc_up_s3 align(4) = @embedFile("spv_qwen4_hc_up_s3").*;
 const spv_hc_norm_down align(4) = @embedFile("spv_qwen4_hc_norm_down").*;
 const spv_hc_norm_down_d align(4) = @embedFile("spv_qwen4_hc_norm_down_d").*;
@@ -911,8 +915,14 @@ pub const Pipelines = struct {
 
     fn init(ctx: *const vk_ctx.VkCtx) !Pipelines {
         return .{
-            .qmm_affine8 = try ctx.createPipeline(&spv_qmm_affine8, @sizeOf(QmmAffine8Push)),
-            .qmm_affine8_s2 = try ctx.createPipeline(&spv_qmm_affine8_s2, @sizeOf(QmmAffine8Push)),
+            .qmm_affine8 = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_qmm_affine8_d else &spv_qmm_affine8,
+                @sizeOf(QmmAffine8Push),
+            ),
+            .qmm_affine8_s2 = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_qmm_affine8_s2_d else &spv_qmm_affine8_s2,
+                @sizeOf(QmmAffine8Push),
+            ),
             .qmm_affine8_s3 = try ctx.createPipeline(&spv_qmm_affine8_s3, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s8 = try ctx.createPipeline(&spv_qmm_affine8_s8, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_gemm = try ctx.createPipeline(
@@ -928,9 +938,15 @@ pub const Pipelines = struct {
             .argmax = try ctx.createPipeline(&spv_argmax_softcap, @sizeOf(ArgmaxPush)),
             .argmax_fast = try ctx.createPipeline(&spv_argmax_fast, @sizeOf(ArgmaxFastPush)),
             .cand_compact = try ctx.createPipeline(&spv_cand_compact, @sizeOf(CandCompactPush)),
-            .hc_fuse = try ctx.createPipeline(&spv_hc_fuse, @sizeOf(HcFusePush)),
+            .hc_fuse = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_hc_fuse_d else &spv_hc_fuse,
+                @sizeOf(HcFusePush),
+            ),
             .hc_norm_s3 = try ctx.createPipeline(&spv_hc_norm_s3, @sizeOf(HcFusePush)),
-            .hc_up_s2 = try ctx.createPipeline(&spv_hc_up_s2, @sizeOf(HcFusePush)),
+            .hc_up_s2 = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_hc_up_s2_d else &spv_hc_up_s2,
+                @sizeOf(HcFusePush),
+            ),
             .hc_up_s3 = try ctx.createPipeline(&spv_hc_up_s3, @sizeOf(HcFusePush)),
             .hc_norm_down = try ctx.createPipeline(
                 if (ctx.info.is_discrete) &spv_hc_norm_down_d else &spv_hc_norm_down,
@@ -1115,7 +1131,7 @@ const ScratchLayout = struct {
     mtp_prev_tail: u64, // bf16 [HC_DIM]
     mtp_draft_toks: u64, // u32 [MAX_BATCH]
     mtp_spec_toks: u64, // u32 [MAX_BATCH] (GPU-built speculative MTP seed tokens!)
-    step_ctrl: u64, // u32 [4]: [0]=pos, [1]=mtp_pos, [2]=mtp_pos_last (for pre-recorded command buffers)
+    step_ctrl: u64, // 64-byte aligned u32 slots: [+0]=pos, [+64]=mtp_pos, [+128]=mtp_pos_last (for pre-recorded CBs)
     multi_ctrl: u64, // multi-slot ctrl: [+0] pos[8], [+32] kv_off[8], [+96] gdn_st_off[8], [+160] gdn_cv_off[8], [+224] ple_off[8]
     total_size: u64,
 
@@ -1194,7 +1210,7 @@ const ScratchLayout = struct {
         l.mtp_prev_tail = alloc(&off, HC_DIM * 2);
         l.mtp_draft_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
         l.mtp_spec_toks = alloc(&off, @min(B, MAX_BATCH) * 4);
-        l.step_ctrl = alloc(&off, 16);
+        l.step_ctrl = alloc(&off, 256);
         l.multi_ctrl = alloc(&off, 512);
         l.total_size = off;
         return l;
@@ -2360,7 +2376,8 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, S, 1);
                 b.barrier();
 
-                // Multi-slot GDN Recurrence + Fused RMSNormGated (flags=15: write_y | write_state | fuse_rmsnorm | multi_slot)
+                // Multi-slot GDN Recurrence + RMSNormGated (fused flags=15 on discrete; separate zero-barrier rmsnorm_gated on UMA)
+                const fuse_gdn_norm = self.ctx.info.is_discrete;
                 const dl_pc = GdnDeltaPush{
                     .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu),
                     .a_addr = self.dAddr(self.sl.gdn_a),
@@ -2375,11 +2392,22 @@ pub const Qwen4Model = struct {
                     .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
                     .sync_addr = self.dAddr(self.sl.gdn_sync),
                     .S = S,
-                    .flags = 15,
+                    .flags = if (fuse_gdn_norm) 15 else 11,
                     .eps = RMS_EPS,
                 };
                 b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, S);
                 b.barrier();
+                if (!fuse_gdn_norm) {
+                    const rm_pc = RmsNormGatedPush{
+                        .x_addr = self.dAddr(self.sl.gdn_y),
+                        .z_addr = self.dAddr(self.sl.gdn_z),
+                        .w_addr = lw.gdn_norm_w,
+                        .out_addr = self.dAddr(self.sl.gdn_norm_out),
+                        .eps = RMS_EPS,
+                    };
+                    b.dispatch(self.pipes.rmsnorm_gated, &rm_pc, GDN_NV, S, 1);
+                    b.barrier();
+                }
 
                 self.dispatchQmm8Extra(b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                 b.barrier();
@@ -3966,8 +3994,8 @@ pub const Qwen4Model = struct {
         if (can_prerecord) {
             const ctrl: [*]u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.step_ctrl))));
             ctrl[0] = self.pos;
-            ctrl[1] = self.mtp_pos;
-            ctrl[2] = self.mtp_pos + 1;
+            ctrl[16] = self.mtp_pos;
+            ctrl[32] = self.mtp_pos + 1;
             const mode_idx: usize = if (is_s2_mtp1) 1 else 0;
             const slot = &self.step_cbs[mode_idx][self.gdn_state_buf_idx][trunk_bk];
             if (slot.cb == null or slot.cand_delta != self.cand_delta or slot.mtp_bk != mtp_bk) {
@@ -4032,8 +4060,8 @@ pub const Qwen4Model = struct {
         use_dyn_pos: bool,
     ) void {
         const trunk_pos_addr: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) else 0;
-        const mtp_pos_addr_qk: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 4 else 0;
-        const mtp_pos_addr_sdpa: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 8 else 0;
+        const mtp_pos_addr_qk: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 64 else 0;
+        const mtp_pos_addr_sdpa: u64 = if (use_dyn_pos) self.sAddr(self.sl.step_ctrl) + 128 else 0;
 
         // 1. Embed affine8 g=64 + tile 4x -> hyper[S, 8192] (in VRAM scratch!)
         const emb_pc = EmbedAffine8Push{
@@ -4150,9 +4178,11 @@ pub const Qwen4Model = struct {
                 b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                 b.barrier();
 
-                // Stage 2: Double-buffered GDN Recurrence + Fused RMSNormGated (eliminates 30 dispatches + 30 barriers!)
+                // Stage 2: Double-buffered GDN Recurrence + RMSNormGated
+                // Discrete GPUs fuse cross-WG RMSNormGated (flags=7, -30 barriers); UMA uses separate zero-barrier rmsnorm_gated (flags=3) to avoid G13D L1 coherent flushes.
                 const cur_st = self.gdnStateAddr(gc);
                 const out_st = if (spec_verify) self.gdnAltStateAddr(gc) else cur_st;
+                const fuse_gdn_norm = self.ctx.info.is_discrete;
                 const dl_pc = GdnDeltaPush{
                     .qkv_addr = qkv_silu_addr,
                     .a_addr = a_addr,
@@ -4167,11 +4197,22 @@ pub const Qwen4Model = struct {
                     .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
                     .sync_addr = self.dAddr(self.sl.gdn_sync),
                     .S = S,
-                    .flags = 7, // write_y | write_state | fuse_rmsnorm_gated
+                    .flags = if (fuse_gdn_norm) 7 else 3,
                     .eps = RMS_EPS,
                 };
                 b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
+                if (!fuse_gdn_norm) {
+                    const rm_pc = RmsNormGatedPush{
+                        .x_addr = self.dAddr(self.sl.gdn_y),
+                        .z_addr = self.dAddr(self.sl.gdn_z),
+                        .w_addr = lw.gdn_norm_w,
+                        .out_addr = self.dAddr(self.sl.gdn_norm_out),
+                        .eps = RMS_EPS,
+                    };
+                    b.dispatch(self.pipes.rmsnorm_gated, &rm_pc, GDN_NV, S, 1);
+                    b.barrier();
+                }
 
                 self.dispatchQmm8Extra(b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                 b.barrier();
@@ -5596,6 +5637,7 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.gdn_conv, &cv_pc, 64, 1, 1);
                         b.barrier();
                         const cur_st = self.gdnStateAddr(gc);
+                        const fuse_gdn_norm = self.ctx.info.is_discrete;
                         const dl_pc = GdnDeltaPush{
                             .qkv_addr = self.dAddr(self.sl.gdn_qkv_silu),
                             .a_addr = self.dAddr(self.sl.gdn_a),
@@ -5610,11 +5652,22 @@ pub const Qwen4Model = struct {
                             .norm_out_addr = self.dAddr(self.sl.gdn_norm_out),
                             .sync_addr = self.dAddr(self.sl.gdn_sync),
                             .S = S,
-                            .flags = 7,
+                            .flags = if (fuse_gdn_norm) 7 else 3,
                             .eps = RMS_EPS,
                         };
                         b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                         b.barrier();
+                        if (!fuse_gdn_norm) {
+                            const rm_pc = RmsNormGatedPush{
+                                .x_addr = self.dAddr(self.sl.gdn_y),
+                                .z_addr = self.dAddr(self.sl.gdn_z),
+                                .w_addr = lw.gdn_norm_w,
+                                .out_addr = self.dAddr(self.sl.gdn_norm_out),
+                                .eps = RMS_EPS,
+                            };
+                            b.dispatch(self.pipes.rmsnorm_gated, &rm_pc, GDN_NV, S, 1);
+                            b.barrier();
+                        }
                         self.dispatchQmm8Extra(&b, lw.out_proj_gdn, self.dAddr(self.sl.gdn_norm_out), self.dAddr(self.sl.hyper), self.dAddr(self.sl.hc_inject), DIM, GDN_VAL_DIM, 64, S, 4);
                         b.barrier();
                     }

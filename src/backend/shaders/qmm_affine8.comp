@@ -41,22 +41,11 @@ void main() {
     uint g_base = row * groups_per_row;
 
     float acc = 0.0;
-    uvec4 ww_next = (lane < v4w_per_row) ? w_v4.v[w_base + lane] : uvec4(0u);
-    uint g_next = lane >> g_shift;
-    float sc_next = (lane < v4w_per_row) ? bf16_to_f32(s_buf.v[g_base + g_next]) : 0.0;
-    float bi_next = (lane < v4w_per_row) ? bf16_to_f32(b_buf.v[g_base + g_next]) : 0.0;
-
     for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
-        uvec4 ww = ww_next;
-        float sc = sc_next;
-        float bi = bi_next;
-        uint vi_n = vi + 32u;
-        if (vi_n < v4w_per_row) {
-            ww_next = w_v4.v[w_base + vi_n];
-            uint gn = vi_n >> g_shift;
-            sc_next = bf16_to_f32(s_buf.v[g_base + gn]);
-            bi_next = bf16_to_f32(b_buf.v[g_base + gn]);
-        }
+        uvec4 ww = w_v4.v[w_base + vi];
+        uint g = vi >> g_shift;
+        float sc = bf16_to_f32(s_buf.v[g_base + g]);
+        float bi = bf16_to_f32(b_buf.v[g_base + g]);
         uint xi = x_base + (vi << 1u);
 
         {
