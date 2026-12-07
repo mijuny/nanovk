@@ -16,6 +16,7 @@ const spv_qmm_affine8_s2 align(4) = @embedFile("spv_qmm_affine8_s2").*;
 const spv_qmm_affine8_s3 align(4) = @embedFile("spv_qmm_affine8_s3").*;
 const spv_qmm_affine8_s8 align(4) = @embedFile("spv_qmm_affine8_s8").*;
 const spv_qmm_affine8_gemm align(4) = @embedFile("spv_qmm_affine8_gemm").*;
+const spv_qmm_affine8_gemm_p align(4) = @embedFile("spv_qmm_affine8_gemm_p").*;
 const spv_qmm_affine6 align(4) = @embedFile("spv_qmm_affine6").*;
 const spv_qmm_affine6_s12 align(4) = @embedFile("spv_qmm_affine6_s12").*;
 const spv_qmm_affine6_s2 align(4) = @embedFile("spv_qmm_affine6_s2").*;
@@ -914,7 +915,10 @@ pub const Pipelines = struct {
             .qmm_affine8_s2 = try ctx.createPipeline(&spv_qmm_affine8_s2, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s3 = try ctx.createPipeline(&spv_qmm_affine8_s3, @sizeOf(QmmAffine8Push)),
             .qmm_affine8_s8 = try ctx.createPipeline(&spv_qmm_affine8_s8, @sizeOf(QmmAffine8Push)),
-            .qmm_affine8_gemm = try ctx.createPipeline(&spv_qmm_affine8_gemm, @sizeOf(QmmAffine8Push)),
+            .qmm_affine8_gemm = try ctx.createPipeline(
+                if (ctx.info.has_apple_frag_rc) &spv_qmm_affine8_gemm else &spv_qmm_affine8_gemm_p,
+                @sizeOf(QmmAffine8Push),
+            ),
             .qmm_affine6 = try ctx.createPipeline(&spv_qmm_affine6, @sizeOf(QmmAffine6Push)),
             .qmm_affine6_s12 = try ctx.createPipeline(&spv_qmm_affine6_s12, @sizeOf(QmmAffine6Push)),
             .qmm_affine6_s2 = try ctx.createPipeline(&spv_qmm_affine6_s2, @sizeOf(QmmAffine6Push)),
@@ -4855,7 +4859,7 @@ pub const Qwen4Model = struct {
 
                     const cur_st = m.gdnStateAddr(gc);
                     const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
-                    if (m.ctx.info.is_discrete and S_a >= 64) {
+                    if (m.ctx.info.is_discrete and !m.store.keep_trunk_moe_in_ram and S_a >= 64) {
                         b.dispatch(m.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
                     } else {
                         b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
@@ -5023,7 +5027,7 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.gdn_conv, &cv4_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
                         const cur_st = self.gdnStateAddr(gc);
                         const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                        if (self.ctx.info.is_discrete and S >= 64) {
+                        if (self.ctx.info.is_discrete and !self.store.keep_trunk_moe_in_ram and S >= 64) {
                             b.dispatch(self.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
                         } else {
                             b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
@@ -5356,7 +5360,7 @@ pub const Qwen4Model = struct {
                 const gc = self.gdn_caches[lw.gdn_idx];
                 const cur_st = self.gdnStateAddr(gc);
                 const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                if (self.ctx.info.is_discrete and S >= 64) {
+                if (self.ctx.info.is_discrete and !self.store.keep_trunk_moe_in_ram and S >= 64) {
                     b.dispatch(self.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
                 } else {
                     b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);

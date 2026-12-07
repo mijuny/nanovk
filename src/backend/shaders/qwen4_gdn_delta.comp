@@ -176,6 +176,7 @@ void main() {
     }
 
     if (do_norm) {
+        memoryBarrierBuffer();
         barrier();
         uint tid = gl_LocalInvocationID.x;
         uint wx = gl_WorkGroupID.x;

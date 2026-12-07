@@ -35,6 +35,7 @@ const shaders = [_]struct {
     .{ .name = "spv_qmm_affine8_s3", .src = "src/backend/shaders/qmm_affine8_s3.comp" },
     .{ .name = "spv_qmm_affine8_s8", .src = "src/backend/shaders/qmm_affine8_s8.comp" },
     .{ .name = "spv_qmm_affine8_gemm", .src = "src/backend/shaders/qmm_affine8_gemm.comp" },
+    .{ .name = "spv_qmm_affine8_gemm_p", .src = "src/backend/shaders/qmm_affine8_gemm_p.comp" },
     .{ .name = "spv_qmm_affine6", .src = "src/backend/shaders/qmm_affine6.comp" },
     .{ .name = "spv_qmm_affine6_s12", .src = "src/backend/shaders/qmm_affine6_s12.comp" },
     .{ .name = "spv_qmm_affine6_s2", .src = "src/backend/shaders/qmm_affine6_s2.comp" },

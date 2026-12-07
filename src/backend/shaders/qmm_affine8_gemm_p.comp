@@ -1,0 +1,229 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common_bda.glsl"
+
+// Pure-BDA Hardware VK_KHR_cooperative_matrix (16x16x16 FP16->FP32)
+// Tiled 8-bit Affine GEMM: BM=64, BN=64, BK=64, 8 subgroups (local_size_x = 256).
+// - Bank-conflict-free 16B-aligned strides (SW=72, SX=72) for ldmatrix & coalesced smem writes.
+// - 1-step software-pipelined prefetch of next K=64 tile (xa, xb, w, sc, bi) overlapped with 8 Tensor Core MMAs.
+// - Halves K-loop iterations & barriers vs BK=32 while keeping full 26 KB smem occupancy (3-4 WGs/SM on Blackwell).
+// - Built-in Split-K via gl_NumWorkGroups.z (when z > 1, writes f32 partials to extra_addr).
+// Dispatch: (ceil(M / 64), ceil(S / 64), split_k), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;      // bf16 [S, K]
+    uint64_t w_addr;      // uint32 [M, K/4] (16 x uint8 per uvec4)
+    uint64_t s_addr;      // bf16 [M, K/group_size]
+    uint64_t b_addr;      // bf16 [M, K/group_size]
+    uint64_t y_addr;      // bf16 or f32 [S, M] (or hyper [S, 4, M] when out_mode==4)
+    uint64_t extra_addr;  // f32 [S, 4] hc_inject (out_mode==4) OR f32 [split_k, S, M] partials (gl_NumWorkGroups.z > 1)
+    uint M;
+    uint K;
+    uint group_size;      // 64 or 128
+    uint S;
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject
+} p;
+
+const uint SW_STRIDE = 72u; // 64 + 8 (16-byte aligned, bank-conflict-free)
+const uint SX_STRIDE = 72u; // 64 + 8 (16-byte aligned, bank-conflict-free)
+
+shared float16_t sW[64 * SW_STRIDE]; // [M=64, K=64] row-major (9.2 KB)
+shared float16_t sX[64 * SX_STRIDE]; // [K=64, S=64] row-major (9.2 KB)
+shared float     sOut[8 * 256];      // 8 subgroups x 16x16 epilogue (8.0 KB) -> 26.4 KB total!
+
+void store_val(uint s_idx, uint m_idx, float val) {
+    if (s_idx >= p.S || m_idx >= p.M) return;
+    uint out_idx = s_idx * p.M + m_idx;
+    if (gl_NumWorkGroups.z > 1u) {
+        F32BufWO(p.extra_addr).v[gl_WorkGroupID.z * (p.S * p.M) + out_idx] = val;
+        return;
+    }
+    if (p.out_mode == 0u) {
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(val);
+    } else if (p.out_mode == 1u) {
+        F32BufWO(p.y_addr).v[out_idx] = val;
+    } else if (p.out_mode == 2u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(v / (1.0 + exp(-v)));
+    } else if (p.out_mode == 3u) {
+        float v = bf16_to_f32(f32_to_bf16(val)) * 0.25;
+        F32BufWO(p.y_addr).v[out_idx] = 2.0 / (1.0 + exp(-v));
+    } else {
+        float xv = bf16_to_f32(f32_to_bf16(val));
+        F32BufRO inj = F32BufRO(p.extra_addr);
+        U16BufRW hyp = U16BufRW(p.y_addr);
+        uint hb = s_idx * (4u * p.M) + m_idx;
+        for (uint c = 0u; c < 4u; ++c) {
+            float hv = bf16_to_f32(hyp.v[hb + c * p.M]);
+            hyp.v[hb + c * p.M] = f32_to_bf16(fma(xv, inj.v[s_idx * 4u + c], hv));
+        }
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint s0 = gl_WorkGroupID.y * 64u;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint v4_per_row = p.K >> 3u;
+    uint w_v4_per_row = p.K >> 4u;
+    uint g_shift = (p.group_size == 128u) ? 4u : 3u;
+    uint groups_per_row = v4_per_row >> g_shift;
+
+    uint sk_count = gl_NumWorkGroups.z;
+    uint v4_chunk = v4_per_row / sk_count;
+    uint vi_start = gl_WorkGroupID.z * v4_chunk;
+    uint vi_end = vi_start + v4_chunk;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+    U16BufRO s_buf = U16BufRO(p.s_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+
+    // 256 threads = 64 rows x 4 quarters (16 elements per thread for both sX and sW!)
+    uint row_l = tid >> 2u;   // 0..63
+    uint qtr = tid & 3u;      // 0..3
+    uint k_off = qtr * 16u;   // 0, 16, 32, 48
+
+    uint gs_row = s0 + row_l;
+    bool valid_s = (gs_row < p.S);
+    uint x_row_base = gs_row * v4_per_row;
+
+    uint gm_row = m0 + row_l;
+    bool valid_m = (gm_row < p.M);
+    uint w_row_base = gm_row * w_v4_per_row;
+    uint g_row_base = gm_row * groups_per_row;
+    uint sw_base = row_l * SW_STRIDE + k_off;
+
+    // 8 subgroups arranged as 4 along M (16 each) x 2 along S (32 each = 2 16x16 tiles)
+    uint sg_m = (sg >> 1u) * 16u;
+    uint sg_s = (sg & 1u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // Software-pipelined prefetch of tile 0
+    uvec4 xa_n = uvec4(0u), xb_n = uvec4(0u), w_n = uvec4(0u);
+    float16_t sc_n = float16_t(0.0), bi_n = float16_t(0.0);
+    if (vi_start < vi_end) {
+        if (valid_s) {
+            uint vi = vi_start + qtr * 2u;
+            xa_n = x_v4.v[x_row_base + vi];
+            xb_n = x_v4.v[x_row_base + vi + 1u];
+        }
+        if (valid_m) {
+            uint g = vi_start >> g_shift;
+            sc_n = float16_t(bf16_to_f32(s_buf.v[g_row_base + g]));
+            bi_n = float16_t(bf16_to_f32(b_buf.v[g_row_base + g]));
+            w_n = w_v4.v[w_row_base + (vi_start >> 1u) + qtr];
+        }
+    }
+
+    for (uint vi0 = vi_start; vi0 < vi_end; vi0 += 8u) {
+        uvec4 xa = xa_n;
+        uvec4 xb = xb_n;
+        uvec4 w = w_n;
+        float16_t sc = sc_n;
+        float16_t bi = bi_n;
+
+        // Unpack current tile into bank-conflict-free shared memory
+        if (valid_s) {
+            sX[(k_off +  0u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.x << 16u));
+            sX[(k_off +  1u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.x & 0xFFFF0000u));
+            sX[(k_off +  2u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.y << 16u));
+            sX[(k_off +  3u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.y & 0xFFFF0000u));
+            sX[(k_off +  4u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.z << 16u));
+            sX[(k_off +  5u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.z & 0xFFFF0000u));
+            sX[(k_off +  6u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.w << 16u));
+            sX[(k_off +  7u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xa.w & 0xFFFF0000u));
+            sX[(k_off +  8u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.x << 16u));
+            sX[(k_off +  9u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.x & 0xFFFF0000u));
+            sX[(k_off + 10u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.y << 16u));
+            sX[(k_off + 11u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.y & 0xFFFF0000u));
+            sX[(k_off + 12u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.z << 16u));
+            sX[(k_off + 13u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.z & 0xFFFF0000u));
+            sX[(k_off + 14u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.w << 16u));
+            sX[(k_off + 15u) * SX_STRIDE + row_l] = float16_t(uintBitsToFloat(xb.w & 0xFFFF0000u));
+        } else {
+            for (uint i = 0u; i < 16u; ++i) sX[(k_off + i) * SX_STRIDE + row_l] = float16_t(0.0);
+        }
+
+        if (valid_m) {
+            sW[sw_base +  0u] = fma(float16_t((w.x >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  1u] = fma(float16_t((w.x >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base +  2u] = fma(float16_t((w.x >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base +  3u] = fma(float16_t((w.x >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base +  4u] = fma(float16_t((w.y >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  5u] = fma(float16_t((w.y >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base +  6u] = fma(float16_t((w.y >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base +  7u] = fma(float16_t((w.y >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base +  8u] = fma(float16_t((w.z >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base +  9u] = fma(float16_t((w.z >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base + 10u] = fma(float16_t((w.z >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base + 11u] = fma(float16_t((w.z >> 24u) & 0xFFu), sc, bi);
+            sW[sw_base + 12u] = fma(float16_t((w.w >>  0u) & 0xFFu), sc, bi);
+            sW[sw_base + 13u] = fma(float16_t((w.w >>  8u) & 0xFFu), sc, bi);
+            sW[sw_base + 14u] = fma(float16_t((w.w >> 16u) & 0xFFu), sc, bi);
+            sW[sw_base + 15u] = fma(float16_t((w.w >> 24u) & 0xFFu), sc, bi);
+        } else {
+            for (uint i = 0u; i < 16u; ++i) sW[sw_base + i] = float16_t(0.0);
+        }
+
+        // Overlap next K=64 tile's GDDR7 loads with Tensor Core MMAs!
+        uint vi_next = vi0 + 8u;
+        if (vi_next < vi_end) {
+            if (valid_s) {
+                uint vi = vi_next + qtr * 2u;
+                xa_n = x_v4.v[x_row_base + vi];
+                xb_n = x_v4.v[x_row_base + vi + 1u];
+            }
+            if (valid_m) {
+                uint g = vi_next >> g_shift;
+                sc_n = float16_t(bf16_to_f32(s_buf.v[g_row_base + g]));
+                bi_n = float16_t(bf16_to_f32(b_buf.v[g_row_base + g]));
+                w_n = w_v4.v[w_row_base + (vi_next >> 1u) + qtr];
+            }
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+
+        for (uint ks = 0u; ks < 4u; ++ks) {
+            uint ksub = ks << 4u;
+            coopMatLoad(matA,  sW, sg_m * SW_STRIDE + ksub,          SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB0, sX, ksub * SX_STRIDE + (sg_s +  0u),  SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB1, sX, ksub * SX_STRIDE + (sg_s + 16u),  SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            c0 = coopMatMulAdd(matA, matB0, c0);
+            c1 = coopMatMulAdd(matA, matB1, c1);
+        }
+        barrier();
+    }
+
+    // Coalesced-along-M epilogue (each subgroup owns its private 256-float sOut slice -> subgroupBarrier only!)
+    uint out_base = sg * 256u;
+    uint mm = lane & 15u;
+    uint ss0 = lane >> 4u;
+#define DUMP_TILE(ACC, SOFF) { \
+        coopMatStore((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        memoryBarrierShared(); \
+        subgroupBarrier(); \
+        for (uint i = 0u; i < 8u; ++i) { \
+            uint ss = ss0 + i * 2u; \
+            store_val(s0 + sg_s + (SOFF) + ss, m0 + sg_m + mm, sOut[out_base + mm * 16u + ss]); \
+        } \
+        memoryBarrierShared(); \
+        subgroupBarrier(); \
+    }
+    DUMP_TILE(c0,  0u)
+    DUMP_TILE(c1, 16u)
+#undef DUMP_TILE
+}
