@@ -380,6 +380,10 @@ pub const VkCtx = struct {
                 break;
             }
         }
+        // Mesa/Asahi Borealis reports VK_VENDOR_ID_MESA (0x10005) with "Apple ..." deviceName!
+        if (!info.has_apple_frag_rc and props2.properties.vendorID == 0x10005 and std.mem.indexOf(u8, info.nameSlice(), "Apple") != null) {
+            info.has_apple_frag_rc = true;
+        }
 
         return VkCtx{
             .instance = instance,

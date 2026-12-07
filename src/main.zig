@@ -1452,8 +1452,8 @@ fn cmdQwen4PrefillBench(allocator: std.mem.Allocator, model_dir: []const u8, ane
 
     var ane_lib_opt: ?ane_ctx.AneLib = null;
     var ane_bank_opt: ?qwen4_ane.AneSharedExpertBank = null;
-    defer if (ane_bank_opt) |*ab| ab.deinit();
     defer if (ane_lib_opt) |*al| al.close();
+    defer if (ane_bank_opt) |*ab| ab.deinit();
 
     if (anec_dir_opt) |anec_dir| {
         const t_ane0 = nowNs();
