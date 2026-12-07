@@ -1,0 +1,85 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA Intel Xe3 Native SIMD16 Hyper-Connection Up-Proj + Sigmoid * Normed + Mean4 (S=1)!
+// - 8 rows/WG (8 subgroups x 16 lanes = 128 threads), requiredSubgroupSize = 16.
+// - 128-bit Uvec4BufRO weight loads: 16 lanes x 1 uvec4 = all 256 affine8 weights in ONE 256B burst!
+// Dispatch: (ceil(dim / 8), S, 1) = (256, S, 1), local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t a_addr;      // down_act bf16[S, 256]
+    uint64_t b_addr;      // up_w u32[8192, 64]
+    uint64_t c_addr;      // up_s bf16[8192, 4]
+    uint64_t d_addr;      // up_b bf16[8192, 4]
+    uint64_t e_addr;      // normed bf16[S, 8192]
+    uint64_t f_addr;      // mixed bf16[S, 2048]
+    uint dim;             // 2048
+    uint lowrank;         // 256
+    float eps;
+    uint mode;
+} p;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (d >= p.dim) return;
+    uint lane = gl_SubgroupInvocationID; // 0..15
+    uint s = gl_WorkGroupID.y;
+
+    Uvec4BufRO da_v4 = Uvec4BufRO(p.a_addr);
+    uvec4 xa = da_v4.v[s * 32u + lane * 2u + 0u];
+    uvec4 xb = da_v4.v[s * 32u + lane * 2u + 1u];
+
+    float a0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+    float a1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+    float a2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+    float a3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+    float a4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+    float a5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+    float a6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+    float a7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+    float b0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+    float b1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
+    float b2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+    float b3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
+    float b4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+    float b5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
+    float b6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+    float b7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
+    float xsum = ((a0 + a1 + a2 + a3) + (a4 + a5 + a6 + a7))
+               + ((b0 + b1 + b2 + b3) + (b4 + b5 + b6 + b7));
+
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.b_addr);
+    U16BufRO s_buf = U16BufRO(p.c_addr);
+    U16BufRO b_buf = U16BufRO(p.d_addr);
+    U16BufRO norm_buf = U16BufRO(p.e_addr);
+    uint g = lane >> 2u; // group_size=64 -> 4 lanes per group!
+
+    float mixed_acc = 0.0;
+    for (uint c = 0u; c < 4u; ++c) {
+        uint row = c * p.dim + d;
+        uvec4 ww = w_v4.v[row * 16u + lane];
+        float sc = bf16_to_f32(s_buf.v[row * 4u + g]);
+        float bi = bf16_to_f32(b_buf.v[row * 4u + g]);
+
+        float dot = (a0 * float((ww.x >>  0u) & 0xFFu) + a1 * float((ww.x >>  8u) & 0xFFu)
+                   + a2 * float((ww.x >> 16u) & 0xFFu) + a3 * float((ww.x >> 24u) & 0xFFu))
+                  + (a4 * float((ww.y >>  0u) & 0xFFu) + a5 * float((ww.y >>  8u) & 0xFFu)
+                   + a6 * float((ww.y >> 16u) & 0xFFu) + a7 * float((ww.y >> 24u) & 0xFFu))
+                  + (b0 * float((ww.z >>  0u) & 0xFFu) + b1 * float((ww.z >>  8u) & 0xFFu)
+                   + b2 * float((ww.z >> 16u) & 0xFFu) + b3 * float((ww.z >> 24u) & 0xFFu))
+                  + (b4 * float((ww.w >>  0u) & 0xFFu) + b5 * float((ww.w >>  8u) & 0xFFu)
+                   + b6 * float((ww.w >> 16u) & 0xFFu) + b7 * float((ww.w >> 24u) & 0xFFu));
+
+        float u_val = subgroupAdd(fma(dot, sc, xsum * bi));
+        if (lane == 0u) {
+            float u_bf = bf16_to_f32(f32_to_bf16(u_val));
+            float sig_u = 1.0 / (1.0 + exp(-u_bf));
+            float n_val = bf16_to_f32(norm_buf.v[s * (4u * p.dim) + row]);
+            mixed_acc = fma(sig_u, n_val, mixed_acc);
+        }
+    }
+    if (lane == 0u) {
+        U16BufWO(p.f_addr).v[s * p.dim + d] = f32_to_bf16(mixed_acc * 0.25);
+    }
+}
