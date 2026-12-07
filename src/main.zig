@@ -105,9 +105,10 @@ fn cmdInfo() !void {
     var ctx = try vk_ctx.VkCtx.init();
     defer ctx.deinit();
     const inf = ctx.info;
+    var pci_buf: [32]u8 = undefined;
     std.debug.print(
         \\nanovk Vulkan BDA Device Info
-        \\  device                  : {s} (vendor 0x{x})
+        \\  device                  : {s} (vendor 0x{x}, pci {s})
         \\  driverVersion           : {d}
         \\  discreteGpu             : {}
         \\  maxStorageBufferRange   : {d} bytes ({d:.2} GiB)
@@ -126,6 +127,7 @@ fn cmdInfo() !void {
     , .{
         inf.nameSlice(),
         inf.vendor_id,
+        inf.formatPciBus(&pci_buf),
         inf.driver_version,
         inf.is_discrete,
         inf.max_storage_buffer_range,
@@ -1827,7 +1829,10 @@ pub fn main(init: std.process.Init) !void {
         try chat_mod.runSelfTest(allocator, &tok);
     } else if (std.mem.eql(u8, cmd, "serve")) {
         if (args.len < 3) return error.MissingArgs;
+        const srv_alloc = std.heap.c_allocator;
         var cfg = server_mod.ServeConfig{ .model_dir = args[2] };
+        var aliases: std.ArrayList([]const u8) = .empty;
+        defer aliases.deinit(srv_alloc);
         var i: usize = 3;
         while (i < args.len) : (i += 1) {
             const a = args[i];
@@ -1837,6 +1842,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
                 i += 1;
                 cfg.port = try std.fmt.parseInt(u16, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--gpu") and i + 1 < args.len) {
+                i += 1;
+                cfg.gpu_pci_bus = args[i];
             } else if (std.mem.eql(u8, a, "--max-ctx") and i + 1 < args.len) {
                 i += 1;
                 cfg.max_ctx = try std.fmt.parseInt(u32, args[i], 10);
@@ -1855,13 +1863,28 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--anec-dir") and i + 1 < args.len) {
                 i += 1;
                 cfg.anec_dir = args[i];
+            } else if (std.mem.eql(u8, a, "--model-name") and i + 1 < args.len) {
+                i += 1;
+                cfg.model_name = args[i];
+            } else if (std.mem.eql(u8, a, "--model-alias") and i + 1 < args.len) {
+                i += 1;
+                try aliases.append(srv_alloc, args[i]);
             } else if (std.mem.eql(u8, a, "--no-mtp")) {
                 cfg.use_mtp = false;
             } else if (std.mem.eql(u8, a, "--kv-q8")) {
                 cfg.kv_q8 = true;
+            } else if (std.mem.eql(u8, a, "--no-prefix-cache")) {
+                cfg.enable_prefix_cache = false;
+            } else if (std.mem.eql(u8, a, "--cors-origin") and i + 1 < args.len) {
+                i += 1;
+                cfg.cors_origin = args[i];
+            } else if (std.mem.eql(u8, a, "--io-timeout") and i + 1 < args.len) {
+                i += 1;
+                cfg.io_timeout_sec = try std.fmt.parseInt(u32, args[i], 10);
             }
         }
-        try server_mod.runServer(allocator, cfg);
+        cfg.model_aliases = aliases.items;
+        try server_mod.runServer(srv_alloc, cfg);
     } else {
         std.debug.print("unknown command: {s}\n", .{cmd});
         return error.UnknownCommand;

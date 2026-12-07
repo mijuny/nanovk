@@ -40,7 +40,6 @@ shared float     sOut[4 * 256];      // per-subgroup 16x16 staging for rescale &
 shared float     s_m[32];
 shared float     s_l[32];
 shared float     s_alpha[32];
-shared uint      s_any_rescale;
 
 void store_gated(uint gq, uint hq, uint d, float o_val) {
     if (gq >= p.S) return;
@@ -213,7 +212,6 @@ void main() {
         }
 
         // Portable coopMatStore of FP32 scores into sS[32, 32]
-        if (tid == 0u) s_any_rescale = 0u;
         coopMatStore(s_acc, sS, (sg_m * 16u) * SS_STRIDE + (sg_n * 16u), SS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         barrier();
 
@@ -245,27 +243,33 @@ void main() {
                 s_m[r] = m_new;
                 s_l[r] = l_new;
                 s_alpha[r] = alpha;
-                if (l_old > 0.0 && alpha != 1.0) s_any_rescale = 1u;
             }
         }
         barrier();
 
-        // Step C: Portable rescale of O0..O7 by s_alpha (skipped on >95% of KV blocks when max is unchanged!)
-        if (kv0 > 0u && s_any_rescale != 0u) {
+        // Step C: Subgroup-local rescale of O0..O7 by s_alpha (zero workgroup barriers inside branch!)
+        if (kv0 > 0u) {
             uint r_off = sg_m * 16u;
+            uint lane_rescale = (lane < 16u && s_alpha[r_off + lane] != 1.0) ? 1u : 0u;
+            if (subgroupOr(lane_rescale) != 0u) {
 #define RESCALE_O(ACC) { \
                 coopMatStore((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
-                barrier(); \
+                memoryBarrierShared(); \
+                subgroupBarrier(); \
                 for (uint i = 0u; i < 8u; ++i) { \
                     uint idx = lane + i * 32u; \
                     sOut[out_base + idx] *= s_alpha[r_off + (idx >> 4u)]; \
                 } \
-                barrier(); \
+                memoryBarrierShared(); \
+                subgroupBarrier(); \
                 coopMatLoad((ACC), sOut, out_base, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                memoryBarrierShared(); \
+                subgroupBarrier(); \
             }
-            RESCALE_O(O0) RESCALE_O(O1) RESCALE_O(O2) RESCALE_O(O3)
-            RESCALE_O(O4) RESCALE_O(O5) RESCALE_O(O6) RESCALE_O(O7)
+                RESCALE_O(O0) RESCALE_O(O1) RESCALE_O(O2) RESCALE_O(O3)
+                RESCALE_O(O4) RESCALE_O(O5) RESCALE_O(O6) RESCALE_O(O7)
 #undef RESCALE_O
+            }
         }
 
         uint v_col_base = sg_n * 128u;

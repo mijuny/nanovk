@@ -42,11 +42,11 @@ void main() {
             hb.v[2u * p.C + c] = f32_to_bf16(s2);
         }
 
-        U16BufRO wb = U16BufRO(p.w_addr);
-        float w0 = bf16_to_f32(wb.v[c * 4u + 0u]);
-        float w1 = bf16_to_f32(wb.v[c * 4u + 1u]);
-        float w2 = bf16_to_f32(wb.v[c * 4u + 2u]);
-        float w3 = bf16_to_f32(wb.v[c * 4u + 3u]);
+        uvec2 wv = Uvec2BufRO(p.w_addr).v[c];
+        float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
 
         U16BufRO xb = U16BufRO(p.x_addr);
         U16BufWO ob = U16BufWO(p.out_addr);
@@ -89,11 +89,11 @@ void main() {
             hb.v[2u * p.C + c] = f32_to_bf16(s2);
         }
 
-        U16BufRO wb = U16BufRO(p.w_addr);
-        float w0 = bf16_to_f32(wb.v[c * 4u + 0u]);
-        float w1 = bf16_to_f32(wb.v[c * 4u + 1u]);
-        float w2 = bf16_to_f32(wb.v[c * 4u + 2u]);
-        float w3 = bf16_to_f32(wb.v[c * 4u + 3u]);
+        uvec2 wv = Uvec2BufRO(p.w_addr).v[c];
+        float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
 
         U16BufRO xb = U16BufRO(p.x_addr);
         U16BufWO ob = U16BufWO(p.out_addr);
@@ -148,11 +148,11 @@ void main() {
         float s1 = (s_start >= 2u) ? bf16_to_f32(xb.v[(s_start - 2u) * p.C + c]) : bf16_to_f32(st.v[(s_start + 1u) * p.C + c]);
         float s2 = (s_start >= 1u) ? bf16_to_f32(xb.v[(s_start - 1u) * p.C + c]) : bf16_to_f32(st.v[(s_start + 2u) * p.C + c]);
 
-        U16BufRO wb = U16BufRO(p.w_addr);
-        float w0 = bf16_to_f32(wb.v[c * 4u + 0u]);
-        float w1 = bf16_to_f32(wb.v[c * 4u + 1u]);
-        float w2 = bf16_to_f32(wb.v[c * 4u + 2u]);
-        float w3 = bf16_to_f32(wb.v[c * 4u + 3u]);
+        uvec2 wv = Uvec2BufRO(p.w_addr).v[c];
+        float w0 = uintBitsToFloat((wv.x & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xFFFF0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xFFFFu) << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xFFFF0000u);
 
         U16BufWO ob = U16BufWO(p.out_addr);
         bool do_norm = (wg < 32u);

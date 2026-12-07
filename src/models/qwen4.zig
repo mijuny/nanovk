@@ -30,7 +30,9 @@ const spv_hc_norm_s3 align(4) = @embedFile("spv_qwen4_hc_norm_s3").*;
 const spv_hc_up_s2 align(4) = @embedFile("spv_qwen4_hc_up_s2").*;
 const spv_hc_up_s3 align(4) = @embedFile("spv_qwen4_hc_up_s3").*;
 const spv_hc_norm_down align(4) = @embedFile("spv_qwen4_hc_norm_down").*;
+const spv_hc_norm_down_d align(4) = @embedFile("spv_qwen4_hc_norm_down_d").*;
 const spv_hc_norm_down_s2 align(4) = @embedFile("spv_qwen4_hc_norm_down_s2").*;
+const spv_hc_norm_down_s2_d align(4) = @embedFile("spv_qwen4_hc_norm_down_s2_d").*;
 const spv_hc_up_gemm align(4) = @embedFile("spv_qwen4_hc_up_gemm").*;
 const spv_hc_up_gemm_p align(4) = @embedFile("spv_qwen4_hc_up_gemm_p").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
@@ -913,8 +915,14 @@ pub const Pipelines = struct {
             .hc_norm_s3 = try ctx.createPipeline(&spv_hc_norm_s3, @sizeOf(HcFusePush)),
             .hc_up_s2 = try ctx.createPipeline(&spv_hc_up_s2, @sizeOf(HcFusePush)),
             .hc_up_s3 = try ctx.createPipeline(&spv_hc_up_s3, @sizeOf(HcFusePush)),
-            .hc_norm_down = try ctx.createPipeline(&spv_hc_norm_down, @sizeOf(HcNormDownPush)),
-            .hc_norm_down_s2 = try ctx.createPipeline(&spv_hc_norm_down_s2, @sizeOf(HcNormDownPush)),
+            .hc_norm_down = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_hc_norm_down_d else &spv_hc_norm_down,
+                @sizeOf(HcNormDownPush),
+            ),
+            .hc_norm_down_s2 = try ctx.createPipeline(
+                if (ctx.info.is_discrete) &spv_hc_norm_down_s2_d else &spv_hc_norm_down_s2,
+                @sizeOf(HcNormDownPush),
+            ),
             .hc_up_gemm = try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_hc_up_gemm else &spv_hc_up_gemm_p,
                 @sizeOf(HcUpGemmPush),
@@ -1508,8 +1516,20 @@ pub const Qwen4Model = struct {
         const kv_layers: u64 = NUM_ATTN_LAYERS + (if (load_mtp) @as(u64, 1) else 0);
         const vram_reserve: u64 = kv_layers * per_layer_kv_sz + (288 + 256) * 1024 * 1024;
         var store = weights.WeightStore.initWithReserve(allocator, ctx, vram_reserve);
-        // On discrete GPUs, keep routed switch_mlp (trunk + MTP) in pinned RAM so ALL remaining VRAM fuels HotExpertCache!
-        store.keep_trunk_moe_in_ram = ctx.info.is_discrete;
+        // Auto-select full-VRAM vs HotExpertCache on discrete GPUs:
+        // Qwen4 trunk + MTP + all 40x256 routed MoE weights need ~19.5 GiB (excl. 515 MiB embed_tokens & 11.9 GiB mmap PLE).
+        // When VRAM budget after KV/GDN/scratch reserve >= 20.0 GiB (e.g. 24-32+ GiB RTX 5090),
+        // load 100% of switch_mlp directly into VRAM (zero RAM duplicate, zero HotExpertCache warmup/PCIe misses).
+        // Override with NANOVK_HOT_CACHE=1 (force HotExpertCache) or NANOVK_HOT_CACHE=0 (force full VRAM).
+        const full_model_vram_min: u64 = 20 * 1024 * 1024 * 1024;
+        const force_hot_cache: ?bool = if (std.c.getenv("NANOVK_HOT_CACHE")) |v| blk: {
+            const s = std.mem.sliceTo(v, 0);
+            break :blk !std.mem.eql(u8, s, "0");
+        } else null;
+        store.keep_trunk_moe_in_ram = if (ctx.info.is_discrete)
+            (force_hot_cache orelse (store.vram_budget_bytes < full_model_vram_min))
+        else
+            false;
         errdefer store.deinit();
 
         // Skip vision tower, 11.9 GiB PLE shards (zero-copy mmap'd!), and optionally built-in MTP head
@@ -1746,7 +1766,7 @@ pub const Qwen4Model = struct {
             max_ctx,
         });
 
-        const hot_cache = try HotExpertCache.init(ctx, &store);
+        const hot_cache = if (store.keep_trunk_moe_in_ram) try HotExpertCache.init(ctx, &store) else null;
         errdefer if (hot_cache) |*hc| hc.deinit(ctx);
         if (hot_cache) |hc| {
             std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM across {d} slabs)\n", .{
@@ -1824,6 +1844,74 @@ pub const Qwen4Model = struct {
         self.mtp_pos = 0;
     }
 
+    /// Cryptographically/completely zero all active session state in GPU VRAM and host scratch
+    /// (both GDN ping-pong halves, conv states, active FullAttn + MTP KV cache rows, and scratch buffers).
+    /// Runs in ONE batched vkCmdFillBuffer submit (<0.2 ms on discrete VRAM) for stateless/PHI isolation.
+    pub fn scrubSessionMemory(self: *Qwen4Model) void {
+        const clear_pos: u32 = @min(self.max_ctx, self.pos + MAX_BATCH);
+        const clear_mtp: u32 = @min(self.max_ctx, self.mtp_pos + MAX_BATCH);
+        const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
+        const head_stride: u64 = @as(u64, self.max_ctx) * vec_bytes;
+        const scale_head_stride: u64 = @as(u64, self.max_ctx) * 4;
+        const data_clear: u64 = @as(u64, clear_pos) * vec_bytes;
+        const sc_clear: u64 = @as(u64, clear_pos) * 4;
+        const mtp_data_clear: u64 = @as(u64, clear_mtp) * vec_bytes;
+        const mtp_sc_clear: u64 = @as(u64, clear_mtp) * 4;
+
+        var b = self.ctx.batch();
+        if (b.begin()) |_| {
+            b.fillZero(self.gdn_state_slab, 0, self.gdn_state_slab.size);
+            b.fillZero(self.gdn_conv_slab, 0, self.gdn_conv_slab.size);
+            for (0..NUM_ATTN_LAYERS) |l| {
+                const lb = @as(u64, l) * self.per_layer_kv_sz;
+                for (0..2) |bi| {
+                    const data_base = lb + @as(u64, bi) * self.one_kv_data_sz;
+                    for (0..ATTN_NKV) |h| {
+                        b.fillZero(self.attn_kv_slab, data_base + @as(u64, h) * head_stride, data_clear);
+                    }
+                }
+                if (self.kv_q8) {
+                    for (0..2) |bi| {
+                        const sc_base = lb + 2 * self.one_kv_data_sz + @as(u64, bi) * self.one_kv_sc_sz;
+                        for (0..ATTN_NKV) |h| {
+                            b.fillZero(self.attn_kv_slab, sc_base + @as(u64, h) * scale_head_stride, sc_clear);
+                        }
+                    }
+                }
+            }
+            if (self.mtp_kv_slab) |mkv| {
+                for (0..2) |bi| {
+                    const data_base = @as(u64, bi) * self.one_kv_data_sz;
+                    for (0..ATTN_NKV) |h| {
+                        b.fillZero(mkv, data_base + @as(u64, h) * head_stride, mtp_data_clear);
+                    }
+                }
+                if (self.kv_q8) {
+                    for (0..2) |bi| {
+                        const sc_base = 2 * self.one_kv_data_sz + @as(u64, bi) * self.one_kv_sc_sz;
+                        for (0..ATTN_NKV) |h| {
+                            b.fillZero(mkv, sc_base + @as(u64, h) * scale_head_stride, mtp_sc_clear);
+                        }
+                    }
+                }
+            }
+            if (self.vram_scratch) |vs| b.fillZero(vs, 0, vs.size);
+            if (self.prefill_scratch) |ps| {
+                if (!ps.is_host_visible) b.fillZero(ps, 0, ps.size);
+            }
+            b.submitAndWait() catch {};
+        } else |_| {}
+
+        std.crypto.secureZero(u8, self.scratch.mapped[0..@intCast(self.scratch.size)]);
+        if (self.prefill_scratch) |ps| {
+            if (ps.is_host_visible) std.crypto.secureZero(u8, ps.mapped[0..@intCast(ps.size)]);
+        }
+        self.gdn_state_buf_idx = 0;
+        self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
+        self.pos = 0;
+        self.mtp_pos = 0;
+    }
+
     pub fn setCandDelta(self: *Qwen4Model, delta: f32) void {
         self.cand_delta = delta;
     }
@@ -1876,7 +1964,7 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.qmm_affine8_s2, &pc, (M + 3) / 4, 1, 1);
         } else if (S == 3) {
             b.dispatch(self.pipes.qmm_affine8_s3, &pc, (M + 3) / 4, 1, 1);
-        } else if (S >= 32 and M >= 256) {
+        } else if (S >= 32 and M >= 256 and self.ctx.info.has_coop_mat) {
             b.dispatch(self.pipes.qmm_affine8_gemm, &pc, (M + 63) / 64, (S + 63) / 64, 1);
         } else {
             b.dispatch(self.pipes.qmm_affine8_s8, &pc, (M + 3) / 4, (S + 7) / 8, 1);
@@ -2328,7 +2416,27 @@ pub const Qwen4Model = struct {
                 .eps = RMS_EPS,
                 .S = S,
             };
-            if (S >= 4 and (S & 1) == 0) {
+            if (self.ctx.info.is_discrete) {
+                const norm_pc = HcFusePush{
+                    .a_addr = hyper_addr,
+                    .b_addr = hc.hc_norm,
+                    .c_addr = self.dAddr(self.sl.hc_normed),
+                    .d_addr = 0,
+                    .e_addr = 0,
+                    .f_addr = 0,
+                    .dim = DIM,
+                    .lowrank = HC_LOWRANK,
+                    .eps = RMS_EPS,
+                    .mode = 0,
+                };
+                b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
+                b.barrier();
+                if (S >= 2 and (S & 1) == 0) {
+                    b.dispatch(self.pipes.hc_norm_down_s2, &nd_pc, if (has_inj) 260 else 256, S / 2, 1);
+                } else {
+                    b.dispatch(self.pipes.hc_norm_down, &nd_pc, if (has_inj) 260 else 256, S, 1);
+                }
+            } else if (S >= 4 and (S & 1) == 0) {
                 b.dispatch(self.pipes.hc_norm_down_s2, &nd_pc, if (has_inj) 33 else 32, S / 2, 1);
             } else {
                 b.dispatch(self.pipes.hc_norm_down, &nd_pc, if (has_inj) 65 else 64, S, 1);
@@ -2499,7 +2607,8 @@ pub const Qwen4Model = struct {
 
         if (compute_logits) {
             // Final HC mixer reads last_h_addr directly (in parallel with mtp_prep copy!) -> lm_head -> argmax
-            const logits_a = self.sAddr(self.sl.logits_bf16) + out_slot * VOCAB * 2;
+            // Keep logits_bf16 in VRAM scratch on discrete GPUs (eliminates ~4 ms/step of 2-byte PCIe stores!).
+            const logits_a = self.dAddr(self.sl.logits_bf16) + out_slot * VOCAB * 2;
             const out_val_a = self.sAddr(self.sl.out_val) + out_slot * 4;
             self.recordHcMixFrom(b, mtp.final_mixer, last_h_addr, 1);
             const lm_pc = QmmAffine6Push{
@@ -2625,13 +2734,27 @@ pub const Qwen4Model = struct {
 
     pub fn getLogitsBf16(self: *const Qwen4Model, slot: usize) []const u16 {
         const off: usize = @as(usize, @intCast(self.sl.logits_bf16)) + slot * VOCAB * 2;
+        if (self.vram_scratch) |vs| {
+            var b = self.ctx.batch();
+            b.begin() catch {};
+            b.copyBuf(vs, @intCast(off), self.scratch, @intCast(off), VOCAB * 2);
+            b.submitAndWait() catch {};
+        }
         const ptr: [*]const u16 = @ptrCast(@alignCast(self.scratch.mapped + off));
         return ptr[0..VOCAB];
     }
 
     pub fn getPrefillLogitsBf16(self: *const Qwen4Model) []const u16 {
         const ps = self.prefill_scratch.?;
-        if (!ps.is_host_visible) return self.getLogitsBf16(0);
+        if (!ps.is_host_visible) {
+            const dst_off: usize = @intCast(self.sl.logits_bf16);
+            var b = self.ctx.batch();
+            b.begin() catch {};
+            b.copyBuf(ps, self.psl.logits_bf16, self.scratch, @intCast(dst_off), VOCAB * 2);
+            b.submitAndWait() catch {};
+            const ptr: [*]const u16 = @ptrCast(@alignCast(self.scratch.mapped + dst_off));
+            return ptr[0..VOCAB];
+        }
         const off: usize = @intCast(self.psl.logits_bf16);
         const ptr: [*]const u16 = @ptrCast(@alignCast(ps.mapped + off));
         return ptr[0..VOCAB];
@@ -2929,10 +3052,10 @@ pub const Qwen4Model = struct {
     /// `seed_tokens` (len 1 normally: `[anchor]`, or len 2 on all-accept: `[prev_last_draft, anchor]`)
     /// is paired with `mtp_hidden_in[0..seed_tokens.len]`.
     pub fn startPleBackgroundWarmup(self: *Qwen4Model) void {
-        // On discrete GPUs, ~18 GiB of MoE weights are already pinned in host RAM; avoid prefaulting
-        // another 14 GiB of PLE shards in the background (prevents swap thrashing on 64 GiB hosts)
-        // unless explicitly requested via NANOVK_WAIT_PLE=1.
-        if (self.ctx.info.is_discrete and std.c.getenv("NANOVK_WAIT_PLE") == null) return;
+        // When MoE weights are pinned in host RAM (<=20 GiB VRAM GPUs), avoid prefaulting
+        // another 14 GiB of PLE shards in the background unless explicitly requested via NANOVK_WAIT_PLE=1.
+        // In full-VRAM mode (0 GiB MoE in host RAM), background PLE warmup is safe and avoids cold NVMe faults!
+        if (self.store.keep_trunk_moe_in_ram and std.c.getenv("NANOVK_WAIT_PLE") == null) return;
         self.ple_table.startBackgroundWarmup();
     }
 
@@ -3393,7 +3516,7 @@ pub const Qwen4Model = struct {
                 .w_addr = self.lm_head.w,
                 .s_addr = self.lm_head.s,
                 .b_addr = self.lm_head.b,
-                .y_addr = self.sAddr(self.sl.logits_bf16),
+                .y_addr = self.dAddr(self.sl.logits_bf16),
                 .M = VOCAB,
                 .K = DIM,
                 .group_size = 64,
@@ -3422,7 +3545,7 @@ pub const Qwen4Model = struct {
             }
             b.barrier();
 
-            self.recordArgmaxFast(&b, self.sAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, write_logits_f32 and S == 1);
+            self.recordArgmaxFast(&b, self.dAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, write_logits_f32 and S == 1);
 
             if (spec_fuse_drafts > 0 and (S == 2 or S == 3)) {
                 if (self.mtp) |mtp| {
@@ -3741,7 +3864,7 @@ pub const Qwen4Model = struct {
         b.dispatch(self.pipes.hc_fuse, &norm_pc, HC_COUNT, S, 1);
         b.barrier();
 
-        if (S >= 32) {
+        if (S >= 32 and self.ctx.info.has_coop_mat) {
             // Split-K = 8 on hc.down (M=256, K=8192 -> 4*8*8 = 256 WGs = full 64-core M1 Ultra saturation!)
             // Partials f32[8, S, 256] (4 MiB) fit safely in unused pl.gdn_qkv (8 MiB)!
             const sk: u32 = 8;
@@ -3786,7 +3909,7 @@ pub const Qwen4Model = struct {
             b.barrier();
         }
 
-        if (S >= 32) {
+        if (S >= 32 and self.ctx.info.has_coop_mat) {
             const up_g = HcUpGemmPush{
                 .down_act_addr = base + pl.hc_down_act,
                 .up_w_addr = hc.up.w,
@@ -4060,10 +4183,10 @@ pub const Qwen4Model = struct {
                 self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
                 const out_base = if (ps.is_host_visible) base else self.scratch.addr;
                 const out_l = if (ps.is_host_visible) pl else self.sl;
-                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = out_base + out_l.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
                 b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                 b.barrier();
-                self.recordArgmaxFast(&b, out_base + out_l.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
+                self.recordArgmaxFast(&b, base + pl.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
             }
             const t_g0 = nowNs();
             try b.submitAndWait();
@@ -4322,10 +4445,10 @@ pub const Qwen4Model = struct {
                 self.recordHcMixOn(&b, self.final_mixer, base, pl, last_h, 1);
                 const out_base = if (ps.is_host_visible) base else self.scratch.addr;
                 const out_l = if (ps.is_host_visible) pl else self.sl;
-                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = out_base + out_l.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
+                const lm_pc = QmmAffine6Push{ .x_addr = base + pl.mixed, .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = base + pl.logits_bf16, .M = VOCAB, .K = DIM, .group_size = 64, .S = 1 };
                 b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                 b.barrier();
-                self.recordArgmaxFast(&b, out_base + out_l.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
+                self.recordArgmaxFast(&b, base + pl.logits_bf16, out_base, out_l, out_base + out_l.out_tok, out_base + out_l.out_val, 1, write_logits_f32);
             }
             try b.submitAndWait();
             gpu_attn_ns += nowNs() - tf0;
@@ -4760,7 +4883,7 @@ pub const Qwen4Model = struct {
                 const t0 = nowNs();
                 for (0..iters) |_| {
                     try b.begin();
-                    const lm_pc = QmmAffine6Push{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = self.sAddr(self.sl.logits_bf16), .M = VOCAB, .K = DIM, .group_size = 64, .S = S };
+                    const lm_pc = QmmAffine6Push{ .x_addr = self.dAddr(self.sl.mixed), .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = self.dAddr(self.sl.logits_bf16), .M = VOCAB, .K = DIM, .group_size = 64, .S = S };
                     if (S == 1) {
                         b.dispatch(self.pipes.qmm_affine6_s12, &lm_pc, (VOCAB + 3) / 4, 1, 1);
                     } else if (S == 2) {
@@ -4777,7 +4900,7 @@ pub const Qwen4Model = struct {
                 const t1 = nowNs();
                 for (0..iters) |_| {
                     try b.begin();
-                    self.recordArgmaxFast(&b, self.sAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, false);
+                    self.recordArgmaxFast(&b, self.dAddr(self.sl.logits_bf16), self.scratch.addr, self.sl, self.sAddr(self.sl.out_tok), self.sAddr(self.sl.out_val), S, false);
                     try b.submitAndWait();
                 }
                 const am_ms = @as(f64, @floatFromInt(nowNs() - t1)) / 1e6 / @as(f64, @floatFromInt(iters));

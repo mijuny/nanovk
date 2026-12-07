@@ -30,11 +30,14 @@ pub const PromptLookupIndex = struct {
     }
 
     pub fn deinit(self: *PromptLookupIndex, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u32, self.head);
+        std.crypto.secureZero(u32, self.prev.items);
         allocator.free(self.head);
         self.prev.deinit(allocator);
     }
 
     pub fn reset(self: *PromptLookupIndex) void {
+        std.crypto.secureZero(u32, self.prev.items);
         @memset(self.head, NONE);
         self.prev.clearRetainingCapacity();
         self.indexed_len = 0;

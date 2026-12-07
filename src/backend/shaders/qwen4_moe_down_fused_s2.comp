@@ -33,8 +33,8 @@ shared int8_t s_uk[64][8];   // slot 0..7 per token s=0..7, or -1 if unused (512
 shared uint  s_ncnt;
 shared float s_v[4][8][8];   // [sg=0..3][s=0..7][k=0..7] (1024 B)
 
-void load_down_q4(uint expert, uint m, uint lane, uint g, uint gpr, out uvec2 pw, out float sc, out float bi) {
-    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+void load_down_q4(bool use_cache, uint expert, uint m, uint lane, uint g, uint gpr, out uvec2 pw, out float sc, out float bi) {
+    uint64_t sb = use_cache ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
     if (sb != 0ul) {
         pw = Uvec2BufRO(sb + 0x120000ul).v[m * 32u + lane];
         sc = bf16_to_f32(U16BufRO(sb + 0x1A0000ul).v[m * gpr + g]);
@@ -91,33 +91,73 @@ void main() {
     }
     barrier();
 
-    // Build compact deduplicated unique-expert list [0..s_ncnt-1] once per WG!
-    if (tid == 0u) {
-        uint cnt = 0u;
-        for (uint s = 0u; s < S; ++s) {
-            uint base = s * 8u;
-            for (uint k = 0u; k < 8u; ++k) {
-                uint e = s_e[base + k];
-                int found = -1;
-                for (uint u = 0u; u < cnt; ++u) {
-                    if (s_uexp[u] == e) {
-                        found = int(u);
+    // Fast warp-parallel dedup for S == 2 (eliminates single-thread O(N^2) loop in all 512 WGs!);
+    // general dedup for S == 3..8.
+    if (S == 2u) {
+        if (tid < 8u) {
+            uint e0 = s_e[tid];
+            s_uexp[tid] = e0;
+            s_uk[tid][0u] = int8_t(tid);
+            s_uk[tid][1u] = int8_t(-1);
+        }
+        barrier();
+        if (tid < 32u) {
+            uint is_new = 0u;
+            int match_u = -1;
+            uint e1 = 0u;
+            if (tid < 8u) {
+                e1 = s_e[8u + tid];
+                for (uint u = 0u; u < 8u; ++u) {
+                    if (s_uexp[u] == e1) {
+                        match_u = int(u);
                         break;
                     }
                 }
-                if (found >= 0) {
-                    s_uk[uint(found)][s] = int8_t(k);
+                is_new = (match_u < 0) ? 1u : 0u;
+            }
+            uint new_off = subgroupExclusiveAdd(is_new);
+            uint n_new = subgroupAdd(is_new);
+            if (tid < 8u) {
+                if (match_u >= 0) {
+                    s_uk[uint(match_u)][1u] = int8_t(tid);
                 } else {
-                    s_uexp[cnt] = e;
-                    for (uint s2 = 0u; s2 < S; ++s2) s_uk[cnt][s2] = int8_t(-1);
-                    s_uk[cnt][s] = int8_t(k);
-                    cnt += 1u;
+                    uint slot = 8u + new_off;
+                    s_uexp[slot] = e1;
+                    s_uk[slot][0u] = int8_t(-1);
+                    s_uk[slot][1u] = int8_t(tid);
                 }
             }
+            if (tid == 0u) s_ncnt = 8u + n_new;
         }
-        s_ncnt = cnt;
+        barrier();
+    } else {
+        if (tid == 0u) {
+            uint cnt = 0u;
+            for (uint s = 0u; s < S; ++s) {
+                uint base = s * 8u;
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint e = s_e[base + k];
+                    int found = -1;
+                    for (uint u = 0u; u < cnt; ++u) {
+                        if (s_uexp[u] == e) {
+                            found = int(u);
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
+                        s_uk[uint(found)][s] = int8_t(k);
+                    } else {
+                        s_uexp[cnt] = e;
+                        for (uint s2 = 0u; s2 < S; ++s2) s_uk[cnt][s2] = int8_t(-1);
+                        s_uk[cnt][s] = int8_t(k);
+                        cnt += 1u;
+                    }
+                }
+            }
+            s_ncnt = cnt;
+        }
+        barrier();
     }
-    barrier();
 
     uint sg = gl_SubgroupID;
     uint m = gl_WorkGroupID.x * 4u + sg;
@@ -129,21 +169,26 @@ void main() {
     uint g = lane >> 2u;    // 0..7
 
     Uvec4BufRO x_v4 = Uvec4BufRO(p.mid_addr);
+    bool use_cache = (p.cache_slot_addr != 0ul);
 
     uint n_uniq = s_ncnt;
 
-    // 1-step software-pipelined PCIe prefetch across all unique experts!
-    uvec2 pw_cur;
-    float sc_cur, bi_cur;
-    load_down_q4(s_uexp[0u], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
+    // 2-step software-pipelined weight prefetch across all unique experts!
+    uvec2 pw0, pw1;
+    float sc0, bi0, sc1, bi1;
+    load_down_q4(use_cache, s_uexp[0u], m, lane, g, gpr, pw0, sc0, bi0);
+    if (n_uniq > 1u) {
+        load_down_q4(use_cache, s_uexp[1u], m, lane, g, gpr, pw1, sc1, bi1);
+    }
 
     for (uint i = 0u; i < n_uniq; ++i) {
-        uvec2 pw = pw_cur;
-        float sc = sc_cur;
-        float bi = bi_cur;
+        uvec2 pw = pw0;
+        float sc = sc0;
+        float bi = bi0;
+        pw0 = pw1; sc0 = sc1; bi0 = bi1;
 
-        if (i + 1u < n_uniq) {
-            load_down_q4(s_uexp[i + 1u], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
+        if (i + 2u < n_uniq) {
+            load_down_q4(use_cache, s_uexp[i + 2u], m, lane, g, gpr, pw1, sc1, bi1);
         }
 
         if (S == 2u) {

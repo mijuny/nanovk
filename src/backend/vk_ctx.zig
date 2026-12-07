@@ -9,6 +9,7 @@ const posix_sleep = @cImport({
 pub const VkError = error{
     VkCallFailed,
     NoPhysicalDevice,
+    RequestedGpuNotFound,
     NoComputeQueue,
     NoSuitableMemoryType,
     MissingBufferDeviceAddress,
@@ -72,11 +73,114 @@ pub const DeviceInfo = struct {
     has_storage_8bit: bool,
     has_coop_mat: bool,
     has_apple_frag_rc: bool,
+    has_pci_bus: bool,
+    pci_domain: u32,
+    pci_bus: u32,
+    pci_device: u32,
+    pci_function: u32,
 
     pub fn nameSlice(self: *const DeviceInfo) []const u8 {
         return self.name[0..self.name_len];
     }
+
+    pub fn formatPciBus(self: *const DeviceInfo, buf: []u8) []const u8 {
+        if (!self.has_pci_bus) return "unknown";
+        return std.fmt.bufPrint(buf, "{x:0>4}:{x:0>2}:{x:0>2}.{x}", .{
+            self.pci_domain,
+            self.pci_bus,
+            self.pci_device,
+            self.pci_function,
+        }) catch "unknown";
+    }
 };
+
+const PciBusInfo = struct {
+    valid: bool = false,
+    domain: u32 = 0,
+    bus: u32 = 0,
+    device: u32 = 0,
+    function: u32 = 0,
+};
+
+fn queryPciBusInfo(phys: vk.VkPhysicalDevice) PciBusInfo {
+    var ext_count: u32 = 0;
+    if (vk.vkEnumerateDeviceExtensionProperties(phys, null, &ext_count, null) != vk.VK_SUCCESS or ext_count == 0) {
+        return .{};
+    }
+    var ext_buf: [1024]vk.VkExtensionProperties = undefined;
+    var n_ext: u32 = @min(ext_count, ext_buf.len);
+    const res = vk.vkEnumerateDeviceExtensionProperties(phys, null, &n_ext, &ext_buf);
+    if (res != vk.VK_SUCCESS and res != vk.VK_INCOMPLETE) return .{};
+    var has_ext = false;
+    for (ext_buf[0..n_ext]) |ep| {
+        if (std.mem.eql(u8, std.mem.sliceTo(&ep.extensionName, 0), "VK_EXT_pci_bus_info")) {
+            has_ext = true;
+            break;
+        }
+    }
+    if (!has_ext) return .{};
+
+    var pci_props = std.mem.zeroes(vk.VkPhysicalDevicePCIBusInfoPropertiesEXT);
+    pci_props.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+    var p2 = std.mem.zeroes(vk.VkPhysicalDeviceProperties2);
+    p2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &pci_props;
+    vk.vkGetPhysicalDeviceProperties2(phys, &p2);
+    return .{
+        .valid = true,
+        .domain = pci_props.pciDomain,
+        .bus = pci_props.pciBus,
+        .device = pci_props.pciDevice,
+        .function = pci_props.pciFunction,
+    };
+}
+
+/// Parses PCI bus strings like "0000:02:00.0", "00000000:02:00.0", or "02:00.0".
+fn parsePciBusStr(raw: []const u8) ?PciBusInfo {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const dot = std.mem.lastIndexOfScalar(u8, s, '.') orelse return null;
+    const func = std.fmt.parseInt(u32, s[dot + 1 ..], 16) catch return null;
+    const prefix = s[0..dot];
+    var it = std.mem.splitScalar(u8, prefix, ':');
+    const a = it.next() orelse return null;
+    const b = it.next() orelse return null;
+    if (it.next()) |c_part| {
+        if (it.next() != null) return null;
+        return .{
+            .valid = true,
+            .domain = std.fmt.parseInt(u32, a, 16) catch return null,
+            .bus = std.fmt.parseInt(u32, b, 16) catch return null,
+            .device = std.fmt.parseInt(u32, c_part, 16) catch return null,
+            .function = func,
+        };
+    }
+    return .{
+        .valid = true,
+        .domain = 0,
+        .bus = std.fmt.parseInt(u32, a, 16) catch return null,
+        .device = std.fmt.parseInt(u32, b, 16) catch return null,
+        .function = func,
+    };
+}
+
+test "parsePciBusStr parses standard PCI bus formats" {
+    const p1 = parsePciBusStr("0000:02:00.0").?;
+    try std.testing.expectEqual(@as(u32, 0), p1.domain);
+    try std.testing.expectEqual(@as(u32, 2), p1.bus);
+    try std.testing.expectEqual(@as(u32, 0), p1.device);
+    try std.testing.expectEqual(@as(u32, 0), p1.function);
+
+    const p2 = parsePciBusStr("00000000:63:00.1").?;
+    try std.testing.expectEqual(@as(u32, 0), p2.domain);
+    try std.testing.expectEqual(@as(u32, 0x63), p2.bus);
+    try std.testing.expectEqual(@as(u32, 0), p2.device);
+    try std.testing.expectEqual(@as(u32, 1), p2.function);
+
+    const p3 = parsePciBusStr("01:00.0").?;
+    try std.testing.expectEqual(@as(u32, 0), p3.domain);
+    try std.testing.expectEqual(@as(u32, 1), p3.bus);
+    try std.testing.expect(parsePciBusStr("invalid") == null);
+}
 
 pub const VkCtx = struct {
     instance: vk.VkInstance,
@@ -92,6 +196,10 @@ pub const VkCtx = struct {
     info: DeviceInfo,
 
     pub fn init() !VkCtx {
+        return initOpts(null);
+    }
+
+    pub fn initOpts(gpu_pci_bus: ?[]const u8) !VkCtx {
         const app_info = vk.VkApplicationInfo{
             .sType = vk.VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pNext = null,
@@ -126,10 +234,19 @@ pub const VkCtx = struct {
         var count_inout: u32 = n_devs;
         try vkCheck(vk.vkEnumeratePhysicalDevices(instance, &count_inout, &devs));
 
-        // Prefer DISCRETE_GPU over INTEGRATED_GPU over CPU
-        var phys: vk.VkPhysicalDevice = devs[0];
-        var best_rank: u8 = 0;
-        for (devs[0..count_inout]) |d| {
+        // Collect candidate GPUs with rank & PCI bus info for deterministic multi-GPU selection.
+        // Selection priority:
+        //   1. NANOVK_GPU_PCI_BUS (e.g. "0000:02:00.0" or "00000000:02:00.0") -> fail closed if unmatched
+        //   2. NANOVK_GPU_INDEX (0-based among discrete GPUs sorted by PCI bus ID, matching CUDA_DEVICE_ORDER=PCI_BUS_ID)
+        //   3. Default: highest rank (DISCRETE > INTEGRATED > VIRTUAL > CPU), lowest PCI bus ID on tie
+        const DevCand = struct {
+            phys: vk.VkPhysicalDevice,
+            rank: u8,
+            pci: PciBusInfo,
+            orig_idx: u32,
+        };
+        var cands: [16]DevCand = undefined;
+        for (devs[0..count_inout], 0..) |d, di| {
             var p: vk.VkPhysicalDeviceProperties = undefined;
             vk.vkGetPhysicalDeviceProperties(d, &p);
             const rank: u8 = switch (p.deviceType) {
@@ -138,11 +255,77 @@ pub const VkCtx = struct {
                 vk.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
                 else => 0,
             };
-            if (rank > best_rank) {
-                best_rank = rank;
-                phys = d;
-            }
+            cands[di] = .{
+                .phys = d,
+                .rank = rank,
+                .pci = queryPciBusInfo(d),
+                .orig_idx = @intCast(di),
+            };
         }
+        const cand_slice = cands[0..count_inout];
+        std.mem.sort(DevCand, cand_slice, {}, struct {
+            fn lt(_: void, a: DevCand, b: DevCand) bool {
+                if (a.rank != b.rank) return a.rank > b.rank;
+                if (a.pci.valid and b.pci.valid) {
+                    if (a.pci.domain != b.pci.domain) return a.pci.domain < b.pci.domain;
+                    if (a.pci.bus != b.pci.bus) return a.pci.bus < b.pci.bus;
+                    if (a.pci.device != b.pci.device) return a.pci.device < b.pci.device;
+                    if (a.pci.function != b.pci.function) return a.pci.function < b.pci.function;
+                }
+                return a.orig_idx < b.orig_idx;
+            }
+        }.lt);
+
+        var chosen: DevCand = cand_slice[0];
+        const req_pci_str: ?[]const u8 = gpu_pci_bus orelse if (std.c.getenv("NANOVK_GPU_PCI_BUS")) |bus_z| std.mem.sliceTo(bus_z, 0) else null;
+        if (req_pci_str) |want_str| {
+            const want = parsePciBusStr(want_str) orelse {
+                std.debug.print("Invalid GPU PCI bus '{s}' (expected e.g. 0000:02:00.0)\n", .{want_str});
+                return VkError.RequestedGpuNotFound;
+            };
+            var matched: ?DevCand = null;
+            for (cand_slice) |cand| {
+                if (cand.pci.valid and
+                    cand.pci.domain == want.domain and
+                    cand.pci.bus == want.bus and
+                    cand.pci.device == want.device and
+                    cand.pci.function == want.function)
+                {
+                    matched = cand;
+                    break;
+                }
+            }
+            chosen = matched orelse {
+                std.debug.print("Requested GPU PCI bus '{s}' not found among {d} Vulkan devices\n", .{ want_str, count_inout });
+                return VkError.RequestedGpuNotFound;
+            };
+        } else if (std.c.getenv("NANOVK_GPU_INDEX")) |idx_z| {
+            const idx_str = std.mem.sliceTo(idx_z, 0);
+            const want_idx = std.fmt.parseInt(usize, std.mem.trim(u8, idx_str, " \t\r\n"), 10) catch {
+                std.debug.print("Invalid NANOVK_GPU_INDEX='{s}'\n", .{idx_str});
+                return VkError.RequestedGpuNotFound;
+            };
+            var matched: ?DevCand = null;
+            var disc_i: usize = 0;
+            for (cand_slice) |cand| {
+                if (cand.rank == 3) {
+                    if (disc_i == want_idx) {
+                        matched = cand;
+                        break;
+                    }
+                    disc_i += 1;
+                }
+            }
+            if (matched == null and disc_i == 0 and want_idx < cand_slice.len) {
+                matched = cand_slice[want_idx];
+            }
+            chosen = matched orelse {
+                std.debug.print("Requested NANOVK_GPU_INDEX={d} out of range (found {d} discrete GPUs)\n", .{ want_idx, disc_i });
+                return VkError.RequestedGpuNotFound;
+            };
+        }
+        const phys: vk.VkPhysicalDevice = chosen.phys;
+        const chosen_pci = chosen.pci;
 
         // Query properties + subgroup properties + subgroup size control properties (Vulkan 1.3 core)
         var sg_ctrl_props = std.mem.zeroes(vk.VkPhysicalDeviceSubgroupSizeControlProperties);
@@ -410,8 +593,13 @@ pub const VkCtx = struct {
             .has_int8 = f12.shaderInt8 == vk.VK_TRUE,
             .has_storage_16bit = f11.storageBuffer16BitAccess == vk.VK_TRUE,
             .has_storage_8bit = f12.storageBuffer8BitAccess == vk.VK_TRUE,
-            .has_coop_mat = enable_coop,
+            .has_coop_mat = enable_coop and (std.c.getenv("NANOVK_NO_COOPMAT") == null),
             .has_apple_frag_rc = (props2.properties.vendorID == 0x106B),
+            .has_pci_bus = chosen_pci.valid,
+            .pci_domain = chosen_pci.domain,
+            .pci_bus = chosen_pci.bus,
+            .pci_device = chosen_pci.device,
+            .pci_function = chosen_pci.function,
         };
         for (props2.properties.deviceName, 0..) |ch, i| {
             info.name[i] = @bitCast(ch);
@@ -982,6 +1170,12 @@ pub const VkCtx = struct {
                 .size = size,
             };
             vk.vkCmdCopyBuffer(self.ctx.cmd_buf, src.buffer, dst.buffer, 1, &region);
+        }
+
+        pub fn fillZero(self: *CmdBatch, dst: GpuBuf, off: u64, size: u64) void {
+            if (size == 0 or off >= dst.size) return;
+            const aligned = (size + 3) & ~@as(u64, 3);
+            vk.vkCmdFillBuffer(self.ctx.cmd_buf, dst.buffer, off, @min(aligned, dst.size - off), 0);
         }
 
         pub fn barrierTransferToCompute(self: *CmdBatch) void {

@@ -57,19 +57,46 @@ void main() {
     float routed_acc = 0.0;
     uint base_sk = s * 8u;
 
-    // 1-step software-pipelined PCIe prefetch: keep next expert's weights/scales in flight during dot+subgroupAdd!
-    uvec2 pw_cur;
-    float sc_cur, bi_cur;
-    load_down_q4(idx_b.v[base_sk], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
+    // 2-step software-pipelined weight prefetch: keep 2 upcoming experts in flight across GDDR7 latency!
+    bool use_cache = (p.cache_slot_addr != 0ul);
+    uvec2 pw0, pw1;
+    float sc0, bi0, sc1, bi1;
+    uint e0 = idx_b.v[base_sk + 0u];
+    uint e1 = idx_b.v[base_sk + 1u];
+    {
+        uint64_t sb0 = use_cache ? U64BufRO(p.cache_slot_addr).v[e0] : 0ul;
+        if (sb0 != 0ul) {
+            pw0 = Uvec2BufRO(sb0 + 0x120000ul).v[m * 32u + lane];
+            sc0 = bf16_to_f32(U16BufRO(sb0 + 0x1A0000ul).v[m * gpr + g]);
+            bi0 = bf16_to_f32(U16BufRO(sb0 + 0x1A8000ul).v[m * gpr + g]);
+        } else {
+            uint row0 = e0 * p.M + m;
+            pw0 = Uvec2BufRO(p.w_addr).v[row0 * 32u + lane];
+            sc0 = bf16_to_f32(U16BufRO(p.s_addr).v[row0 * gpr + g]);
+            bi0 = bf16_to_f32(U16BufRO(p.b_addr).v[row0 * gpr + g]);
+        }
+        uint64_t sb1 = use_cache ? U64BufRO(p.cache_slot_addr).v[e1] : 0ul;
+        if (sb1 != 0ul) {
+            pw1 = Uvec2BufRO(sb1 + 0x120000ul).v[m * 32u + lane];
+            sc1 = bf16_to_f32(U16BufRO(sb1 + 0x1A0000ul).v[m * gpr + g]);
+            bi1 = bf16_to_f32(U16BufRO(sb1 + 0x1A8000ul).v[m * gpr + g]);
+        } else {
+            uint row1 = e1 * p.M + m;
+            pw1 = Uvec2BufRO(p.w_addr).v[row1 * 32u + lane];
+            sc1 = bf16_to_f32(U16BufRO(p.s_addr).v[row1 * gpr + g]);
+            bi1 = bf16_to_f32(U16BufRO(p.b_addr).v[row1 * gpr + g]);
+        }
+    }
 
     for (uint k = 0u; k < 8u; ++k) {
         uint sk = base_sk + k;
-        uvec2 pw = pw_cur;
-        float sc = sc_cur;
-        float bi = bi_cur;
+        uvec2 pw = pw0;
+        float sc = sc0;
+        float bi = bi0;
+        pw0 = pw1; sc0 = sc1; bi0 = bi1;
 
-        if (k + 1u < 8u) {
-            load_down_q4(idx_b.v[sk + 1u], m, lane, g, gpr, pw_cur, sc_cur, bi_cur);
+        if (k + 2u < 8u) {
+            load_down_q4(idx_b.v[sk + 2u], m, lane, g, gpr, pw1, sc1, bi1);
         }
 
         uint xb = sk * wpr + lane * 2u;

@@ -1,0 +1,139 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA High-SM Discrete GPU (RTX 5090 / RDNA4) Zero-Smem Weight-Sharing Split-K=8 Even-S HC Down + Inject!
+// - Reads pre-normalized `hc_normed` directly from L1/L2 cache (64B smem -> max occupancy!).
+// - 8 subgroups split K=8192 (512 uvec4) into 8x 64 uvec4 -> ONLY 2 uvec4/lane, BOTH prefetched in parallel!
+// - Shares EVERY down_w / inj_w load across s0 and s1 (halves 81x HC weight reads on S=2,4,8,16!).
+// Dispatch: (has_inj ? 260 : 256, S / 2, 1), local_size_x = 256 (8 subgroups of 32 lanes).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t hyper_addr;
+    uint64_t hc_norm_addr;
+    uint64_t hc_normed_addr;
+    uint64_t down_w_addr;
+    uint64_t down_s_addr;
+    uint64_t down_b_addr;
+    uint64_t down_out_addr;
+    uint64_t inj_w_addr;
+    uint64_t inj_s_addr;
+    uint64_t inj_b_addr;
+    uint64_t inj_out_addr;
+    float eps;
+    uint _pad;
+} p;
+
+shared float s_sg0[8];
+shared float s_sg1[8];
+
+#define HC_HALF8_S2(WLO, WHI, XI0, XI1, SC, BI) { \
+    uvec4 xv0 = x_v4.v[(XI0)]; \
+    uvec4 xv1 = x_v4.v[(XI1)]; \
+    float d0_a, s0_a, d1_a, s1_a; \
+    { \
+        float q0 = float(((WLO) >>  0u) & 0xFFu); \
+        float q1 = float(((WLO) >>  8u) & 0xFFu); \
+        float q2 = float(((WLO) >> 16u) & 0xFFu); \
+        float q3 = float(((WLO) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat(xv0.x << 16u); \
+        float x1 = uintBitsToFloat(xv0.x & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat(xv0.y << 16u); \
+        float x3 = uintBitsToFloat(xv0.y & 0xFFFF0000u); \
+        d0_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_a = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat(xv1.x << 16u); \
+        x1 = uintBitsToFloat(xv1.x & 0xFFFF0000u); \
+        x2 = uintBitsToFloat(xv1.y << 16u); \
+        x3 = uintBitsToFloat(xv1.y & 0xFFFF0000u); \
+        d1_a = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_a = x0 + x1 + x2 + x3; \
+    } \
+    float d0_b, s0_b, d1_b, s1_b; \
+    { \
+        float q0 = float(((WHI) >>  0u) & 0xFFu); \
+        float q1 = float(((WHI) >>  8u) & 0xFFu); \
+        float q2 = float(((WHI) >> 16u) & 0xFFu); \
+        float q3 = float(((WHI) >> 24u) & 0xFFu); \
+        float x0 = uintBitsToFloat(xv0.z << 16u); \
+        float x1 = uintBitsToFloat(xv0.z & 0xFFFF0000u); \
+        float x2 = uintBitsToFloat(xv0.w << 16u); \
+        float x3 = uintBitsToFloat(xv0.w & 0xFFFF0000u); \
+        d0_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s0_b = x0 + x1 + x2 + x3; \
+        x0 = uintBitsToFloat(xv1.z << 16u); \
+        x1 = uintBitsToFloat(xv1.z & 0xFFFF0000u); \
+        x2 = uintBitsToFloat(xv1.w << 16u); \
+        x3 = uintBitsToFloat(xv1.w & 0xFFFF0000u); \
+        d1_b = x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3; \
+        s1_b = x0 + x1 + x2 + x3; \
+    } \
+    a0 = fma(d0_a + d0_b, (SC), fma(s0_a + s0_b, (BI), a0)); \
+    a1 = fma(d1_a + d1_b, (SC), fma(s1_a + s1_b, (BI), a1)); \
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint s0 = gl_WorkGroupID.y * 2u;
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31
+
+    bool is_inj = (wg >= 256u);
+    uint row = is_inj ? (wg - 256u) : wg;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.hc_normed_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(is_inj ? p.inj_w_addr : p.down_w_addr);
+    U16BufRO s_buf  = U16BufRO(is_inj ? p.inj_s_addr : p.down_s_addr);
+    U16BufRO b_buf  = U16BufRO(is_inj ? p.inj_b_addr : p.down_b_addr);
+
+    uint x0_base = s0 * 1024u;
+    uint x1_base = (s0 + 1u) * 1024u;
+    uint w_base = row * 512u;
+    uint g_base = row * 128u;
+    uint vi0 = sg * 64u + lane;
+    uint vi1 = vi0 + 32u;
+
+    // Issue BOTH weight/scale/bias loads simultaneously (1 GDDR7 latency trip for all K=8192!)
+    uvec4 ww0 = w_v4.v[w_base + vi0];
+    uvec4 ww1 = w_v4.v[w_base + vi1];
+    uint g0 = vi0 >> 2u;
+    uint g1 = vi1 >> 2u;
+    float sc0 = bf16_to_f32(s_buf.v[g_base + g0]);
+    float bi0 = bf16_to_f32(b_buf.v[g_base + g0]);
+    float sc1 = bf16_to_f32(s_buf.v[g_base + g1]);
+    float bi1 = bf16_to_f32(b_buf.v[g_base + g1]);
+
+    float a0 = 0.0;
+    float a1 = 0.0;
+    uint xo0 = vi0 << 1u;
+    HC_HALF8_S2(ww0.x, ww0.y, x0_base + xo0,      x1_base + xo0,      sc0, bi0)
+    HC_HALF8_S2(ww0.z, ww0.w, x0_base + xo0 + 1u, x1_base + xo0 + 1u, sc0, bi0)
+    uint xo1 = vi1 << 1u;
+    HC_HALF8_S2(ww1.x, ww1.y, x0_base + xo1,      x1_base + xo1,      sc1, bi1)
+    HC_HALF8_S2(ww1.z, ww1.w, x0_base + xo1 + 1u, x1_base + xo1 + 1u, sc1, bi1)
+#undef HC_HALF8_S2
+
+    float r0 = subgroupAdd(a0);
+    float r1 = subgroupAdd(a1);
+    if (lane == 0u) {
+        s_sg0[sg] = r0;
+        s_sg1[sg] = r1;
+    }
+    barrier();
+
+    if (gl_LocalInvocationID.x == 0u) {
+        float sum0 = ((s_sg0[0] + s_sg0[1]) + (s_sg0[2] + s_sg0[3])) + ((s_sg0[4] + s_sg0[5]) + (s_sg0[6] + s_sg0[7]));
+        float sum1 = ((s_sg1[0] + s_sg1[1]) + (s_sg1[2] + s_sg1[3])) + ((s_sg1[4] + s_sg1[5]) + (s_sg1[6] + s_sg1[7]));
+        float v0 = bf16_to_f32(f32_to_bf16(sum0)) * 0.25;
+        float v1 = bf16_to_f32(f32_to_bf16(sum1)) * 0.25;
+        if (is_inj) {
+            F32BufWO io = F32BufWO(p.inj_out_addr);
+            io.v[(s0 + 0u) * 4u + row] = 2.0 / (1.0 + exp(-v0));
+            io.v[(s0 + 1u) * 4u + row] = 2.0 / (1.0 + exp(-v1));
+        } else {
+            U16BufWO do_b = U16BufWO(p.down_out_addr);
+            do_b.v[(s0 + 0u) * 256u + row] = f32_to_bf16(v0 / (1.0 + exp(-v0)));
+            do_b.v[(s0 + 1u) * 256u + row] = f32_to_bf16(v1 / (1.0 + exp(-v1)));
+        }
+    }
+}

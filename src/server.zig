@@ -11,18 +11,24 @@ const prompt_lookup = @import("prompt_lookup.zig");
 const c = @cImport({
     @cInclude("arpa/inet.h");
     @cInclude("errno.h");
+    @cInclude("fcntl.h");
     @cInclude("netinet/in.h");
     @cInclude("netinet/tcp.h");
     @cInclude("signal.h");
     @cInclude("sys/socket.h");
+    @cInclude("sys/stat.h");
+    @cInclude("sys/time.h");
     @cInclude("time.h");
     @cInclude("unistd.h");
 });
 
 pub const ServeConfig = struct {
     model_dir: []const u8,
+    model_name: []const u8 = "qwen4-35b-a3b",
+    model_aliases: []const []const u8 = &.{},
+    gpu_pci_bus: ?[]const u8 = null,
     anec_dir: ?[]const u8 = null,
-    host: []const u8 = "0.0.0.0",
+    host: []const u8 = "127.0.0.1",
     port: u16 = 8098,
     max_ctx: u32 = 32768,
     default_temp: f32 = 0.6,
@@ -31,6 +37,68 @@ pub const ServeConfig = struct {
     default_max_tokens: u32 = 8192,
     use_mtp: bool = true,
     kv_q8: bool = false,
+    enable_prefix_cache: bool = true,
+    cors_origin: ?[]const u8 = null,
+    io_timeout_sec: u32 = 30,
+    max_body_bytes: usize = 16 * 1024 * 1024,
+};
+
+/// Wrapping allocator that cryptographically zeroes all freed or shrunk memory
+/// before returning it to the underlying allocator (prevents prompt/response residue in RAM).
+const ZeroingAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *ZeroingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) std.crypto.secureZero(u8, memory[new_len..]);
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) std.crypto.secureZero(u8, memory[new_len..]);
+        if (self.child.rawResize(memory, alignment, new_len, ret_addr)) return memory.ptr;
+        const new_ptr = self.child.rawAlloc(new_len, alignment, ret_addr) orelse return null;
+        const copy_len = @min(memory.len, new_len);
+        @memcpy(new_ptr[0..copy_len], memory[0..copy_len]);
+        std.crypto.secureZero(u8, memory);
+        self.child.rawFree(memory, alignment, ret_addr);
+        return new_ptr;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+const ApiMode = enum {
+    openai_chat,
+    openai_completions,
+    ollama_chat,
+    ollama_generate,
+
+    fn isOllama(self: ApiMode) bool {
+        return self == .ollama_chat or self == .ollama_generate;
+    }
 };
 
 fn nowNs() u64 {
@@ -52,43 +120,148 @@ fn writeAll(fd: c_int, data: []const u8) !void {
     }
 }
 
-fn sendHttpResponse(fd: c_int, status: []const u8, content_type: []const u8, body: []const u8) void {
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(
-        &hdr_buf,
-        "HTTP/1.1 {s}\r\n" ++
-            "Content-Type: {s}\r\n" ++
-            "Content-Length: {d}\r\n" ++
-            "Access-Control-Allow-Origin: *\r\n" ++
-            "Access-Control-Allow-Methods: *\r\n" ++
-            "Access-Control-Allow-Headers: *\r\n" ++
-            "Connection: close\r\n\r\n",
-        .{ status, content_type, body.len },
-    ) catch return;
+fn sendHttpResponse(fd: c_int, status: []const u8, content_type: []const u8, body: []const u8, cors_origin: ?[]const u8) void {
+    var hdr_buf: [768]u8 = undefined;
+    const hdr = if (cors_origin) |origin|
+        std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {s}\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Access-Control-Allow-Origin: {s}\r\n" ++
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{ status, content_type, body.len, origin },
+        ) catch return
+    else
+        std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {s}\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{ status, content_type, body.len },
+        ) catch return;
     writeAll(fd, hdr) catch return;
     if (body.len > 0) writeAll(fd, body) catch return;
 }
 
-fn sendJsonError(fd: c_int, allocator: std.mem.Allocator, status: []const u8, msg: []const u8) void {
+fn sendJsonError(fd: c_int, allocator: std.mem.Allocator, status: []const u8, msg: []const u8, cors_origin: ?[]const u8) void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     buf.appendSlice(allocator, "{\"error\":{\"message\":") catch return;
     chat_mod.appendJsonString(&buf, allocator, msg) catch return;
     buf.appendSlice(allocator, ",\"type\":\"invalid_request_error\"}}") catch return;
-    sendHttpResponse(fd, status, "application/json", buf.items);
+    sendHttpResponse(fd, status, "application/json", buf.items, cors_origin);
 }
 
-fn sendSseHeaders(fd: c_int) !void {
-    const hdr =
-        "HTTP/1.1 200 OK\r\n" ++
-        "Content-Type: text/event-stream\r\n" ++
-        "Cache-Control: no-cache\r\n" ++
-        "X-Accel-Buffering: no\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
-        "Access-Control-Allow-Methods: *\r\n" ++
-        "Access-Control-Allow-Headers: *\r\n" ++
-        "Connection: close\r\n\r\n";
+fn sendStreamHeaders(fd: c_int, content_type: []const u8, cors_origin: ?[]const u8) !void {
+    var hdr_buf: [768]u8 = undefined;
+    const hdr = if (cors_origin) |origin|
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "X-Accel-Buffering: no\r\n" ++
+                "Access-Control-Allow-Origin: {s}\r\n" ++
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{ content_type, origin },
+        )
+    else
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "X-Accel-Buffering: no\r\n" ++
+                "Connection: close\r\n\r\n",
+            .{content_type},
+        );
     try writeAll(fd, hdr);
+}
+
+fn sendSseHeaders(fd: c_int, cors_origin: ?[]const u8) !void {
+    try sendStreamHeaders(fd, "text/event-stream", cors_origin);
+}
+
+fn sendNdjsonHeaders(fd: c_int, cors_origin: ?[]const u8) !void {
+    try sendStreamHeaders(fd, "application/x-ndjson", cors_origin);
+}
+
+fn formatIso8601Utc(sec_i64: i64, buf: *[32]u8) []const u8 {
+    const sec: u64 = if (sec_i64 > 0) @intCast(sec_i64) else 0;
+    const es = std.time.epoch.EpochSeconds{ .secs = sec };
+    const ed = es.getEpochDay();
+    const yd = ed.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
+fn computeModelDigest(allocator: std.mem.Allocator, model_dir: []const u8) [64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    const idx_path = std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir}) catch null;
+    defer if (idx_path) |p| allocator.free(p);
+    var hashed_file = false;
+    if (idx_path) |p| {
+        if (allocator.dupeZ(u8, p)) |pz| {
+            defer allocator.free(pz);
+            const fd = c.open(pz.ptr, c.O_RDONLY);
+            if (fd >= 0) {
+                defer _ = c.close(fd);
+                var tmp: [16384]u8 = undefined;
+                while (true) {
+                    const n = c.read(fd, &tmp, tmp.len);
+                    if (n <= 0) break;
+                    hasher.update(tmp[0..@intCast(n)]);
+                }
+                hashed_file = true;
+            }
+        } else |_| {}
+    }
+    if (!hashed_file) hasher.update(model_dir);
+    var digest_bytes: [32]u8 = undefined;
+    hasher.final(&digest_bytes);
+    return std.fmt.bytesToHex(digest_bytes, .lower);
+}
+
+/// Cleans model output when Ollama `format: "json"` is requested:
+/// trims whitespace, unwraps ```json ... ``` fences, and extracts a top-level JSON object/array if wrapped in prose.
+fn cleanJsonContent(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "```")) {
+        if (std.mem.indexOfScalar(u8, s, '\n')) |nl| {
+            s = s[nl + 1 ..];
+            if (std.mem.lastIndexOf(u8, s, "```")) |end_fence| {
+                s = s[0..end_fence];
+            }
+            s = std.mem.trim(u8, s, " \t\r\n");
+        }
+    }
+    if (s.len == 0 or s[0] == '{' or s[0] == '[') return s;
+    const obj_start = std.mem.indexOfScalar(u8, s, '{');
+    const arr_start = std.mem.indexOfScalar(u8, s, '[');
+    if (obj_start != null and (arr_start == null or obj_start.? < arr_start.?)) {
+        if (std.mem.lastIndexOfScalar(u8, s, '}')) |end_i| {
+            if (end_i > obj_start.?) return s[obj_start.? .. end_i + 1];
+        }
+    } else if (arr_start) |as| {
+        if (std.mem.lastIndexOfScalar(u8, s, ']')) |end_i| {
+            if (end_i > as) return s[as .. end_i + 1];
+        }
+    }
+    return s;
 }
 
 const HttpRequest = struct {
@@ -122,18 +295,18 @@ fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int) !HttpRequest {
-    const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
+fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int, max_req_bytes: usize) !HttpRequest {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     var tmp: [16384]u8 = undefined;
+    defer std.crypto.secureZero(u8, &tmp);
     var header_end: ?usize = null;
     while (header_end == null) {
         const n = c.read(fd, &tmp, tmp.len);
         if (n <= 0) return error.ConnectionClosed;
         try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
-        if (buf.items.len > MAX_REQ_BYTES) return error.RequestTooLarge;
+        if (buf.items.len > max_req_bytes) return error.RequestTooLarge;
         if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |pos| {
             header_end = pos + 4;
         }
@@ -173,7 +346,7 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int) !HttpRequest {
             const n = c.read(fd, &tmp, tmp.len);
             if (n <= 0) break;
             try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
-            if (buf.items.len > MAX_REQ_BYTES) return error.RequestTooLarge;
+            if (buf.items.len > max_req_bytes) return error.RequestTooLarge;
         }
         const decoded = try decodeChunked(allocator, buf.items[h_end..]);
         errdefer allocator.free(decoded);
@@ -184,11 +357,12 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int) !HttpRequest {
         };
     } else {
         const want = content_len orelse 0;
-        if (want > MAX_REQ_BYTES) return error.RequestTooLarge;
+        if (want > max_req_bytes) return error.RequestTooLarge;
         while (buf.items.len < h_end + want) {
             const n = c.read(fd, &tmp, tmp.len);
             if (n <= 0) return error.ConnectionClosed;
             try buf.appendSlice(allocator, tmp[0..@intCast(n)]);
+            if (buf.items.len > max_req_bytes + h_end) return error.RequestTooLarge;
         }
         return HttpRequest{
             .method = try allocator.dupe(u8, method_s),
@@ -448,6 +622,7 @@ const ServerState = struct {
     lookup_idx: prompt_lookup.PromptLookupIndex,
     req_counter: u64 = 0,
     started_at: i64,
+    model_digest: [64]u8,
 
     fn deinit(self: *ServerState) void {
         self.lookup_idx.deinit(self.allocator);
@@ -499,24 +674,30 @@ fn getOptU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
 const SseWriter = struct {
     allocator: std.mem.Allocator,
     fd: c_int,
+    mode: ApiMode,
+    model_name: []const u8,
     prefix: []u8,
     buf: std.ArrayList(u8) = .empty,
 
-    fn init(allocator: std.mem.Allocator, fd: c_int, cmpl_id: []const u8, created: i64, model_name: []const u8) !SseWriter {
+    fn init(allocator: std.mem.Allocator, fd: c_int, mode: ApiMode, cmpl_id: []const u8, created: i64, model_name: []const u8) !SseWriter {
         var pre: std.ArrayList(u8) = .empty;
         errdefer pre.deinit(allocator);
-        try pre.appendSlice(allocator, "data: {\"id\":");
-        try chat_mod.appendJsonString(&pre, allocator, cmpl_id);
-        var hdr_buf: [128]u8 = undefined;
-        const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
-        try pre.appendSlice(allocator, hdr);
-        try chat_mod.appendJsonString(&pre, allocator, model_name);
-        try pre.appendSlice(allocator, ",\"system_fingerprint\":\"nanovk\",\"choices\":[{\"index\":0,\"delta\":{");
+        if (!mode.isOllama()) {
+            try pre.appendSlice(allocator, "data: {\"id\":");
+            try chat_mod.appendJsonString(&pre, allocator, cmpl_id);
+            var hdr_buf: [128]u8 = undefined;
+            const hdr = try std.fmt.bufPrint(&hdr_buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
+            try pre.appendSlice(allocator, hdr);
+            try chat_mod.appendJsonString(&pre, allocator, model_name);
+            try pre.appendSlice(allocator, ",\"system_fingerprint\":\"nanovk\",\"choices\":[{\"index\":0,\"delta\":{");
+        }
         var buf: std.ArrayList(u8) = .empty;
         try buf.ensureTotalCapacity(allocator, 2048);
         return .{
             .allocator = allocator,
             .fd = fd,
+            .mode = mode,
+            .model_name = model_name,
             .prefix = try pre.toOwnedSlice(allocator),
             .buf = buf,
         };
@@ -536,6 +717,46 @@ const SseWriter = struct {
     ) !void {
         const out = &self.buf;
         const alloc = self.allocator;
+        if (self.mode.isOllama()) {
+            if (finish_reason != null) return; // Ollama final chunk emitted with counts/durations after loop
+            var ts_buf: [32]u8 = undefined;
+            const ts_str = formatIso8601Utc(unixSec(), &ts_buf);
+            try out.appendSlice(alloc, "{\"model\":");
+            try chat_mod.appendJsonString(out, alloc, self.model_name);
+            try out.appendSlice(alloc, ",\"created_at\":\"");
+            try out.appendSlice(alloc, ts_str);
+            if (self.mode == .ollama_generate) {
+                try out.appendSlice(alloc, "\",\"response\":");
+                try chat_mod.appendJsonString(out, alloc, content orelse "");
+                if (reasoning) |r| {
+                    try out.appendSlice(alloc, ",\"thinking\":");
+                    try chat_mod.appendJsonString(out, alloc, r);
+                }
+                try out.appendSlice(alloc, ",\"done\":false}\n");
+            } else {
+                try out.appendSlice(alloc, "\",\"message\":{\"role\":\"assistant\",\"content\":");
+                try chat_mod.appendJsonString(out, alloc, content orelse "");
+                if (reasoning) |r| {
+                    try out.appendSlice(alloc, ",\"thinking\":");
+                    try chat_mod.appendJsonString(out, alloc, r);
+                }
+                if (tool_call) |tc| {
+                    try out.appendSlice(alloc, ",\"tool_calls\":[{\"function\":{\"name\":");
+                    try chat_mod.appendJsonString(out, alloc, tc.name);
+                    try out.appendSlice(alloc, ",\"arguments\":");
+                    const trimmed = std.mem.trim(u8, tc.args, " \t\r\n");
+                    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+                        try out.appendSlice(alloc, trimmed);
+                    } else {
+                        try out.appendSlice(alloc, "{}");
+                    }
+                    try out.appendSlice(alloc, "}}]");
+                }
+                try out.appendSlice(alloc, "},\"done\":false}\n");
+            }
+            return;
+        }
+
         try out.appendSlice(alloc, self.prefix);
 
         var wrote_field = false;
@@ -610,6 +831,7 @@ fn writeSseUsageChunk(
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
+    expose_cached: bool,
 ) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -620,11 +842,18 @@ fn writeSseUsageChunk(
     const mid = try std.fmt.bufPrint(&buf, ",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":", .{created});
     try out.appendSlice(allocator, mid);
     try chat_mod.appendJsonString(&out, allocator, model_name);
-    const tail = try std.fmt.bufPrint(
-        &buf,
-        ",\"system_fingerprint\":\"nanovk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\n",
-        .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens },
-    );
+    const tail = if (expose_cached)
+        try std.fmt.bufPrint(
+            &buf,
+            ",\"system_fingerprint\":\"nanovk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\n",
+            .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens },
+        )
+    else
+        try std.fmt.bufPrint(
+            &buf,
+            ",\"system_fingerprint\":\"nanovk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
+            .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
+        );
     try out.appendSlice(allocator, tail);
     try writeAll(fd, out.items);
 }
@@ -654,7 +883,7 @@ fn prefillWithCache(
             }
         }
     }
-    const want_sys_ckpt = (sys_end >= 64 and sys_end < prompt.len and cached_len < sys_end);
+    const want_sys_ckpt = st.cfg.enable_prefix_cache and (sys_end >= 64 and sys_end < prompt.len and cached_len < sys_end);
 
     var off = cached_len;
     var last_used_prefill_buf = false;
@@ -723,57 +952,113 @@ fn prefillWithCache(
     }
 
     // Save end-of-prompt checkpoint in slot 1 only for longer prompts (>= 128 tok) so short-prompt TTFT stays minimal!
-    if (prompt.len >= 128) {
+    if (st.cfg.enable_prefix_cache and prompt.len >= 128) {
         st.prefix_cache.saveSlot(1, m, prompt);
     }
     return .{ .logits_from_prefill_buf = last_used_prefill_buf, .greedy_tok = last_greedy, .last_chunk_len = last_chunk_len };
 }
 
-fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_completions: bool) void {
-    const allocator = st.allocator;
+fn handleChatCompletions(st: *ServerState, req_alloc: std.mem.Allocator, fd: c_int, body: []const u8, mode: ApiMode) void {
+    const allocator = req_alloc;
+    const cors = st.cfg.cors_origin;
+    const is_ollama = mode.isOllama();
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
-        sendJsonError(fd, allocator, "400 Bad Request", "Invalid JSON request body");
+        sendJsonError(fd, allocator, "400 Bad Request", "Invalid JSON request body", cors);
         return;
     };
     defer parsed.deinit();
 
     if (parsed.value != .object) {
-        sendJsonError(fd, allocator, "400 Bad Request", "Request body must be a JSON object");
+        sendJsonError(fd, allocator, "400 Bad Request", "Request body must be a JSON object", cors);
         return;
     }
     const obj = parsed.value.object;
 
-    const model_name = getOptString(obj, "model") orelse "default_model";
-    const stream = getOptBool(obj, "stream") orelse false;
+    const model_name = getOptString(obj, "model") orelse st.cfg.model_name;
+
+    // Handle Ollama keep_alive/unload no-op requests (e.g. POST /api/generate {"model": ..., "keep_alive": 0} with no prompt)
+    if (is_ollama and obj.get("prompt") == null and obj.get("messages") == null) {
+        if (!st.cfg.enable_prefix_cache) {
+            st.lookup_idx.reset();
+            st.model.scrubSessionMemory();
+        }
+        var ts_b: [32]u8 = undefined;
+        const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(allocator);
+        resp.appendSlice(allocator, "{\"model\":") catch return;
+        chat_mod.appendJsonString(&resp, allocator, model_name) catch return;
+        resp.appendSlice(allocator, ",\"created_at\":\"") catch return;
+        resp.appendSlice(allocator, ts_str) catch return;
+        if (mode == .ollama_chat) {
+            resp.appendSlice(allocator, "\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"unload\"}") catch return;
+        } else {
+            resp.appendSlice(allocator, "\",\"response\":\"\",\"done\":true,\"done_reason\":\"unload\"}") catch return;
+        }
+        sendHttpResponse(fd, "200 OK", "application/json", resp.items, cors);
+        return;
+    }
+
+    const stream = getOptBool(obj, "stream") orelse is_ollama;
     var include_usage = false;
     if (obj.get("stream_options")) |so| {
         if (so == .object) include_usage = getOptBool(so.object, "include_usage") orelse false;
     }
 
-    const max_tokens: u32 = getOptU32(obj, "max_completion_tokens") orelse
-        getOptU32(obj, "max_tokens") orelse st.cfg.default_max_tokens;
+    // Parse optional Ollama `options` object (takes priority in Ollama mode, falls back to top-level/defaults)
+    const opts_map: ?std.json.ObjectMap = if (obj.get("options")) |ov| (if (ov == .object) ov.object else null) else null;
+
+    var max_tokens: u32 = st.cfg.default_max_tokens;
+    if (opts_map) |om| {
+        if (om.get("num_predict")) |np| {
+            if (np == .integer and np.integer > 0) {
+                max_tokens = @intCast(@min(np.integer, std.math.maxInt(u32)));
+            }
+        }
+    }
+    if (getOptU32(obj, "max_completion_tokens")) |mt| {
+        max_tokens = mt;
+    } else if (getOptU32(obj, "max_tokens")) |mt| {
+        max_tokens = mt;
+    }
 
     const s_cfg = sampler.SampleConfig{
-        .temperature = getOptFloat(obj, "temperature") orelse st.cfg.default_temp,
-        .top_p = getOptFloat(obj, "top_p") orelse st.cfg.default_top_p,
-        .top_k = getOptU32(obj, "top_k") orelse st.cfg.default_top_k,
-        .min_p = getOptFloat(obj, "min_p") orelse 0.0,
-        .repetition_penalty = getOptFloat(obj, "repetition_penalty") orelse 1.0,
-        .presence_penalty = getOptFloat(obj, "presence_penalty") orelse 0.0,
-        .frequency_penalty = getOptFloat(obj, "frequency_penalty") orelse 0.0,
+        .temperature = (if (opts_map) |om| getOptFloat(om, "temperature") else null) orelse getOptFloat(obj, "temperature") orelse st.cfg.default_temp,
+        .top_p = (if (opts_map) |om| getOptFloat(om, "top_p") else null) orelse getOptFloat(obj, "top_p") orelse st.cfg.default_top_p,
+        .top_k = (if (opts_map) |om| getOptU32(om, "top_k") else null) orelse getOptU32(obj, "top_k") orelse st.cfg.default_top_k,
+        .min_p = (if (opts_map) |om| getOptFloat(om, "min_p") else null) orelse getOptFloat(obj, "min_p") orelse 0.0,
+        .repetition_penalty = (if (opts_map) |om| getOptFloat(om, "repeat_penalty") else null) orelse getOptFloat(obj, "repetition_penalty") orelse 1.0,
+        .presence_penalty = (if (opts_map) |om| getOptFloat(om, "presence_penalty") else null) orelse getOptFloat(obj, "presence_penalty") orelse 0.0,
+        .frequency_penalty = (if (opts_map) |om| getOptFloat(om, "frequency_penalty") else null) orelse getOptFloat(obj, "frequency_penalty") orelse 0.0,
     };
-    const seed_val: u64 = getOptU64(obj, "seed") orelse nowNs();
+    const seed_val: u64 = (if (opts_map) |om| getOptU64(om, "seed") else null) orelse getOptU64(obj, "seed") orelse nowNs();
     var rng = std.Random.Xoshiro256.init(seed_val);
 
-    // Parse optional custom stop strings
+    // Detect Ollama JSON format request (`"format": "json"` or JSON Schema object)
+    var want_json_format = false;
+    if (obj.get("format")) |fv| {
+        if (fv == .string and std.ascii.eqlIgnoreCase(fv.string, "json")) {
+            want_json_format = true;
+        } else if (fv == .object) {
+            want_json_format = true;
+        }
+    }
+
+    // Parse optional custom stop strings (from top-level `stop` and Ollama `options.stop`)
     var stop_strs: std.ArrayList([]const u8) = .empty;
     defer stop_strs.deinit(allocator);
-    if (obj.get("stop")) |sv| {
-        if (sv == .string and sv.string.len > 0) {
-            stop_strs.append(allocator, sv.string) catch {};
-        } else if (sv == .array) {
-            for (sv.array.items) |it| {
-                if (it == .string and it.string.len > 0) stop_strs.append(allocator, it.string) catch {};
+    const stop_sources = [_]?std.json.Value{
+        obj.get("stop"),
+        if (opts_map) |om| om.get("stop") else null,
+    };
+    for (stop_sources) |sv_opt| {
+        if (sv_opt) |sv| {
+            if (sv == .string and sv.string.len > 0) {
+                stop_strs.append(allocator, sv.string) catch {};
+            } else if (sv == .array) {
+                for (sv.array.items) |it| {
+                    if (it == .string and it.string.len > 0) stop_strs.append(allocator, it.string) catch {};
+                }
             }
         }
     }
@@ -783,15 +1068,35 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     var sys_end: usize = 0;
     var starts_in_reasoning = false;
     const tools_val = obj.get("tools");
+    const is_raw_completions: bool = (mode == .openai_completions) or (mode == .ollama_generate and (getOptBool(obj, "raw") orelse false));
+
+    // Resolve thinking flags across OpenAI (`enable_thinking`, `reasoning_effort`, `chat_template_kwargs`) and Ollama (`think`)
+    var enable_thinking: ?bool = getOptBool(obj, "enable_thinking");
+    var reasoning_effort: ?[]const u8 = getOptString(obj, "reasoning_effort");
+    var preserve_thinking: bool = true;
+    if (obj.get("think")) |tv| {
+        if (tv == .bool) {
+            enable_thinking = tv.bool;
+        } else if (tv == .string) {
+            reasoning_effort = tv.string;
+        }
+    }
+    if (obj.get("chat_template_kwargs")) |ctk| {
+        if (ctk == .object) {
+            if (getOptBool(ctk.object, "enable_thinking")) |b| enable_thinking = b;
+            if (getOptString(ctk.object, "reasoning_effort")) |s| reasoning_effort = s;
+            if (getOptBool(ctk.object, "preserve_thinking")) |b| preserve_thinking = b;
+        }
+    }
 
     if (is_raw_completions) {
         const pv = obj.get("prompt") orelse {
-            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'prompt'");
+            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'prompt'", cors);
             return;
         };
         if (pv == .string) {
             prompt_ids = st.tok.encode(allocator, pv.string, true) catch {
-                sendJsonError(fd, allocator, "500 Internal Server Error", "Tokenization failed");
+                sendJsonError(fd, allocator, "500 Internal Server Error", "Tokenization failed", cors);
                 return;
             };
         } else if (pv == .array) {
@@ -804,24 +1109,55 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
             }
             prompt_ids = list.toOwnedSlice(allocator) catch return;
         } else {
-            sendJsonError(fd, allocator, "400 Bad Request", "Invalid 'prompt' type");
+            sendJsonError(fd, allocator, "400 Bad Request", "Invalid 'prompt' type", cors);
             return;
         }
-    } else {
-        const msgs_val = obj.get("messages") orelse {
-            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'messages'");
+    } else if (mode == .ollama_generate) {
+        const pv = getOptString(obj, "prompt") orelse {
+            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'prompt'", cors);
             return;
         };
-        var enable_thinking: ?bool = getOptBool(obj, "enable_thinking");
-        var reasoning_effort: ?[]const u8 = getOptString(obj, "reasoning_effort");
-        var preserve_thinking: bool = true;
-        if (obj.get("chat_template_kwargs")) |ctk| {
-            if (ctk == .object) {
-                if (getOptBool(ctk.object, "enable_thinking")) |b| enable_thinking = b;
-                if (getOptString(ctk.object, "reasoning_effort")) |s| reasoning_effort = s;
-                if (getOptBool(ctk.object, "preserve_thinking")) |b| preserve_thinking = b;
+        // Render Ollama /api/generate via chat template (with optional `system`)
+        var synth_arr = std.json.Array.init(allocator);
+        defer synth_arr.deinit();
+        var sys_obj: std.json.ObjectMap = .empty;
+        defer sys_obj.deinit(allocator);
+        if (getOptString(obj, "system")) |sys_str| {
+            if (sys_str.len > 0) {
+                sys_obj.put(allocator, "role", .{ .string = "system" }) catch return;
+                sys_obj.put(allocator, "content", .{ .string = sys_str }) catch return;
+                synth_arr.append(.{ .object = sys_obj }) catch return;
             }
         }
+        var usr_obj: std.json.ObjectMap = .empty;
+        defer usr_obj.deinit(allocator);
+        usr_obj.put(allocator, "role", .{ .string = "user" }) catch return;
+        usr_obj.put(allocator, "content", .{ .string = pv }) catch return;
+        synth_arr.append(.{ .object = usr_obj }) catch return;
+
+        const rendered = chat_mod.renderChatPrompt(
+            allocator,
+            &st.tok,
+            .{ .array = synth_arr },
+            null,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+            true,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Chat template error: {s}", .{@errorName(err)}) catch "Invalid generate prompt";
+            sendJsonError(fd, allocator, "400 Bad Request", emsg, cors);
+            return;
+        };
+        prompt_ids = rendered.ids;
+        sys_end = rendered.sys_end;
+        starts_in_reasoning = rendered.starts_in_reasoning;
+    } else {
+        const msgs_val = obj.get("messages") orelse {
+            sendJsonError(fd, allocator, "400 Bad Request", "Missing 'messages'", cors);
+            return;
+        };
         const rendered = chat_mod.renderChatPrompt(
             allocator,
             &st.tok,
@@ -834,7 +1170,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         ) catch |err| {
             var ebuf: [128]u8 = undefined;
             const emsg = std.fmt.bufPrint(&ebuf, "Chat template error: {s}", .{@errorName(err)}) catch "Invalid chat messages";
-            sendJsonError(fd, allocator, "400 Bad Request", emsg);
+            sendJsonError(fd, allocator, "400 Bad Request", emsg, cors);
             return;
         };
         prompt_ids = rendered.ids;
@@ -844,11 +1180,11 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     defer allocator.free(prompt_ids);
 
     if (prompt_ids.len == 0) {
-        sendJsonError(fd, allocator, "400 Bad Request", "Empty prompt");
+        sendJsonError(fd, allocator, "400 Bad Request", "Empty prompt", cors);
         return;
     }
     if (prompt_ids.len + 4 >= st.model.max_ctx) {
-        sendJsonError(fd, allocator, "400 Bad Request", "Prompt exceeds max_ctx");
+        sendJsonError(fd, allocator, "400 Bad Request", "Prompt exceeds max_ctx", cors);
         return;
     }
 
@@ -858,8 +1194,18 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     const cmpl_id = std.fmt.bufPrint(&id_buf, "chatcmpl-nano-{d}-{x}", .{ st.req_counter, @as(u32, @truncate(nowNs())) }) catch "chatcmpl-nano";
 
     if (stream) {
-        sendSseHeaders(fd) catch return;
+        if (is_ollama) {
+            sendNdjsonHeaders(fd, cors) catch return;
+        } else {
+            sendSseHeaders(fd, cors) catch return;
+        }
     }
+
+    // In stateless/PHI mode (--no-prefix-cache), always scrub GPU + lookup state when request finishes (even on early error/disconnect).
+    defer if (!st.cfg.enable_prefix_cache) {
+        st.lookup_idx.reset();
+        st.model.scrubSessionMemory();
+    };
 
     // 1. Prefix KV/GDN cache lookup + chunked prefill
     // Enable GPU candidate compaction when sampling with temperature > 0 and no penalties!
@@ -868,13 +1214,19 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     defer st.model.setCandDelta(0.0);
 
     const t_pre0 = nowNs();
-    const cached_tokens = st.prefix_cache.restoreLongestPrefix(&st.model, prompt_ids);
+    const cached_tokens: usize = if (st.cfg.enable_prefix_cache)
+        st.prefix_cache.restoreLongestPrefix(&st.model, prompt_ids)
+    else blk: {
+        if (st.model.pos > 0 or st.model.mtp_pos > 0) st.model.resetCache();
+        break :blk 0;
+    };
     const use_mtp = st.cfg.use_mtp and st.model.mtp != null and !s_cfg.hasPenalties();
-    const pre_res = prefillWithCache(st, fd, stream, prompt_ids, cached_tokens, sys_end, use_mtp) catch |err| {
+    const pre_res = prefillWithCache(st, fd, stream and !is_ollama, prompt_ids, cached_tokens, sys_end, use_mtp) catch |err| {
         std.debug.print("[req] prefill error: {s}\n", .{@errorName(err)});
         return;
     };
-    const prefill_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+    const prefill_ns = nowNs() - t_pre0;
+    const prefill_ms = @as(f64, @floatFromInt(prefill_ns)) / 1e6;
     if (st.req_counter == 1) _ = st.model.syncHotExperts();
 
     // Track seen token counts (for optional repetition/presence/frequency penalties)
@@ -921,7 +1273,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     defer parser.deinit();
 
     var sse_writer: ?SseWriter = if (stream)
-        (SseWriter.init(allocator, fd, cmpl_id, created, model_name) catch return)
+        (SseWriter.init(allocator, fd, mode, cmpl_id, created, model_name) catch return)
     else
         null;
     defer if (sse_writer) |*sw| sw.deinit();
@@ -935,6 +1287,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     const emitToken = struct {
         fn run(
             tok_id: u32,
+            alloc_in: std.mem.Allocator,
             st_in: *ServerState,
             sw_in: ?*SseWriter,
             is_raw: bool,
@@ -952,7 +1305,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         ) !void {
             comp_cnt.* += 1;
             if (has_pen) {
-                const gop = try seen.getOrPut(st_in.allocator, tok_id);
+                const gop = try seen.getOrPut(alloc_in, tok_id);
                 gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
             }
             if (is_raw) {
@@ -962,7 +1315,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     return;
                 }
                 const piece = st_in.tok.tokenBytes(tok_id);
-                try f_cont.appendSlice(st_in.allocator, piece);
+                try f_cont.appendSlice(alloc_in, piece);
                 if (sw_in) |sw| try sw.appendDelta(null, piece, null, null);
                 return;
             }
@@ -975,11 +1328,11 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     fin_in.* = if (p_in.emitted_tool_calls > 0) "tool_calls" else "stop";
                 },
                 .reasoning_delta => |txt| {
-                    try f_reas.appendSlice(st_in.allocator, txt);
+                    try f_reas.appendSlice(alloc_in, txt);
                     if (sw_in) |sw| try sw.appendDelta(txt, null, null, null);
                 },
                 .content_delta => |txt| {
-                    try f_cont.appendSlice(st_in.allocator, txt);
+                    try f_cont.appendSlice(alloc_in, txt);
                     for (stops) |ss| {
                         if (std.mem.endsWith(u8, f_cont.items, ss)) {
                             stopped_in.* = true;
@@ -991,7 +1344,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 },
                 .tool_call => |tc_const| {
                     var tc = tc_const;
-                    defer tc.deinit(st_in.allocator);
+                    defer tc.deinit(alloc_in);
                     const idx = tc_seq_in.*;
                     tc_seq_in.* += 1;
                     var cid_buf: [48]u8 = undefined;
@@ -1004,10 +1357,10 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                             .args = tc.arguments_json,
                         }, null);
                     } else {
-                        try f_tcs.append(st_in.allocator, .{
-                            .id = try st_in.allocator.dupe(u8, cid),
-                            .name = try st_in.allocator.dupe(u8, tc.name),
-                            .args = try st_in.allocator.dupe(u8, tc.arguments_json),
+                        try f_tcs.append(alloc_in, .{
+                            .id = try alloc_in.dupe(u8, cid),
+                            .name = try alloc_in.dupe(u8, tc.name),
+                            .args = try alloc_in.dupe(u8, tc.arguments_json),
                         });
                     }
                 },
@@ -1024,7 +1377,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
     // Emit the first token sampled from prefill
     if (max_tokens > 0) {
-        emitToken(cur_tok, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+        emitToken(cur_tok, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
             stopped = true;
         };
         if (sw_ptr) |sw| sw.flush() catch {
@@ -1133,13 +1486,13 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 for (0..n_acc) |j| {
                     all_tokens.append(allocator, ng_draft[j]) catch {};
                     if (!stopped and completion_tokens < max_tokens) {
-                        emitToken(ng_draft[j], st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        emitToken(ng_draft[j], allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                             stopped = true;
                         };
                     }
                 }
                 if (!stopped and completion_tokens < max_tokens) {
-                    emitToken(bonus, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(bonus, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                 }
@@ -1222,11 +1575,11 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     all_tokens.append(allocator, cur_tok) catch {};
                     all_tokens.append(allocator, tok1) catch {};
 
-                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok1, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                     if (!stopped and completion_tokens < max_tokens) {
-                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        emitToken(tok2, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                             stopped = true;
                         };
                     }
@@ -1272,7 +1625,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     st.model.mtp_pos = pos0;
                     all_tokens.append(allocator, cur_tok) catch {};
 
-                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok1, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                     if (sw_ptr) |sw| sw.flush() catch {
@@ -1353,16 +1706,16 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     all_tokens.append(allocator, tok1) catch {};
                     all_tokens.append(allocator, tok2) catch {};
 
-                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok1, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                     if (!stopped and completion_tokens < max_tokens) {
-                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        emitToken(tok2, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                             stopped = true;
                         };
                     }
                     if (!stopped and completion_tokens < max_tokens) {
-                        emitToken(tok3, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        emitToken(tok3, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                             stopped = true;
                         };
                     }
@@ -1413,11 +1766,11 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     all_tokens.append(allocator, cur_tok) catch {};
                     all_tokens.append(allocator, tok1) catch {};
 
-                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok1, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                     if (!stopped and completion_tokens < max_tokens) {
-                        emitToken(tok2, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                        emitToken(tok2, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                             stopped = true;
                         };
                     }
@@ -1447,7 +1800,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                     st.model.mtp_pos = pos0;
                     all_tokens.append(allocator, cur_tok) catch {};
 
-                    emitToken(tok1, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+                    emitToken(tok1, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                         stopped = true;
                     };
                     if (sw_ptr) |sw| sw.flush() catch {
@@ -1485,7 +1838,7 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
                 break :blk d.sample(&rng);
             };
 
-            emitToken(next_tok, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
+            emitToken(next_tok, allocator, st, sw_ptr, is_raw_completions, &parser, &full_reasoning, &full_content, &full_tcs, &tc_seq, stop_strs.items, &seen_counts, s_cfg.hasPenalties(), &completion_tokens, &stopped, &finish_reason) catch {
                 stopped = true;
             };
             if (sw_ptr) |sw| sw.flush() catch {
@@ -1495,31 +1848,59 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
         }
     }
 
-    const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
+    const gen_ns = nowNs() - t_gen0;
+    const gen_ms = @as(f64, @floatFromInt(gen_ns)) / 1e6;
     const gen_tok_s = if (gen_ms > 0.0 and completion_tokens > 0) @as(f64, @floatFromInt(completion_tokens)) / (gen_ms / 1000.0) else 0.0;
     const acc_pct = if (mtp_drafted > 0) @as(f64, @floatFromInt(mtp_accepted)) * 100.0 / @as(f64, @floatFromInt(mtp_drafted)) else 0.0;
 
     if (stream) {
-        if (sw_ptr) |sw| {
-            sw.appendDelta(null, null, null, finish_reason) catch {};
-            sw.flush() catch {};
+        if (is_ollama) {
+            if (sw_ptr) |sw| sw.flush() catch {};
+            var done_buf: std.ArrayList(u8) = .empty;
+            defer done_buf.deinit(allocator);
+            var ts_b: [32]u8 = undefined;
+            const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+            done_buf.appendSlice(allocator, "{\"model\":") catch {};
+            chat_mod.appendJsonString(&done_buf, allocator, model_name) catch {};
+            done_buf.appendSlice(allocator, ",\"created_at\":\"") catch {};
+            done_buf.appendSlice(allocator, ts_str) catch {};
+            if (mode == .ollama_generate) {
+                done_buf.appendSlice(allocator, "\",\"response\":\"\"") catch {};
+            } else {
+                done_buf.appendSlice(allocator, "\",\"message\":{\"role\":\"assistant\",\"content\":\"\"}") catch {};
+            }
+            var tb: [320]u8 = undefined;
+            const tail_s = std.fmt.bufPrint(
+                &tb,
+                ",\"done\":true,\"done_reason\":\"{s}\",\"total_duration\":{d},\"load_duration\":0,\"prompt_eval_count\":{d},\"prompt_eval_duration\":{d},\"eval_count\":{d},\"eval_duration\":{d}}}\n",
+                .{ finish_reason, prefill_ns + gen_ns, prompt_ids.len, prefill_ns, completion_tokens, gen_ns },
+            ) catch "";
+            done_buf.appendSlice(allocator, tail_s) catch {};
+            writeAll(fd, done_buf.items) catch {};
+        } else {
+            if (sw_ptr) |sw| {
+                sw.appendDelta(null, null, null, finish_reason) catch {};
+                sw.flush() catch {};
+            }
+            if (include_usage) {
+                writeSseUsageChunk(fd, allocator, cmpl_id, created, model_name, prompt_ids.len, completion_tokens, cached_tokens, st.cfg.enable_prefix_cache) catch {};
+            }
+            writeAll(fd, "data: [DONE]\n\n") catch {};
         }
-        if (include_usage) {
-            writeSseUsageChunk(fd, allocator, cmpl_id, created, model_name, prompt_ids.len, completion_tokens, cached_tokens) catch {};
-        }
-        writeAll(fd, "data: [DONE]\n\n") catch {};
     }
 
     // Flush final deferred MTP commit (+ optional n-gram MTP KV observe), save end-of-turn prefix checkpoint, & promote hot experts AFTER [DONE]!
-    if (pending_commit) |pc| {
-        if (pc.obs_len > 0) {
-            st.model.mtpCommitAndObserve(pc.pos0, pc.S, pc.keep, pc.obs_toks[0..pc.obs_len]) catch {};
-        } else {
-            st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+    if (st.cfg.enable_prefix_cache) {
+        if (pending_commit) |pc| {
+            if (pc.obs_len > 0) {
+                st.model.mtpCommitAndObserve(pc.pos0, pc.S, pc.keep, pc.obs_toks[0..pc.obs_len]) catch {};
+            } else {
+                st.model.commitSpec(pc.pos0, pc.S, pc.keep) catch {};
+            }
         }
-    }
-    if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
-        st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
+        if (all_tokens.items.len > prompt_ids.len and all_tokens.items.len == st.model.pos) {
+            st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
+        }
     }
     _ = st.model.syncHotExperts();
 
@@ -1540,6 +1921,59 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
     if (!stream) {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
+        const content_slice: []const u8 = if (want_json_format) cleanJsonContent(full_content.items) else full_content.items;
+
+        if (is_ollama) {
+            var ts_b: [32]u8 = undefined;
+            const ts_str = formatIso8601Utc(unixSec(), &ts_b);
+            out.appendSlice(allocator, "{\"model\":") catch return;
+            chat_mod.appendJsonString(&out, allocator, model_name) catch return;
+            out.appendSlice(allocator, ",\"created_at\":\"") catch return;
+            out.appendSlice(allocator, ts_str) catch return;
+            if (mode == .ollama_generate) {
+                out.appendSlice(allocator, "\",\"response\":") catch return;
+                chat_mod.appendJsonString(&out, allocator, content_slice) catch return;
+                if (full_reasoning.items.len > 0) {
+                    out.appendSlice(allocator, ",\"thinking\":") catch return;
+                    chat_mod.appendJsonString(&out, allocator, full_reasoning.items) catch return;
+                }
+            } else {
+                out.appendSlice(allocator, "\",\"message\":{\"role\":\"assistant\",\"content\":") catch return;
+                chat_mod.appendJsonString(&out, allocator, content_slice) catch return;
+                if (full_reasoning.items.len > 0) {
+                    out.appendSlice(allocator, ",\"thinking\":") catch return;
+                    chat_mod.appendJsonString(&out, allocator, full_reasoning.items) catch return;
+                }
+                if (full_tcs.items.len > 0) {
+                    out.appendSlice(allocator, ",\"tool_calls\":[") catch return;
+                    for (full_tcs.items, 0..) |tc, ti| {
+                        if (ti > 0) out.append(allocator, ',') catch return;
+                        out.appendSlice(allocator, "{\"function\":{\"name\":") catch return;
+                        chat_mod.appendJsonString(&out, allocator, tc.name) catch return;
+                        out.appendSlice(allocator, ",\"arguments\":") catch return;
+                        const trimmed = std.mem.trim(u8, tc.args, " \t\r\n");
+                        if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+                            out.appendSlice(allocator, trimmed) catch return;
+                        } else {
+                            out.appendSlice(allocator, "{}") catch return;
+                        }
+                        out.appendSlice(allocator, "}}") catch return;
+                    }
+                    out.append(allocator, ']') catch return;
+                }
+                out.append(allocator, '}') catch return;
+            }
+            var tb: [320]u8 = undefined;
+            const tail = std.fmt.bufPrint(
+                &tb,
+                ",\"done\":true,\"done_reason\":\"{s}\",\"total_duration\":{d},\"load_duration\":0,\"prompt_eval_count\":{d},\"prompt_eval_duration\":{d},\"eval_count\":{d},\"eval_duration\":{d}}}",
+                .{ finish_reason, prefill_ns + gen_ns, prompt_ids.len, prefill_ns, completion_tokens, gen_ns },
+            ) catch return;
+            out.appendSlice(allocator, tail) catch return;
+            sendHttpResponse(fd, "200 OK", "application/json", out.items, cors);
+            return;
+        }
+
         out.appendSlice(allocator, "{\"id\":") catch return;
         chat_mod.appendJsonString(&out, allocator, cmpl_id) catch return;
         var b: [256]u8 = undefined;
@@ -1551,15 +1985,15 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
 
         if (is_raw_completions) {
             out.appendSlice(allocator, "\"text\":") catch return;
-            chat_mod.appendJsonString(&out, allocator, full_content.items) catch return;
+            chat_mod.appendJsonString(&out, allocator, content_slice) catch return;
             out.appendSlice(allocator, ",\"finish_reason\":") catch return;
             chat_mod.appendJsonString(&out, allocator, finish_reason) catch return;
         } else {
             out.appendSlice(allocator, "\"message\":{\"role\":\"assistant\",\"content\":") catch return;
-            if (full_content.items.len == 0 and full_tcs.items.len > 0) {
+            if (content_slice.len == 0 and full_tcs.items.len > 0) {
                 out.appendSlice(allocator, "null") catch return;
             } else {
-                chat_mod.appendJsonString(&out, allocator, full_content.items) catch return;
+                chat_mod.appendJsonString(&out, allocator, content_slice) catch return;
             }
             if (full_reasoning.items.len > 0) {
                 out.appendSlice(allocator, ",\"reasoning_content\":") catch return;
@@ -1583,19 +2017,78 @@ fn handleChatCompletions(st: *ServerState, fd: c_int, body: []const u8, is_raw_c
             chat_mod.appendJsonString(&out, allocator, finish_reason) catch return;
         }
 
-        const tail = std.fmt.bufPrint(
-            &b,
-            "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
-            .{ prompt_ids.len, completion_tokens, prompt_ids.len + completion_tokens, cached_tokens },
-        ) catch return;
+        const tail = if (st.cfg.enable_prefix_cache)
+            std.fmt.bufPrint(
+                &b,
+                "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
+                .{ prompt_ids.len, completion_tokens, prompt_ids.len + completion_tokens, cached_tokens },
+            ) catch return
+        else
+            std.fmt.bufPrint(
+                &b,
+                "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                .{ prompt_ids.len, completion_tokens, prompt_ids.len + completion_tokens },
+            ) catch return;
         out.appendSlice(allocator, tail) catch return;
-        sendHttpResponse(fd, "200 OK", "application/json", out.items);
+        sendHttpResponse(fd, "200 OK", "application/json", out.items, cors);
     }
+}
+
+fn appendOllamaModelEntry(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    digest: []const u8,
+    size_bytes: u64,
+    vram_bytes: u64,
+    modified_at: []const u8,
+    is_ps: bool,
+) !void {
+    try out.appendSlice(allocator, "{\"name\":");
+    try chat_mod.appendJsonString(out, allocator, name);
+    try out.appendSlice(allocator, ",\"model\":");
+    try chat_mod.appendJsonString(out, allocator, name);
+    var num_b: [512]u8 = undefined;
+    if (is_ps) {
+        const s = try std.fmt.bufPrint(
+            &num_b,
+            ",\"size\":{d},\"digest\":\"{s}\",\"size_vram\":{d},\"expires_at\":\"2099-01-01T00:00:00Z\",\"details\":{{\"format\":\"safetensors\",\"family\":\"qwen4\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"oQ4e\"}}}}",
+            .{ size_bytes, digest, vram_bytes },
+        );
+        try out.appendSlice(allocator, s);
+    } else {
+        const s = try std.fmt.bufPrint(
+            &num_b,
+            ",\"modified_at\":\"{s}\",\"size\":{d},\"digest\":\"{s}\",\"details\":{{\"format\":\"safetensors\",\"family\":\"qwen4\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"oQ4e\"}}}}",
+            .{ modified_at, size_bytes, digest },
+        );
+        try out.appendSlice(allocator, s);
+    }
+}
+
+fn sendOllamaModelsResponse(st: *const ServerState, fd: c_int, is_ps: bool) void {
+    const allocator = st.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var ts_b: [32]u8 = undefined;
+    const mod_at = formatIso8601Utc(st.started_at, &ts_b);
+    const sz = st.model.store.total_bytes;
+    const vram_sz = if (st.ctx.info.is_discrete) st.model.store.vram_bytes else sz;
+
+    out.appendSlice(allocator, "{\"models\":[") catch return;
+    appendOllamaModelEntry(&out, allocator, st.cfg.model_name, &st.model_digest, sz, vram_sz, mod_at, is_ps) catch return;
+    for (st.cfg.model_aliases) |alias| {
+        if (std.mem.eql(u8, alias, st.cfg.model_name)) continue;
+        out.append(allocator, ',') catch return;
+        appendOllamaModelEntry(&out, allocator, alias, &st.model_digest, sz, vram_sz, mod_at, is_ps) catch return;
+    }
+    out.appendSlice(allocator, "]}") catch return;
+    sendHttpResponse(fd, "200 OK", "application/json", out.items, st.cfg.cors_origin);
 }
 
 pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     const t0 = nowNs();
-    var ctx = try vk_ctx.VkCtx.init();
+    var ctx = try vk_ctx.VkCtx.initOpts(cfg.gpu_pci_bus);
     errdefer ctx.deinit();
 
     var tok = try tok_mod.Tokenizer.initFromDir(allocator, cfg.model_dir);
@@ -1619,6 +2112,8 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         }
     }
 
+    const digest = computeModelDigest(allocator, cfg.model_dir);
+
     var state = ServerState{
         .allocator = allocator,
         .cfg = cfg,
@@ -1630,13 +2125,18 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
         .prefix_cache = PrefixCache.init(allocator),
         .lookup_idx = try prompt_lookup.PromptLookupIndex.init(allocator),
         .started_at = unixSec(),
+        .model_digest = digest,
     };
     defer state.deinit();
     state.model.startPleBackgroundWarmup();
 
+    var pci_buf: [32]u8 = undefined;
     const load_s = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9;
-    std.debug.print("nanovk server ready in {d:.2} s (max_ctx={d}, kv={s}, mtp={}, dual_ane={}, gdn_z={})\n", .{
+    std.debug.print("nanovk server ready in {d:.2} s (gpu={s} pci={s}, model={s}, max_ctx={d}, kv={s}, mtp={}, dual_ane={}, gdn_z={})\n", .{
         load_s,
+        state.ctx.info.nameSlice(),
+        state.ctx.info.formatPciBus(&pci_buf),
+        cfg.model_name,
         cfg.max_ctx,
         if (state.model.kv_q8) "Q8_0" else "BF16",
         state.model.mtp != null,
@@ -1657,7 +2157,8 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     const host_z = try allocator.dupeZ(u8, cfg.host);
     defer allocator.free(host_z);
     if (c.inet_pton(c.AF_INET, host_z.ptr, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = c.INADDR_ANY;
+        std.debug.print("Invalid bind host IPv4 address: '{s}'\n", .{cfg.host});
+        return error.InvalidBindHost;
     }
 
     if (c.bind(listen_fd, @ptrCast(&addr), @sizeOf(c.struct_sockaddr_in)) < 0) {
@@ -1665,7 +2166,16 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
     }
     if (c.listen(listen_fd, 64) < 0) return error.ListenFailed;
 
-    std.debug.print("Listening on http://{s}:{d}/v1 (OpenAI-compatible SSE + Tool Calls + Prefix KV Cache)\n", .{ cfg.host, cfg.port });
+    std.debug.print("Listening on http://{s}:{d} (OpenAI /v1 + Ollama /api, prefix_cache={}, io_timeout={d}s, cors={s})\n", .{
+        cfg.host,
+        cfg.port,
+        cfg.enable_prefix_cache,
+        cfg.io_timeout_sec,
+        cfg.cors_origin orelse "none",
+    });
+
+    var zalloc_state = ZeroingAllocator{ .child = allocator };
+    const req_alloc = zalloc_state.allocator();
 
     while (true) {
         var cli_addr: c.struct_sockaddr_in = undefined;
@@ -1676,35 +2186,100 @@ pub fn runServer(allocator: std.mem.Allocator, cfg: ServeConfig) !void {
 
         var nodelay: c_int = 1;
         _ = c.setsockopt(client_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &nodelay, @sizeOf(c_int));
+        if (cfg.io_timeout_sec > 0) {
+            const tv = c.struct_timeval{ .tv_sec = @intCast(cfg.io_timeout_sec), .tv_usec = 0 };
+            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
+            _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
+        }
 
-        var req = readHttpRequest(allocator, client_fd) catch continue;
-        defer req.deinit(allocator);
+        var req = readHttpRequest(req_alloc, client_fd, cfg.max_body_bytes) catch |err| {
+            if (err == error.RequestTooLarge) {
+                sendJsonError(client_fd, req_alloc, "413 Payload Too Large", "Request body exceeds limit", cfg.cors_origin);
+            }
+            continue;
+        };
+        defer req.deinit(req_alloc);
 
         if (std.mem.eql(u8, req.method, "OPTIONS")) {
-            sendHttpResponse(client_fd, "204 No Content", "text/plain", "");
+            sendHttpResponse(client_fd, "204 No Content", "text/plain", "", cfg.cors_origin);
+        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/")) {
+            sendHttpResponse(client_fd, "200 OK", "text/plain", "Ollama is running", cfg.cors_origin);
         } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
-            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"status\":\"ok\"}");
+            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"status\":\"ok\"}", cfg.cors_origin);
+        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/version")) {
+            sendHttpResponse(client_fd, "200 OK", "application/json", "{\"version\":\"0.5.0-nanovk\"}", cfg.cors_origin);
+        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/tags")) {
+            sendOllamaModelsResponse(&state, client_fd, false);
+        } else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/api/ps")) {
+            sendOllamaModelsResponse(&state, client_fd, true);
         } else if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/v1/models") or std.mem.eql(u8, req.path, "/models"))) {
             var mbuf: std.ArrayList(u8) = .empty;
-            defer mbuf.deinit(allocator);
+            defer mbuf.deinit(req_alloc);
             var ts_b: [64]u8 = undefined;
             const ts_s = std.fmt.bufPrint(&ts_b, "{d}", .{state.started_at}) catch "0";
-            mbuf.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(allocator, ts_s) catch continue;
-            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(allocator, ts_s) catch continue;
-            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
-            chat_mod.appendJsonString(&mbuf, allocator, cfg.model_dir) catch continue;
-            mbuf.appendSlice(allocator, ",\"object\":\"model\",\"created\":") catch continue;
-            mbuf.appendSlice(allocator, ts_s) catch continue;
-            mbuf.appendSlice(allocator, ",\"owned_by\":\"nanovk\"}]}") catch continue;
-            sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items);
+            mbuf.appendSlice(req_alloc, "{\"object\":\"list\",\"data\":[{\"id\":") catch continue;
+            chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_name) catch continue;
+            mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(req_alloc, ts_s) catch continue;
+            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch continue;
+            for (cfg.model_aliases) |alias| {
+                if (std.mem.eql(u8, alias, cfg.model_name)) continue;
+                mbuf.appendSlice(req_alloc, ",{\"id\":") catch continue;
+                chat_mod.appendJsonString(&mbuf, req_alloc, alias) catch continue;
+                mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
+                mbuf.appendSlice(req_alloc, ts_s) catch continue;
+                mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}") catch continue;
+            }
+            mbuf.appendSlice(req_alloc, ",{\"id\":\"default_model\",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(req_alloc, ts_s) catch continue;
+            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"},{\"id\":") catch continue;
+            chat_mod.appendJsonString(&mbuf, req_alloc, cfg.model_dir) catch continue;
+            mbuf.appendSlice(req_alloc, ",\"object\":\"model\",\"created\":") catch continue;
+            mbuf.appendSlice(req_alloc, ts_s) catch continue;
+            mbuf.appendSlice(req_alloc, ",\"owned_by\":\"nanovk\"}]}") catch continue;
+            sendHttpResponse(client_fd, "200 OK", "application/json", mbuf.items, cfg.cors_origin);
         } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
-            handleChatCompletions(&state, client_fd, req.body, false);
+            handleChatCompletions(&state, req_alloc, client_fd, req.body, .openai_chat);
         } else if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
-            handleChatCompletions(&state, client_fd, req.body, true);
+            handleChatCompletions(&state, req_alloc, client_fd, req.body, .openai_completions);
+        } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/chat")) {
+            handleChatCompletions(&state, req_alloc, client_fd, req.body, .ollama_chat);
+        } else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/api/generate")) {
+            handleChatCompletions(&state, req_alloc, client_fd, req.body, .ollama_generate);
         } else {
-            sendJsonError(client_fd, allocator, "404 Not Found", "Unknown endpoint");
+            sendJsonError(client_fd, req_alloc, "404 Not Found", "Unknown endpoint", cfg.cors_origin);
         }
+    }
+}
+
+test "cleanJsonContent unwraps fences and prose" {
+    try std.testing.expectEqualStrings("{\"luokka\":\"NORMAALI\"}", cleanJsonContent("  {\"luokka\":\"NORMAALI\"}\n"));
+    try std.testing.expectEqualStrings("{\"luokka\":\"KYLLA\"}", cleanJsonContent("```json\n{\"luokka\":\"KYLLA\"}\n```"));
+    try std.testing.expectEqualStrings("{\"a\":1}", cleanJsonContent("Vastaus:\n{\"a\":1}\nKiitos."));
+    try std.testing.expectEqualStrings("[1, 2]", cleanJsonContent("```\n[1, 2]\n```"));
+}
+
+test "formatIso8601Utc epoch and known timestamp" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", formatIso8601Utc(0, &buf));
+    try std.testing.expectEqualStrings("2026-12-07T11:45:00Z", formatIso8601Utc(1796643900, &buf));
+}
+
+test "ServeConfig defaults are safe for local deployment" {
+    const cfg = ServeConfig{ .model_dir = "/tmp/model" };
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.host);
+    try std.testing.expect(cfg.cors_origin == null);
+    try std.testing.expectEqual(@as(u32, 30), cfg.io_timeout_sec);
+}
+
+test "ZeroingAllocator wipes memory on free" {
+    var backing: [256]u8 = @splat(0xAA);
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var za = ZeroingAllocator{ .child = fba.allocator() };
+    const a = za.allocator();
+    const secret = try a.dupe(u8, "sensitive-patient-token");
+    a.free(secret);
+    for (backing[0.."sensitive-patient-token".len]) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
     }
 }
