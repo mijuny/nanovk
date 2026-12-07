@@ -38,6 +38,7 @@ const spv_hc_up_gemm_p align(4) = @embedFile("spv_qwen4_hc_up_gemm_p").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
 const spv_gdn_conv align(4) = @embedFile("spv_qwen4_gdn_conv").*;
 const spv_gdn_delta align(4) = @embedFile("spv_qwen4_gdn_delta").*;
+const spv_gdn_delta_p align(4) = @embedFile("spv_qwen4_gdn_delta_p").*;
 const spv_rmsnorm_gated align(4) = @embedFile("spv_qwen4_rmsnorm_gated").*;
 const spv_attn_qk_rope align(4) = @embedFile("spv_qwen4_attn_qk_rope").*;
 const spv_attn_qk_rope_q8 align(4) = @embedFile("spv_qwen4_attn_qk_rope_q8").*;
@@ -880,6 +881,7 @@ pub const Pipelines = struct {
     ple_post: vk_ctx.ComputePipeline,
     gdn_conv: vk_ctx.ComputePipeline,
     gdn_delta: vk_ctx.ComputePipeline,
+    gdn_delta_p: vk_ctx.ComputePipeline,
     rmsnorm_gated: vk_ctx.ComputePipeline,
     attn_qk_rope: vk_ctx.ComputePipeline,
     attn_qk_rope_q8: vk_ctx.ComputePipeline,
@@ -940,6 +942,7 @@ pub const Pipelines = struct {
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
             .gdn_conv = try ctx.createPipeline(&spv_gdn_conv, @sizeOf(GdnConvPush)),
             .gdn_delta = try ctx.createPipeline(&spv_gdn_delta, @sizeOf(GdnDeltaPush)),
+            .gdn_delta_p = try ctx.createPipeline(&spv_gdn_delta_p, @sizeOf(GdnDeltaPush)),
             .rmsnorm_gated = try ctx.createPipeline(&spv_rmsnorm_gated, @sizeOf(RmsNormGatedPush)),
             .attn_qk_rope = try ctx.createPipeline(&spv_attn_qk_rope, @sizeOf(AttnQkRopePush)),
             .attn_qk_rope_q8 = try ctx.createPipeline(&spv_attn_qk_rope_q8, @sizeOf(AttnQkRopeQ8Push)),
@@ -1010,6 +1013,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.ple_post);
         ctx.destroyPipeline(self.gdn_conv);
         ctx.destroyPipeline(self.gdn_delta);
+        ctx.destroyPipeline(self.gdn_delta_p);
         ctx.destroyPipeline(self.rmsnorm_gated);
         ctx.destroyPipeline(self.attn_qk_rope);
         ctx.destroyPipeline(self.attn_qk_rope_q8);
@@ -4243,7 +4247,11 @@ pub const Qwen4Model = struct {
 
                     const cur_st = m.gdnStateAddr(gc);
                     const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
-                    b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    if (m.ctx.info.is_discrete and S_a >= 64) {
+                        b.dispatch(m.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                    } else {
+                        b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    }
                     b.barrier();
 
                     const ng_pc = RmsNormGatedPush{ .x_addr = base_a + pl_a.gdn_y, .z_addr = base_a + pl_a.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base_a + pl_a.gdn_norm_out, .eps = RMS_EPS };
@@ -4407,7 +4415,11 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.gdn_conv, &cv4_pc, (GDN_CONV_DIM + 127) / 128, 1, 1);
                         const cur_st = self.gdnStateAddr(gc);
                         const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                        b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                        if (self.ctx.info.is_discrete and S >= 64) {
+                            b.dispatch(self.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                        } else {
+                            b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                        }
                         b.barrier();
                         const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
                         b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
@@ -4736,7 +4748,11 @@ pub const Qwen4Model = struct {
                 const gc = self.gdn_caches[lw.gdn_idx];
                 const cur_st = self.gdnStateAddr(gc);
                 const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                if (self.ctx.info.is_discrete and S >= 64) {
+                    b.dispatch(self.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
+                } else {
+                    b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                }
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);

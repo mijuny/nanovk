@@ -1,0 +1,142 @@
+#version 460
+#include "common_bda.glsl"
+
+// Pure-BDA High-SM Prefill Qwen4 GatedDeltaNet Recurrence (1 subgroup = 4 dv rows/WG -> 1,024 WGs!)
+// Eliminates 256-WG 1.5-wave SM imbalance on 170-SM GPUs (1,024 WGs = 6.02 full waves, ZERO idle SMs, 0 smem!).
+// Dispatch: (32, 32, 1) = (dv/4, Hv=32, 1), local_size_x = 32 (1 subgroup).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t qkv_addr;      // bf16 [S, 8192]: [q(2048), k(2048), v(4096)]
+    uint64_t a_addr;        // bf16 [S, 32]
+    uint64_t b_addr;        // bf16 [S, 32]
+    uint64_t A_log_addr;    // bf16 [32]
+    uint64_t dt_bias_addr;  // bf16 [32]
+    uint64_t state_addr;    // f32  [32, 128, 128] (Hv, Dv, Dk)
+    uint64_t state_out_addr;// f32  [32, 128, 128]
+    uint64_t y_addr;        // bf16 [S, 4096]
+    uint64_t z_addr;
+    uint64_t norm_w_addr;
+    uint64_t norm_out_addr;
+    uint64_t sync_addr;
+    uint S;                 // 1..512
+    uint flags;             // bit 0: write_y, bit 1: write_state
+    float eps;
+    uint _pad;
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2BufWO {
+    uvec2 v[];
+};
+
+void main() {
+    uint dv0 = gl_WorkGroupID.x * 4u;       // 0, 4, 8, ..., 124
+    uint hv = gl_WorkGroupID.y;             // 0..31
+    uint hk = hv >> 1u;                     // 0..15
+    uint lane = gl_SubgroupInvocationID;    // 0..31
+
+    Vec4BufRW st_v4 = Vec4BufRW(p.state_addr);
+    uint st0 = (hv * 128u + dv0) * 32u + lane;
+    vec4 a = st_v4.v[st0 +  0u];
+    vec4 b = st_v4.v[st0 + 32u];
+    vec4 c = st_v4.v[st0 + 64u];
+    vec4 d = st_v4.v[st0 + 96u];
+
+    float neg_exp_A_l0 = 0.0;
+    float dt_b_l0 = 0.0;
+    if (lane == 0u) {
+        neg_exp_A_l0 = -exp(bf16_to_f32(U16BufRO(p.A_log_addr).v[hv]));
+        dt_b_l0 = bf16_to_f32(U16BufRO(p.dt_bias_addr).v[hv]);
+    }
+    float neg_exp_A = subgroupShuffle(neg_exp_A_l0, 0u);
+    float dt_b = subgroupShuffle(dt_b_l0, 0u);
+
+    Uvec2BufRO qkv_v2 = Uvec2BufRO(p.qkv_addr);
+    U16BufRO a_buf = U16BufRO(p.a_addr);
+    U16BufRO b_buf = U16BufRO(p.b_addr);
+    Uvec2BufWO y_v2 = Uvec2BufWO(p.y_addr);
+    bool do_y = (p.flags & 1u) != 0u;
+    bool do_st = (p.flags & 2u) != 0u;
+
+    uint q_v2_off = hk * 32u + lane;
+    uint k_v2_off = 512u + hk * 32u + lane;
+    uint v_v2_off = 1024u + hv * 32u + (dv0 >> 2u);
+    uint y_v2_off = hv * 32u + (dv0 >> 2u);
+
+    float g_block = 0.0;
+    float beta_block = 0.0;
+
+    for (uint t = 0u; t < p.S; ++t) {
+        uint sub_t = t & 31u;
+        if (sub_t == 0u) {
+            uint tj = t + lane;
+            if (tj < p.S) {
+                float av = bf16_to_f32(a_buf.v[tj * 32u + hv]) + dt_b;
+                float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+                g_block = exp(neg_exp_A * sp);
+                float bv = bf16_to_f32(b_buf.v[tj * 32u + hv]);
+                beta_block = 1.0 / (1.0 + exp(-bv));
+            }
+        }
+        float g = subgroupShuffle(g_block, sub_t);
+        float beta = subgroupShuffle(beta_block, sub_t);
+
+        uint t_v2 = t * 2048u;
+        uvec2 kv = qkv_v2.v[t_v2 + k_v2_off];
+        uvec2 vv = qkv_v2.v[t_v2 + v_v2_off];
+        uvec2 qv = do_y ? qkv_v2.v[t_v2 + q_v2_off] : uvec2(0u);
+
+        vec4 k = vec4(
+            uintBitsToFloat((kv.x & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.x & 0xFFFF0000u),
+            uintBitsToFloat((kv.y & 0xFFFFu) << 16u),
+            uintBitsToFloat(kv.y & 0xFFFF0000u)
+        );
+        float v0 = uintBitsToFloat((vv.x & 0xFFFFu) << 16u);
+        float v1 = uintBitsToFloat(vv.x & 0xFFFF0000u);
+        float v2 = uintBitsToFloat((vv.y & 0xFFFFu) << 16u);
+        float v3 = uintBitsToFloat(vv.y & 0xFFFF0000u);
+
+        a *= g;
+        b *= g;
+        c *= g;
+        d *= g;
+
+        float da = (v0 - subgroupAdd(dot(a, k))) * beta;
+        float db = (v1 - subgroupAdd(dot(b, k))) * beta;
+        float dc = (v2 - subgroupAdd(dot(c, k))) * beta;
+        float dd = (v3 - subgroupAdd(dot(d, k))) * beta;
+
+        a = fma(k, vec4(da), a);
+        b = fma(k, vec4(db), b);
+        c = fma(k, vec4(dc), c);
+        d = fma(k, vec4(dd), d);
+
+        if (do_y) {
+            vec4 q = vec4(
+                uintBitsToFloat((qv.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.x & 0xFFFF0000u),
+                uintBitsToFloat((qv.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(qv.y & 0xFFFF0000u)
+            );
+
+            float ya = subgroupAdd(dot(a, q));
+            float yb = subgroupAdd(dot(b, q));
+            float yc = subgroupAdd(dot(c, q));
+            float yd = subgroupAdd(dot(d, q));
+            if (lane == 0u) {
+                uint y01 = uint(f32_to_bf16(ya)) | (uint(f32_to_bf16(yb)) << 16u);
+                uint y23 = uint(f32_to_bf16(yc)) | (uint(f32_to_bf16(yd)) << 16u);
+                y_v2.v[t * 1024u + y_v2_off] = uvec2(y01, y23);
+            }
+        }
+    }
+
+    if (do_st) {
+        Vec4BufRW st_out = Vec4BufRW(p.state_out_addr);
+        st_out.v[st0 +  0u] = a;
+        st_out.v[st0 + 32u] = b;
+        st_out.v[st0 + 64u] = c;
+        st_out.v[st0 + 96u] = d;
+    }
+}
