@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #include "common_bda.glsl"
 
 // Pure-BDA Fused Depth Attention (supports S = 1..8 tokens via gl_WorkGroupID.y!)
@@ -26,7 +27,7 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float s_partial[2304];
-shared float sg_dots[8];
+shared float sg_dots[16];
 shared float s_logits[16];
 shared float s_weights[16];
 shared float s_inv_rms;
@@ -46,7 +47,7 @@ void main() {
 
     if ((p.flags & 1u) != 0u) {
         float sum_sq = 0.0;
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             float v = partial_in.v[s_off + i];
             s_partial[i] = v;
             sum_sq += v * v;
@@ -56,36 +57,36 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
+            [[dont_unroll]] for (uint j = 0u; j < gl_NumSubgroups; ++j) tot += sg_dots[j];
             s_inv_rms = inversesqrt(tot / float(p.dim) + 1e-6);
         }
         barrier();
         float inv_r = s_inv_rms;
         bool do_save = (p.save_norm_addr != 0ul && q_idx == 0u);
         F32BufWO save_buf = F32BufWO(p.save_norm_addr);
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             float nv = s_partial[i] * inv_r;
             s_partial[i] = nv;
             if (do_save) save_buf.v[s_off + i] = nv;
         }
         barrier();
     } else {
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             s_partial[i] = partial_in.v[s_off + i];
         }
         barrier();
     }
 
     uint q_base = q_idx * p.dim;
-    for (uint b = 0u; b < N; ++b) {
+    [[dont_unroll]] for (uint b = 0u; b < N; ++b) {
         float acc = 0.0;
         if (b < p.num_blocks) {
             uint b_base = b * blk_stride + s_off;
-            for (uint i = tid; i < p.dim; i += 256u) {
+            [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
                 acc += blocks.v[b_base + i] * queries.v[q_base + i];
             }
         } else {
-            for (uint i = tid; i < p.dim; i += 256u) {
+            [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
                 acc += s_partial[i] * queries.v[q_base + i];
             }
         }
@@ -94,7 +95,7 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
+            [[dont_unroll]] for (uint j = 0u; j < gl_NumSubgroups; ++j) tot += sg_dots[j];
             s_logits[b] = tot * p.scale;
         }
         barrier();
@@ -104,7 +105,7 @@ void main() {
         float mx = s_logits[0];
         for (uint b = 1u; b < N; ++b) mx = max(mx, s_logits[b]);
         float sum_e = 0.0;
-        for (uint b = 0u; b < N; ++b) {
+        [[dont_unroll]] for (uint b = 0u; b < N; ++b) {
             float e = exp(s_logits[b] - mx);
             s_weights[b] = e;
             sum_e += e;
@@ -117,7 +118,7 @@ void main() {
     uint o_base = q_idx * blk_stride + s_off;
     if (p.post_norm_w != 0ul) {
         float sum_sq = 0.0;
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             float acc = 0.0;
             for (uint b = 0u; b < p.num_blocks; ++b) {
                 acc += s_weights[b] * blocks.v[b * blk_stride + s_off + i];
@@ -131,19 +132,19 @@ void main() {
         barrier();
         if (tid == 0u) {
             float tot = 0.0;
-            for (uint j = 0u; j < 8u; ++j) tot += sg_dots[j];
+            [[dont_unroll]] for (uint j = 0u; j < gl_NumSubgroups; ++j) tot += sg_dots[j];
             s_inv_rms = inversesqrt(tot / float(p.dim) + 1e-6);
         }
         barrier();
         float inv_r = s_inv_rms;
         U16BufRO nw = U16BufRO(p.post_norm_w);
         U16BufWO ob = U16BufWO(p.out_addr);
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             ob.v[o_base + i] = f32_to_bf16((s_partial[i] * inv_r) * bf16_to_f32(nw.v[i]));
         }
     } else {
         F32BufWO out_buf = F32BufWO(p.out_addr);
-        for (uint i = tid; i < p.dim; i += 256u) {
+        [[dont_unroll]] for (uint i = tid; i < p.dim; i += 256u) {
             float acc = 0.0;
             for (uint b = 0u; b < p.num_blocks; ++b) {
                 acc += s_weights[b] * blocks.v[b * blk_stride + s_off + i];

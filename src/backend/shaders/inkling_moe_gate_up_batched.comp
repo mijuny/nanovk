@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #include "common_bda.glsl"
 
 // Pure-BDA Expert-Coalesced Batched NVFP4 MoE Gate+Up + SoftcappedSwiGLU (S = 2..8, ZERO local arrays!)
@@ -108,7 +109,7 @@ void main() {
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 
-    for (uint h = lane_r; h < half_groups; h += 8u) {
+    [[dont_unroll]] for (uint h = lane_r; h < half_groups; h += 8u) {
         uvec2 ww = w_v2.v[wp];
         wp += 8u;
         uint sw_val = s_u32.v[sw];
