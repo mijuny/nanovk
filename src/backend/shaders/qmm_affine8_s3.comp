@@ -108,7 +108,7 @@ void store_s3(uint s_idx, uint row, float acc) {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     if (row >= p.M) return;
 
     uint lane = gl_SubgroupInvocationID;
@@ -129,7 +129,7 @@ void main() {
     float a1 = 0.0;
     float a2 = 0.0;
 
-    for (uint vi = lane; vi < v4w_per_row; vi += 32u) {
+    for (uint vi = lane; vi < v4w_per_row; vi += gl_SubgroupSize) {
         uvec4 ww = w_v4.v[w_base + vi];
         uint g = vi >> g_shift;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);

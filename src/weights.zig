@@ -24,6 +24,7 @@ pub const WeightStore = struct {
     allocator: std.mem.Allocator,
     ctx: *const vk_ctx.VkCtx,
     slabs: std.ArrayList(vk_ctx.GpuBuf),
+    host_pack_slab: ?usize,
     cur_offset: u64,
     slab_size: u64,
     vram_slabs: std.ArrayList(vk_ctx.GpuBuf),
@@ -63,8 +64,9 @@ pub const WeightStore = struct {
             .allocator = allocator,
             .ctx = ctx,
             .slabs = .empty,
+            .host_pack_slab = null,
             .cur_offset = 0,
-            .slab_size = 512 * 1024 * 1024, // 512 MiB slabs (< 2 GiB, clean UMA / pinned-RAM allocation)
+            .slab_size = 128 * 1024 * 1024, // 128 MiB pack slabs for small/medium tensors; >= 64 MiB tensors get exact-sized slabs
             .vram_slabs = .empty,
             .vram_pack_slab = null,
             .vram_cur_offset = 0,
@@ -101,13 +103,33 @@ pub const WeightStore = struct {
 
     fn allocBytes(self: *WeightStore, nbytes: u64) !struct { addr: u64, dst: [*]u8, slab_idx: u16, slab_off: u64 } {
         const aligned = (nbytes + 255) & ~@as(u64, 255);
-        if (self.slabs.items.len == 0 or self.cur_offset + aligned > self.slabs.items[self.slabs.items.len - 1].size) {
+        // Large tensors (>= 64 MiB, e.g. MoE expert weights & lm_head) get exact-sized
+        // UMA/host slabs so multi-hundred-MiB tensors don't waste gigabytes of slab tail slack.
+        if (aligned >= 64 * 1024 * 1024) {
+            const slab = try self.ctx.allocBuf(aligned);
+            try self.slabs.append(self.allocator, slab);
+            const sidx: u16 = @intCast(self.slabs.items.len - 1);
+            self.host_bytes += aligned;
+            self.total_bytes += aligned;
+            return .{
+                .addr = slab.addr,
+                .dst = slab.mapped,
+                .slab_idx = sidx,
+                .slab_off = 0,
+            };
+        }
+        const need_new = if (self.host_pack_slab) |idx|
+            self.cur_offset + aligned > self.slabs.items[idx].size
+        else
+            true;
+        if (need_new) {
             const sz = @max(self.slab_size, aligned);
             const slab = try self.ctx.allocBuf(sz);
             try self.slabs.append(self.allocator, slab);
+            self.host_pack_slab = self.slabs.items.len - 1;
             self.cur_offset = 0;
         }
-        const sidx: u16 = @intCast(self.slabs.items.len - 1);
+        const sidx: u16 = @intCast(self.host_pack_slab.?);
         const slab = self.slabs.items[sidx];
         const off = self.cur_offset;
         self.cur_offset += aligned;

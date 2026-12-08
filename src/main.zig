@@ -114,7 +114,7 @@ fn cmdInfo() !void {
         \\  maxStorageBufferRange   : {d} bytes ({d:.2} GiB)
         \\  maxPushConstantsSize    : {d} bytes
         \\  maxComputeSharedMemory  : {d} bytes
-        \\  subgroupSize            : {d} (native {d}, force32={})
+        \\  subgroupSize            : {d} (native {d}, range {d}..{d}, force32={})
         \\  timestampPeriod         : {d:.3} ns
         \\  deviceLocal VRAM        : {d:.2} GiB (avail {d:.2} GiB)
         \\  hostVisible RAM         : {d:.2} GiB
@@ -122,7 +122,7 @@ fn cmdInfo() !void {
         \\  shaderFloat16           : {}
         \\  storageBuffer16BitAccess: {}
         \\  storageBuffer8BitAccess : {}
-        \\  cooperativeMatrix       : {} (appleFragRc={})
+        \\  cooperativeMatrix       : {} (16x16={}, 8x16={}, bf16={}, appleFragRc={})
         \\
     , .{
         inf.nameSlice(),
@@ -136,6 +136,8 @@ fn cmdInfo() !void {
         inf.max_shared_memory_size,
         inf.subgroup_size,
         inf.native_subgroup_size,
+        inf.min_subgroup_size,
+        inf.max_subgroup_size,
         inf.force_subgroup_size_32,
         inf.timestamp_period_ns,
         @as(f64, @floatFromInt(inf.device_local_bytes)) / (1024.0 * 1024.0 * 1024.0),
@@ -146,6 +148,9 @@ fn cmdInfo() !void {
         inf.has_storage_16bit,
         inf.has_storage_8bit,
         inf.has_coop_mat,
+        inf.has_coop_mat_16x16,
+        inf.has_coop_mat_8x16,
+        inf.has_coop_mat_bf16,
         inf.has_apple_frag_rc,
     });
 }
@@ -1911,6 +1916,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Loaded Qwen4 Tiktoken vocab ({d} tokens) in {d:.1} ms\n", .{ tok_mod.VOCAB_SIZE, ms });
         try tok.runGoldenSelfTest(allocator);
         try chat_mod.runSelfTest(allocator, &tok);
+    } else if (std.mem.eql(u8, cmd, "xmx-test")) {
+        var ctx = try vk_ctx.VkCtx.init();
+        defer ctx.deinit();
+        try qwen4.runXmxSelfTest(&ctx);
     } else if (std.mem.eql(u8, cmd, "serve")) {
         if (args.len < 3) return error.MissingArgs;
         const srv_alloc = std.heap.c_allocator;
