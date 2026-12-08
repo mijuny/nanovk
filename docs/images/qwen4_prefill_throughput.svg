@@ -12,7 +12,7 @@
   .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1038" height="493" rx="12" ry="12"/>
-<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux, v0.6.0)</text>
+<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux, v0.7.0)</text>
 <text class="subtitle" x="76" y="60">GPU VK_KHR_cooperative_matrix (≤16 KiB Zero-Transpose FlashAttn-2 +30.9% at 4K) + Dual-ANE 50/50 attn_q (330 H13J handles)</text>
 <rect x="76"  y="76" width="12" height="12" rx="3" fill="#6e7681"/>
 <text class="leg" x="94"  y="86.5">M2 S=16 baseline</text>
