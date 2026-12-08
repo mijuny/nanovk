@@ -20,6 +20,7 @@ const spv_qmm_affine8_s8 align(4) = @embedFile("spv_qmm_affine8_s8").*;
 const spv_qmm_affine8_gemm align(4) = @embedFile("spv_qmm_affine8_gemm").*;
 const spv_qmm_affine8_gemm_p align(4) = @embedFile("spv_qmm_affine8_gemm_p").*;
 const spv_qmm_affine8_gemm_xmx align(4) = @embedFile("spv_qmm_affine8_gemm_xmx").*;
+const spv_qmm_affine8_gemm_alu align(4) = @embedFile("spv_qmm_affine8_gemm_alu").*;
 const spv_qmm_affine6 align(4) = @embedFile("spv_qmm_affine6").*;
 const spv_qmm_affine6_s12 align(4) = @embedFile("spv_qmm_affine6_s12").*;
 const spv_qmm_affine6_s2 align(4) = @embedFile("spv_qmm_affine6_s2").*;
@@ -46,10 +47,12 @@ const spv_hc_norm_down_s2_d align(4) = @embedFile("spv_qwen4_hc_norm_down_s2_d")
 const spv_hc_up_gemm align(4) = @embedFile("spv_qwen4_hc_up_gemm").*;
 const spv_hc_up_gemm_p align(4) = @embedFile("spv_qwen4_hc_up_gemm_p").*;
 const spv_hc_up_gemm_xmx align(4) = @embedFile("spv_qwen4_hc_up_gemm_xmx").*;
+const spv_hc_up_gemm_alu align(4) = @embedFile("spv_qwen4_hc_up_gemm_alu").*;
 const spv_ple_post align(4) = @embedFile("spv_qwen4_ple_post").*;
 const spv_gdn_conv align(4) = @embedFile("spv_qwen4_gdn_conv").*;
 const spv_gdn_delta align(4) = @embedFile("spv_qwen4_gdn_delta").*;
 const spv_gdn_delta_p align(4) = @embedFile("spv_qwen4_gdn_delta_p").*;
+const spv_gdn_delta_alu align(4) = @embedFile("spv_qwen4_gdn_delta_alu").*;
 const spv_gdn_wy_prep_xmx align(4) = @embedFile("spv_qwen4_gdn_wy_prep_xmx").*;
 const spv_gdn_chunk_xmx align(4) = @embedFile("spv_qwen4_gdn_chunk_xmx").*;
 const spv_rmsnorm_gated align(4) = @embedFile("spv_qwen4_rmsnorm_gated").*;
@@ -61,6 +64,7 @@ const spv_attn_flash align(4) = @embedFile("spv_qwen4_attn_flash").*;
 const spv_attn_flash_q8 align(4) = @embedFile("spv_qwen4_attn_flash_q8").*;
 const spv_attn_flash_p align(4) = @embedFile("spv_qwen4_attn_flash_p").*;
 const spv_attn_flash_xmx align(4) = @embedFile("spv_qwen4_attn_flash_xmx").*;
+const spv_attn_flash_alu align(4) = @embedFile("spv_qwen4_attn_flash_alu").*;
 const spv_moe_router align(4) = @embedFile("spv_qwen4_moe_router").*;
 const spv_moe_router_gemm align(4) = @embedFile("spv_qwen4_moe_router_gemm").*;
 const spv_moe_router_gemm_p align(4) = @embedFile("spv_qwen4_moe_router_gemm_p").*;
@@ -88,6 +92,8 @@ const spv_moe_gate_up_gemm_p align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_p
 const spv_moe_down_gemm_p align(4) = @embedFile("spv_qwen4_moe_down_gemm_p").*;
 const spv_moe_gate_up_gemm_xmx align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_xmx").*;
 const spv_moe_down_gemm_xmx align(4) = @embedFile("spv_qwen4_moe_down_gemm_xmx").*;
+const spv_moe_gate_up_gemm_alu align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_alu").*;
+const spv_moe_down_gemm_alu align(4) = @embedFile("spv_qwen4_moe_down_gemm_alu").*;
 const spv_mtp_prep align(4) = @embedFile("spv_qwen4_mtp_prep").*;
 const spv_dflash_tap align(4) = @embedFile("spv_qwen4_dflash_tap").*;
 
@@ -1023,6 +1029,7 @@ fn foldOneInPlace(store: *const weights.WeightStore, t: weights.TensorGpu) !void
 
 pub const Pipelines = struct {
     use_simd16: bool,
+    use_alu_gemm: bool,
     qmm_affine8_s8_simd16: bool,
     qmm_affine8: vk_ctx.ComputePipeline,
     qmm_affine8_s2: vk_ctx.ComputePipeline,
@@ -1050,6 +1057,7 @@ pub const Pipelines = struct {
     gdn_conv: vk_ctx.ComputePipeline,
     gdn_delta: vk_ctx.ComputePipeline,
     gdn_delta_p: vk_ctx.ComputePipeline,
+    gdn_delta_alu: ?vk_ctx.ComputePipeline,
     gdn_wy_prep_xmx: ?vk_ctx.ComputePipeline,
     gdn_chunk_xmx: ?vk_ctx.ComputePipeline,
     rmsnorm_gated: vk_ctx.ComputePipeline,
@@ -1083,9 +1091,12 @@ pub const Pipelines = struct {
         const use_simd16 = use_xmx or (!use_cm16 and ctx.info.vendor_id == 0x8086 and !ctx.info.is_discrete and
             ctx.info.min_subgroup_size <= 16 and ctx.info.max_subgroup_size >= 16 and
             std.c.getenv("NANOVK_NO_SIMD16") == null);
+        const use_alu_gemm = !use_cm16 and !use_xmx and use_simd16 and
+            ctx.info.has_fp16 and (std.c.getenv("NANOVK_NO_ALU_GEMM") == null);
         const qmm_s8_simd16 = use_simd16 and !use_xmx;
         return .{
             .use_simd16 = use_simd16,
+            .use_alu_gemm = use_alu_gemm,
             .qmm_affine8_s8_simd16 = qmm_s8_simd16,
             .qmm_affine8 = if (use_simd16)
                 try ctx.createPipelineSubgroup16(&spv_qmm_affine8, @sizeOf(QmmAffine8Push))
@@ -1116,6 +1127,8 @@ pub const Pipelines = struct {
                 )
             else if (use_xmx)
                 try ctx.createPipeline(&spv_qmm_affine8_gemm_xmx, @sizeOf(QmmAffine8Push))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_qmm_affine8_gemm_alu, @sizeOf(QmmAffine8Push))
             else
                 null,
             .qmm_affine6 = try ctx.createPipeline(&spv_qmm_affine6, @sizeOf(QmmAffine6Push)),
@@ -1160,12 +1173,15 @@ pub const Pipelines = struct {
                 @sizeOf(HcUpGemmPush),
             ) else if (use_xmx)
                 try ctx.createPipeline(&spv_hc_up_gemm_xmx, @sizeOf(HcUpGemmPush))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_hc_up_gemm_alu, @sizeOf(HcUpGemmPush))
             else
                 null,
             .ple_post = try ctx.createPipeline(&spv_ple_post, @sizeOf(PlePostPush)),
             .gdn_conv = try ctx.createPipeline(&spv_gdn_conv, @sizeOf(GdnConvPush)),
             .gdn_delta = try ctx.createPipeline(&spv_gdn_delta, @sizeOf(GdnDeltaPush)),
             .gdn_delta_p = try ctx.createPipeline(&spv_gdn_delta_p, @sizeOf(GdnDeltaPush)),
+            .gdn_delta_alu = if (use_alu_gemm) try ctx.createPipelineSubgroup16(&spv_gdn_delta_alu, @sizeOf(GdnDeltaPush)) else null,
             .gdn_wy_prep_xmx = if (use_xmx) try ctx.createPipeline(&spv_gdn_wy_prep_xmx, @sizeOf(GdnWyPrepPush)) else null,
             .gdn_chunk_xmx = if (use_xmx) try ctx.createPipeline(&spv_gdn_chunk_xmx, @sizeOf(GdnChunkXmxPush)) else null,
             .rmsnorm_gated = try ctx.createPipeline(&spv_rmsnorm_gated, @sizeOf(RmsNormGatedPush)),
@@ -1178,6 +1194,8 @@ pub const Pipelines = struct {
                 if (ctx.info.has_apple_frag_rc) @sizeOf(AttnFlashPush) else @sizeOf(AttnFlashQ8Push),
             ) else if (use_xmx)
                 try ctx.createPipeline(&spv_attn_flash_xmx, @sizeOf(AttnFlashQ8Push))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_attn_flash_alu, @sizeOf(AttnFlashQ8Push))
             else
                 null,
             .attn_flash_q8 = if (use_cm16) try ctx.createPipeline(
@@ -1185,6 +1203,8 @@ pub const Pipelines = struct {
                 @sizeOf(AttnFlashQ8Push),
             ) else if (use_xmx)
                 try ctx.createPipeline(&spv_attn_flash_xmx, @sizeOf(AttnFlashQ8Push))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_attn_flash_alu, @sizeOf(AttnFlashQ8Push))
             else
                 null,
             .moe_router = try ctx.createPipeline(&spv_moe_router, @sizeOf(MoeRouterPush)),
@@ -1218,7 +1238,7 @@ pub const Pipelines = struct {
             .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s2 = try ctx.createPipeline(&spv_sh_gate_up_s2, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s3 = try ctx.createPipeline(&spv_sh_gate_up_s3, @sizeOf(ShGateUpPush)),
-            .moe_group = try ctx.createPipeline(if (use_xmx) &spv_moe_group_xmx else &spv_moe_group, @sizeOf(MoeGroupPush)),
+            .moe_group = try ctx.createPipeline(if (use_xmx or use_alu_gemm) &spv_moe_group_xmx else &spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
             .moe_gate_up_gemm = if (use_cm16) try ctx.createPipeline(
@@ -1226,6 +1246,8 @@ pub const Pipelines = struct {
                 @sizeOf(MoeGateUpBatchedPush),
             ) else if (use_xmx)
                 try ctx.createPipelineSubgroup16(&spv_moe_gate_up_gemm_xmx, @sizeOf(MoeGateUpBatchedPush))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_moe_gate_up_gemm_alu, @sizeOf(MoeGateUpBatchedPush))
             else
                 null,
             .moe_down_gemm = if (use_cm16) try ctx.createPipeline(
@@ -1233,6 +1255,8 @@ pub const Pipelines = struct {
                 @sizeOf(MoeDownBatchedPush),
             ) else if (use_xmx)
                 try ctx.createPipeline(&spv_moe_down_gemm_xmx, @sizeOf(MoeDownBatchedPush))
+            else if (use_alu_gemm)
+                try ctx.createPipelineSubgroup16(&spv_moe_down_gemm_alu, @sizeOf(MoeDownBatchedPush))
             else
                 null,
             .mtp_prep = try ctx.createPipeline(&spv_mtp_prep, @sizeOf(MtpPrepPush)),
@@ -1267,6 +1291,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.gdn_conv);
         ctx.destroyPipeline(self.gdn_delta);
         ctx.destroyPipeline(self.gdn_delta_p);
+        if (self.gdn_delta_alu) |p| ctx.destroyPipeline(p);
         if (self.gdn_wy_prep_xmx) |p| ctx.destroyPipeline(p);
         if (self.gdn_chunk_xmx) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.rmsnorm_gated);
@@ -3210,7 +3235,9 @@ pub const Qwen4Model = struct {
                 .scale = sc,
                 .S = S,
             };
-            if (self.pipes.gdn_chunk_xmx != null) {
+            if (self.pipes.use_alu_gemm) {
+                b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH / 4, (S + 3) / 4, 1);
+            } else if (self.pipes.gdn_chunk_xmx != null) {
                 b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH / 4, (S + 15) / 16, 1);
             } else {
                 b.dispatch(if (self.kv_q8) self.pipes.attn_flash_q8.? else self.pipes.attn_flash.?, &pc, ATTN_NH, (S + 31) / 32, 1);
@@ -4583,7 +4610,7 @@ pub const Qwen4Model = struct {
                     .cache_slot_addr = c_slot,
                     .cache_pool_addr = c_pool,
                 };
-                if (self.pipes.use_simd16 and S >= 2 and S <= 7) {
+                if (self.pipes.gdn_chunk_xmx != null and S >= 2 and S <= 7) {
                     b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 8, S * TOP_K, 1);
                 } else if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
                     b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
@@ -4774,7 +4801,7 @@ pub const Qwen4Model = struct {
                 .S = keep,
                 .flags = 2, // write_state ONLY!
             };
-            b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+            b.dispatch(self.pipes.gdn_delta_alu orelse self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
         }
     }
 
@@ -4853,7 +4880,7 @@ pub const Qwen4Model = struct {
                 b.barrier();
                 const cur_st = self.gdnStateAddr(gc);
                 const dl_pc = GdnDeltaPush{ .qkv_addr = self.sAddr(self.sl.gdn_qkv_silu), .a_addr = self.sAddr(self.sl.gdn_a), .b_addr = self.sAddr(self.sl.gdn_b), .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = self.sAddr(self.sl.gdn_y), .S = S, .flags = 3 };
-                b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                b.dispatch(self.pipes.gdn_delta_alu orelse self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = self.sAddr(self.sl.gdn_y), .z_addr = self.sAddr(self.sl.gdn_z), .w_addr = lw.gdn_norm_w, .out_addr = self.sAddr(self.sl.gdn_norm_out), .eps = RMS_EPS };
                 b.dispatch(self.pipes.rmsnorm_gated, &ng_pc, GDN_NV, S, 1);
@@ -5221,7 +5248,7 @@ pub const Qwen4Model = struct {
                         b.dispatch(m.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
                     } else {
                         const dl_pc = GdnDeltaPush{ .qkv_addr = base_a + pl_a.gdn_qkv_silu, .a_addr = base_a + pl_a.gdn_a, .b_addr = base_a + pl_a.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base_a + pl_a.gdn_y, .S = S_a, .flags = 3 };
-                        b.dispatch(m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                        b.dispatch(m.pipes.gdn_delta_alu orelse m.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                     }
                     b.barrier();
 
@@ -5759,7 +5786,7 @@ pub const Qwen4Model = struct {
                     b.dispatch(self.pipes.gdn_delta_p, &dl_pc, GDN_DV / 4, GDN_NV, 1);
                 } else {
                     const dl_pc = GdnDeltaPush{ .qkv_addr = base + pl.gdn_qkv_silu, .a_addr = base + pl.gdn_a, .b_addr = base + pl.gdn_b, .A_log_addr = lw.gdn_A_log, .dt_bias_addr = lw.gdn_dt_bias, .state_addr = cur_st, .state_out_addr = cur_st, .y_addr = base + pl.gdn_y, .S = S, .flags = 3 };
-                    b.dispatch(self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+                    b.dispatch(self.pipes.gdn_delta_alu orelse self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
                 }
                 b.barrier();
                 const ng_pc = RmsNormGatedPush{ .x_addr = base + pl.gdn_y, .z_addr = base + pl.gdn_z, .w_addr = lw.gdn_norm_w, .out_addr = base + pl.gdn_norm_out, .eps = RMS_EPS };
@@ -6066,7 +6093,7 @@ pub const Qwen4Model = struct {
                             b.barrier();
                         } else {
                             const gu_pc = MoeGateUpPush{ .x_addr = self.dAddr(self.sl.mixed), .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = self.dAddr(self.sl.top8_idx), .out_addr = self.dAddr(self.sl.moe_mid), .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
-                            if (self.pipes.use_simd16 and S >= 2 and S <= 7) {
+                            if (self.pipes.gdn_chunk_xmx != null and S >= 2 and S <= 7) {
                                 b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 8, S * TOP_K, 1);
                             } else if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
                                 b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
@@ -6147,11 +6174,13 @@ fn readAllFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
     const pipes = try Pipelines.init(ctx);
     defer pipes.deinit(ctx);
-    std.debug.print("All 47 Qwen4 pipelines compiled OK on {s} (cm16={}, xmx8x16={}, bf16={})\n", .{
+    std.debug.print("All 47 Qwen4 pipelines compiled OK on {s} (cm16={}, xmx8x16={}, bf16={}, simd16={}, alu_gemm={})\n", .{
         ctx.info.nameSlice(),
         ctx.info.has_coop_mat_16x16,
         ctx.info.has_coop_mat_8x16,
         ctx.info.has_coop_mat_bf16,
+        pipes.use_simd16,
+        pipes.use_alu_gemm,
     });
     if (pipes.qmm_affine8_gemm == null) {
         std.debug.print("No coopmat GEMM pipeline active; skipping parity tests.\n", .{});
@@ -6234,8 +6263,9 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
 
         const pc_ref = QmmAffine8Push{ .x_addr = x_buf.addr, .w_addr = w_buf.addr, .s_addr = s_buf.addr, .b_addr = b_buf.addr, .y_addr = y_ref.addr, .M = M, .K = K, .group_size = 64, .S = S, .out_mode = 0 };
         const pc_xmx = QmmAffine8Push{ .x_addr = x_buf.addr, .w_addr = w_buf.addr, .s_addr = s_buf.addr, .b_addr = b_buf.addr, .y_addr = y_xmx.addr, .M = M, .K = K, .group_size = 64, .S = S, .out_mode = 0 };
+        const rpw_s8: u32 = if (pipes.qmm_affine8_s8_simd16) 8 else 4;
         try b.begin();
-        b.dispatch(pipes.qmm_affine8_s8, &pc_ref, (M + 3) / 4, (S + 7) / 8, 1);
+        b.dispatch(pipes.qmm_affine8_s8, &pc_ref, (M + rpw_s8 - 1) / rpw_s8, (S + 7) / 8, 1);
         b.dispatch(pipes.qmm_affine8_gemm.?, &pc_xmx, (M + 63) / 64, (S + 63) / 64, 1);
         try b.submitAndWait();
         const cmp = helper.compareBf16(y_ref.asSlice(u16).ptr, y_xmx.asSlice(u16).ptr, S * M);
@@ -6282,7 +6312,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
     }
 
     // 3. qwen4_moe_router_gemm vs qwen4_moe_router (S=64, E=256, dim=2048)
-    {
+    if (pipes.moe_router_gemm != null) {
         const S: u32 = 64;
         const x_buf = try ctx.allocBuf(@as(u64, S) * DIM * 2);
         defer ctx.freeBuf(x_buf);
@@ -6435,9 +6465,11 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
         const sdpa_bf = AttnSdpaPush{ .q_addr = q_buf.addr, .qg_addr = qg_buf.addr, .k_cache_addr = k_bf16.addr, .v_cache_addr = v_bf16.addr, .out_addr = out_ref.addr, .pos0 = 0, .kv_stride = max_ctx * ATTN_HD, .scale = sc };
         const fl_bf = AttnFlashQ8Push{ .q_addr = q_buf.addr, .qg_addr = qg_buf.addr, .k_cache_addr = k_bf16.addr, .v_cache_addr = v_bf16.addr, .k_scale_addr = 0, .v_scale_addr = 0, .out_addr = out_xmx.addr, .pos0 = 0, .max_ctx = max_ctx, .scale = sc, .S = S };
+        const fl_gx: u32 = ATTN_NH / 4;
+        const fl_gy: u32 = if (pipes.use_alu_gemm) (S + 3) / 4 else (S + 15) / 16;
         try b.begin();
         b.dispatch(pipes.attn_sdpa, &sdpa_bf, ATTN_NH, S, 1);
-        b.dispatch(pipes.attn_flash.?, &fl_bf, ATTN_NH / 4, (S + 15) / 16, 1);
+        b.dispatch(pipes.attn_flash.?, &fl_bf, fl_gx, fl_gy, 1);
         try b.submitAndWait();
         const cmp_bf = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * ATTN_Q_DIM);
 
@@ -6445,7 +6477,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         const fl_q8 = AttnFlashQ8Push{ .q_addr = q_buf.addr, .qg_addr = qg_buf.addr, .k_cache_addr = k_q8.addr, .v_cache_addr = v_q8.addr, .k_scale_addr = k_sc.addr, .v_scale_addr = v_sc.addr, .out_addr = out_xmx.addr, .pos0 = 0, .max_ctx = max_ctx, .scale = sc, .S = S };
         try b.begin();
         b.dispatch(pipes.attn_sdpa_q8, &sdpa_q8, ATTN_NH, S, 1);
-        b.dispatch(pipes.attn_flash_q8.?, &fl_q8, ATTN_NH / 4, (S + 15) / 16, 1);
+        b.dispatch(pipes.attn_flash_q8.?, &fl_q8, fl_gx, fl_gy, 1);
         try b.submitAndWait();
         const cmp_q8 = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * ATTN_Q_DIM);
         std.debug.print("  [6/7] qwen4_attn_flash_xmx (BF16 / Q8_0 KV):   cos={d:.6}/{d:.6} max_err={d:.5}/{d:.5}\n", .{ cmp_bf.cos, cmp_q8.cos, cmp_bf.max_err, cmp_q8.max_err });
@@ -6510,6 +6542,54 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
             cmp_y.cos, cmp_s.cos, xmx_ms, prep_ns / 3.0 / 1e6, chk_ns / 3.0 / 1e6, seq_ms, seq_ms / xmx_ms,
         });
         if (cmp_y.cos < 0.999 or cmp_s.cos < 0.999) return error.XmxParityFailed;
+    } else if (pipes.gdn_delta_alu != null) {
+        const S: u32 = 512;
+        const qkv_buf = try ctx.allocBuf(@as(u64, S) * GDN_CONV_DIM * 2);
+        defer ctx.freeBuf(qkv_buf);
+        const a_buf = try ctx.allocBuf(@as(u64, S) * GDN_NV * 2);
+        defer ctx.freeBuf(a_buf);
+        const b_buf = try ctx.allocBuf(@as(u64, S) * GDN_NV * 2);
+        defer ctx.freeBuf(b_buf);
+        const alog_buf = try ctx.allocBuf(GDN_NV * 2);
+        defer ctx.freeBuf(alog_buf);
+        const dtb_buf = try ctx.allocBuf(GDN_NV * 2);
+        defer ctx.freeBuf(dtb_buf);
+        const st_in = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_in);
+        const st_ref = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_ref);
+        const st_alu = try ctx.allocBuf(@as(u64, GDN_NV) * GDN_DV * GDN_DK * 4);
+        defer ctx.freeBuf(st_alu);
+        const y_ref = try ctx.allocBuf(@as(u64, S) * GDN_VAL_DIM * 2);
+        defer ctx.freeBuf(y_ref);
+        const y_alu = try ctx.allocBuf(@as(u64, S) * GDN_VAL_DIM * 2);
+        defer ctx.freeBuf(y_alu);
+
+        helper.fillBf16(qkv_buf.asSlice(u16).ptr, S * GDN_CONV_DIM, &rng, 0.12);
+        helper.fillBf16(a_buf.asSlice(u16).ptr, S * GDN_NV, &rng, 0.5);
+        helper.fillBf16(b_buf.asSlice(u16).ptr, S * GDN_NV, &rng, 0.5);
+        helper.fillBf16(alog_buf.asSlice(u16).ptr, GDN_NV, &rng, 0.5);
+        helper.fillBf16(dtb_buf.asSlice(u16).ptr, GDN_NV, &rng, 0.5);
+        for (st_in.asSlice(f32)) |*v| v.* = helper.lcg(&rng) * 0.05;
+
+        const dl_ref = GdnDeltaPush{ .qkv_addr = qkv_buf.addr, .a_addr = a_buf.addr, .b_addr = b_buf.addr, .A_log_addr = alog_buf.addr, .dt_bias_addr = dtb_buf.addr, .state_addr = st_in.addr, .state_out_addr = st_ref.addr, .y_addr = y_ref.addr, .S = S, .flags = 3 };
+        const dl_alu = GdnDeltaPush{ .qkv_addr = qkv_buf.addr, .a_addr = a_buf.addr, .b_addr = b_buf.addr, .A_log_addr = alog_buf.addr, .dt_bias_addr = dtb_buf.addr, .state_addr = st_in.addr, .state_out_addr = st_alu.addr, .y_addr = y_alu.addr, .S = S, .flags = 3 };
+
+        try b.begin();
+        b.dispatch(pipes.gdn_delta, &dl_ref, GDN_DV / 16, GDN_NV, 1);
+        b.dispatch(pipes.gdn_delta_alu.?, &dl_alu, GDN_DV / 16, GDN_NV, 1);
+        try b.submitAndWait();
+
+        const cmp_y = helper.compareBf16(y_ref.asSlice(u16).ptr, y_alu.asSlice(u16).ptr, S * GDN_VAL_DIM);
+        const cmp_s = helper.compareF32(st_ref.asSlice(f32).ptr, st_alu.asSlice(f32).ptr, GDN_NV * GDN_DV * GDN_DK);
+        const seq_ns = try ctx.dispatchTimed(pipes.gdn_delta, &dl_ref, GDN_DV / 16, GDN_NV, 1, 3);
+        const alu_ns = try ctx.dispatchTimed(pipes.gdn_delta_alu.?, &dl_alu, GDN_DV / 16, GDN_NV, 1, 3);
+        const seq_ms = seq_ns / 3.0 / 1e6;
+        const alu_ms = alu_ns / 3.0 / 1e6;
+        std.debug.print("  [7/7] qwen4_gdn_delta_alu (S=512 Y / state):   cos={d:.6}/{d:.6} | ALU={d:.2} ms vs seq={d:.2} ms -> {d:.2}x!\n", .{
+            cmp_y.cos, cmp_s.cos, alu_ms, seq_ms, seq_ms / alu_ms,
+        });
+        if (cmp_y.cos < 0.9999 or cmp_s.cos < 0.9999) return error.XmxParityFailed;
     }
 
     // 7. S=512 GEMM throughput comparison: qmm_affine8_gemm (XMX) vs qmm_affine8_s8 (scalar) on M=4096, K=2048
@@ -6537,7 +6617,8 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         // Warmup
         _ = try ctx.dispatchTimed(pipes.qmm_affine8_gemm.?, &pc, (M + 63) / 64, (S + 63) / 64, 1, 2);
         const xmx_ns = try ctx.dispatchTimed(pipes.qmm_affine8_gemm.?, &pc, (M + 63) / 64, (S + 63) / 64, 1, 5);
-        const s8_ns = try ctx.dispatchTimed(pipes.qmm_affine8_s8, &pc, (M + 3) / 4, (S + 7) / 8, 1, 2);
+        const rpw_s8: u32 = if (pipes.qmm_affine8_s8_simd16) 8 else 4;
+        const s8_ns = try ctx.dispatchTimed(pipes.qmm_affine8_s8, &pc, (M + rpw_s8 - 1) / rpw_s8, (S + 7) / 8, 1, 2);
         const xmx_ms = xmx_ns / 5.0 / 1e6;
         const s8_ms = s8_ns / 2.0 / 1e6;
         std.debug.print("  [bench] S=512 M=4096 K=2048 affine8: XMX={d:.2} ms ({d:.2} TFLOPS) vs S8={d:.2} ms ({d:.2} TFLOPS) -> {d:.2}x speedup!\n", .{

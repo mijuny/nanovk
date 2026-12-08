@@ -1,0 +1,174 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#include "common_bda.glsl"
+
+// Pure-BDA Intel Xe-LPG Native SIMD16 Hybrid FP16-Inner / FP32-Outer MoE Down Projection GEMM!
+// Works with qwen4_moe_group_xmx (TILE_T=32, nt.v[4]=16 -> BM=128, BN=32, BK=32)!
+// - 16 SIMD16 subgroups (local_size_x = 256, 4 along M x 4 along N -> 32 M x 8 N / sg).
+// - 16 FP32 outer accs (32 GRFs) + 16 FP16 inner partials (16 GRFs) + 12 tile GRFs -> 0:0 spills!
+// - SLM: sX[32][9] (2.25 KiB) + sW[128][9] (9.0 KiB) = 11.4 KiB (100% 32-bank conflict-free)!
+// DispatchIndirect: (ceil(M / 128)=16, n_tiles, 1), local_size_x = 256, requiredSubgroupSize = 16.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t mid_addr;         // bf16 [S * top_k, K] (K = 512)
+    uint64_t w_addr;           // u32 [256, M, K/8]
+    uint64_t s_addr;           // bf16 [256, M, K/64]
+    uint64_t b_addr;           // bf16 [256, M, K/64]
+    uint64_t tile_expert_addr; // u32 [max_tiles]
+    uint64_t tile_count_addr;  // u32 [max_tiles]
+    uint64_t tile_sk_addr;     // u32 [max_tiles * 32]
+    uint64_t num_tiles_addr;   // u32 [>=8]
+    uint64_t out_addr;         // bf16 [S * top_k, M] (M = 2048)
+    uint M;                    // 2048
+    uint K;                    // 512
+    uint64_t cache_slot_addr;  // unused on UMA
+    uint64_t cache_pool_addr;  // unused on UMA
+} p;
+
+shared f16vec4 sX[32][9];
+shared f16vec4 sW[128][9];
+shared uint s_sk[32];
+
+void main() {
+    uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= UintBufRO(p.num_tiles_addr).v[0]) return;
+
+    uint tid = gl_LocalInvocationID.x;   // 0..255
+    uint sg = gl_SubgroupID;             // 0..15 (4 along M x 4 along N)
+    uint lane = gl_SubgroupInvocationID; // 0..15
+
+    uint sg_m = (sg & 3u) * 32u;
+    uint sg_n = (sg >> 2u) * 8u;
+
+    uint expert = UintBufRO(p.tile_expert_addr).v[tile_id];
+    uint cnt = UintBufRO(p.tile_count_addr).v[tile_id];
+    if (tid < 32u) {
+        s_sk[tid] = (tid < cnt) ? UintBufRO(p.tile_sk_addr).v[tile_id * 32u + tid] : 0u;
+    }
+    barrier();
+
+    uint m0 = gl_WorkGroupID.x * 128u;
+    uint x_v2_per_row = p.K >> 2u; // 4 bf16 per uvec2
+    uint w_v2_per_row = p.K >> 4u; // 16 nibbles per uvec2
+    uint g_per_row    = p.K >> 6u; // group_size = 64
+
+    Uvec2BufRO x_v2 = Uvec2BufRO(p.mid_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.w_addr);
+    U16BufRO s_b = U16BufRO(p.s_addr);
+    U16BufRO b_b = U16BufRO(p.b_addr);
+
+    // X load: 256 threads = 32 tokens x 8 chunks (1 uvec2 = 4 bf16 = 1 f16vec4/thread -> BK=32!)
+    uint xt = tid >> 3u;
+    uint xq = tid & 7u;
+    bool valid_xt = (xt < cnt);
+    uint x_tok_base = valid_xt ? (s_sk[xt] * x_v2_per_row) : 0u;
+
+    // W load: 256 threads = 128 rows x 2 halves (1 uvec2 = 16 nibbles = 4 f16vec4/thread -> BK=32!)
+    uint w_loc = tid >> 1u;
+    uint w_half = tid & 1u;
+    uint kv_w = w_half << 2u; // 0 or 4
+    uint m_glob = m0 + w_loc;
+    bool valid_m = (m_glob < p.M);
+    uint e_row = expert * p.M + m_glob;
+    uint w_row_base = e_row * w_v2_per_row;
+    uint g_row_base = e_row * g_per_row;
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    bool sg_active = (sg_n < cnt);
+    uint m_lane = sg_m + lane;
+    uint x_lane = sg_n + (lane & 7u);
+
+    for (uint kt = 0u; kt < w_v2_per_row; kt += 2u) {
+        if (valid_xt) {
+            uvec2 xv = x_v2.v[x_tok_base + kt * 4u + xq];
+            sX[xt][xq] = f16vec4(
+                float16_t(uintBitsToFloat((xv.x & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((xv.y & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u))
+            );
+        } else {
+            sX[xt][xq] = f16vec4(0.0hf);
+        }
+
+        if (valid_m) {
+            uint g = kt >> 2u;
+            float sc = bf16_to_f32(s_b.v[g_row_base + g]);
+            float bi = bf16_to_f32(b_b.v[g_row_base + g]);
+            uvec2 ww = w_v2.v[w_row_base + kt + w_half];
+            sW[w_loc][kv_w + 0u] = f16vec4(fma(vec4(
+                float((ww.x >>  0u) & 0xFu), float((ww.x >>  4u) & 0xFu),
+                float((ww.x >>  8u) & 0xFu), float((ww.x >> 12u) & 0xFu)), vec4(sc), vec4(bi)));
+            sW[w_loc][kv_w + 1u] = f16vec4(fma(vec4(
+                float((ww.x >> 16u) & 0xFu), float((ww.x >> 20u) & 0xFu),
+                float((ww.x >> 24u) & 0xFu), float((ww.x >> 28u) & 0xFu)), vec4(sc), vec4(bi)));
+            sW[w_loc][kv_w + 2u] = f16vec4(fma(vec4(
+                float((ww.y >>  0u) & 0xFu), float((ww.y >>  4u) & 0xFu),
+                float((ww.y >>  8u) & 0xFu), float((ww.y >> 12u) & 0xFu)), vec4(sc), vec4(bi)));
+            sW[w_loc][kv_w + 3u] = f16vec4(fma(vec4(
+                float((ww.y >> 16u) & 0xFu), float((ww.y >> 20u) & 0xFu),
+                float((ww.y >> 24u) & 0xFu), float((ww.y >> 28u) & 0xFu)), vec4(sc), vec4(bi)));
+        } else {
+            sW[w_loc][kv_w + 0u] = f16vec4(0.0hf);
+            sW[w_loc][kv_w + 1u] = f16vec4(0.0hf);
+            sW[w_loc][kv_w + 2u] = f16vec4(0.0hf);
+            sW[w_loc][kv_w + 3u] = f16vec4(0.0hf);
+        }
+        barrier();
+
+        if (sg_active) {
+            f16vec2 p0 = f16vec2(0.0hf), p1 = f16vec2(0.0hf), p2 = f16vec2(0.0hf), p3 = f16vec2(0.0hf);
+            f16vec2 p4 = f16vec2(0.0hf), p5 = f16vec2(0.0hf), p6 = f16vec2(0.0hf), p7 = f16vec2(0.0hf);
+
+            [[dont_unroll]] for (uint kv = 0u; kv < 8u; ++kv) {
+                f16vec4 xk = sX[x_lane][kv];
+                f16vec4 w0 = sW[m_lane +  0u][kv];
+                f16vec4 w1 = sW[m_lane + 16u][kv];
+
+#define FMA_HF(W, COMP, XVAL) { \
+                    float16_t _w = (W); \
+                    float16_t _x = (XVAL); \
+                    p0.COMP = fma(_w, subgroupBroadcast(_x, 0u), p0.COMP); \
+                    p1.COMP = fma(_w, subgroupBroadcast(_x, 1u), p1.COMP); \
+                    p2.COMP = fma(_w, subgroupBroadcast(_x, 2u), p2.COMP); \
+                    p3.COMP = fma(_w, subgroupBroadcast(_x, 3u), p3.COMP); \
+                    p4.COMP = fma(_w, subgroupBroadcast(_x, 4u), p4.COMP); \
+                    p5.COMP = fma(_w, subgroupBroadcast(_x, 5u), p5.COMP); \
+                    p6.COMP = fma(_w, subgroupBroadcast(_x, 6u), p6.COMP); \
+                    p7.COMP = fma(_w, subgroupBroadcast(_x, 7u), p7.COMP); \
+                }
+                FMA_HF(w0.x, x, xk.x) FMA_HF(w0.y, x, xk.y) FMA_HF(w0.z, x, xk.z) FMA_HF(w0.w, x, xk.w)
+                FMA_HF(w1.x, y, xk.x) FMA_HF(w1.y, y, xk.y) FMA_HF(w1.z, y, xk.z) FMA_HF(w1.w, y, xk.w)
+#undef FMA_HF
+            }
+
+            a0 += vec2(p0); a1 += vec2(p1); a2 += vec2(p2); a3 += vec2(p3);
+            a4 += vec2(p4); a5 += vec2(p5); a6 += vec2(p6); a7 += vec2(p7);
+        }
+        barrier();
+    }
+
+    if (!sg_active) return;
+
+    U16BufWO out_b = U16BufWO(p.out_addr);
+    uint rm0 = m0 + m_lane;
+    bool m0v = (rm0 +  0u < p.M);
+    bool m1v = (rm0 + 16u < p.M);
+#define ST_DN(TI, V) { \
+        if ((TI) < cnt) { \
+            uint _sk = s_sk[(TI)]; \
+            uint _base = _sk * p.M + rm0; \
+            if (m0v) out_b.v[_base +  0u] = f32_to_bf16((V).x); \
+            if (m1v) out_b.v[_base + 16u] = f32_to_bf16((V).y); \
+        } \
+    }
+    ST_DN(sg_n + 0u, a0) ST_DN(sg_n + 1u, a1) ST_DN(sg_n + 2u, a2) ST_DN(sg_n + 3u, a3)
+    ST_DN(sg_n + 4u, a4) ST_DN(sg_n + 5u, a5) ST_DN(sg_n + 6u, a6) ST_DN(sg_n + 7u, a7)
+#undef ST_DN
+}
