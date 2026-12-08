@@ -130,6 +130,29 @@ Measured on Arch/Omarchy Linux (`tuli`: ASUS ExpertBook B9406CAA, Intel Core Ult
 
 ---
 
+## Intel Xe-LPG Integrated GPU Benchmarks (`intel-mtl` Branch — Arc Graphics Meteor Lake, Mesa ANV 26.3.1)
+
+Measured on Arch/Omarchy Linux (`liekki`: Framework Laptop 13 Intel Core Ultra Series 1, Intel Core Ultra 7 165H, **Intel Arc Graphics (MTL)** Meteor Lake Xe-LPG iGPU without XMX, 93 GiB DDR5 UMA, `70.29 GiB` ANV `DEVICE_LOCAL` heap / `63.26 GiB` available, plugged in `AC=1`).
+
+| Model & Workload (`intel-mtl`) | Baseline (`SIMD32`) | Optimized (`SIMD16`) | Gain / Notes |
+|---|---:|---:|---|
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (no XMX) | 65.9 tok/s (`7,767.7 ms`) | **76.9 tok/s** (`6,662.1 ms`) | **+16.7%** via SIMD16 `qmm_affine8_s8` + `moe_gate_up_xmx16`, `next_tok=271`, `cos=0.973` |
+| **Qwen4-35B-A3B** GPU-only `S=16x32` Prefill | 48.3 tok/s (`10,600.7 ms`) | **61.3 tok/s** (`8,352.6 ms`) | **+26.9%**, `next_tok=271` |
+| **Qwen4-35B-A3B** Live `:8098` SSE File Edit (`O(1)` Suffix Lookup) | — | **34.71 tok/s** (`33.11` client) | `spec=98.4%`, `ng=239/23`, `32K` Q8_0 KV, exact edit |
+| **Qwen4-35B-A3B** Live `:8098` SSE Codegen / Ollama JSON (`32K` Q8_0) | — | **24.07 tok/s** Code / **23.02** JSON | `5.12 s` server ready, `0.64 s` TTFT (`spec=89.9%`), exact `{"ok": true, "city": "Paris"}` |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1` / `gamma=2`, 128 tok, Q8_0) | 21.33 / 19.61 tok/s | **22.30 / 22.15 tok/s** | **`gamma=1` +4.5%** (`verify=75.6 ms`, `78.9%` acc); **`gamma=2` +13.0%** (`verify=97.5 ms`, `71.7%` acc) |
+| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (128 tok, Q8_0 KV) | 17.05 tok/s (`58.64 ms/tok`) | **19.28 tok/s** (`51.87 ms/tok`) | **+13.1%** (`52.41 ms` kernel = **~87%** of `65.5 GB/s` DDR5 UMA roofline) |
+| **Qwen4-35B-A3B** Batched Verify (`S=1 / 2 / 3 / 8 / 16`) | `55.5 / 72.9 / 103.8 / 255.0 / 458.4 ms` | **`52.4 / 79.3 / 80.6 / 257.6 / 430.2 ms`** | `S=3` **-22.3%** (`26.88 ms/tok`), `S=16` **-6.2%** (`26.89 ms/tok`) |
+| **Inkling-2-Mini** `S=1` / `S=4` / `S=8` Profile | — | **15.3 / 22.4 / 27.5 tok/s** | `16/16` `S=8` parity, `13/13` `Rewind(keep=3)` parity (`15.53 GiB` / 66 slabs) |
+| **Inkling-2-Mini** CLI Plain / Markov MTP (`gamma=1` / `gamma=4`, 256 tok) | — | **14.05 / 13.45 / 12.21 tok/s** | **256/256 bit-exact** (`GEN == MTP`), `gamma=1` `77.8%` acc (`1.77 tok/rd`), `gamma=4` `47.7%` acc (`2.87 tok/rd`) |
+| **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | — | **66.9 GB/s peak** (`65.5 GB/s` mean) | `DEVICE_LOCAL \| HOST_VISIBLE \| HOST_COHERENT` (`WC`), `subgroupSize=32 (range 8..32, force32=true)` |
+
+### Key Intel Xe-LPG / Meteor Lake Engineering Notes (`intel-mtl`)
+
+1. **Decoupling Native Intel `SIMD16` from Xe3 `XMX` (`use_simd16`):** Meteor Lake Xe-LPG (`vendor 0x8086`, `minSubgroupSize=8..maxSubgroupSize=32`) lacks `VK_KHR_cooperative_matrix` (`cm16=false, xmx8x16=false, bf16=false`), so previously all pure-SIMD16 decode kernels (`*_xmx16.comp` and SIMD16 `qmm_affine8{,_s2,_s3}`) were bypassed. Separating `use_simd16` from `use_xmx` in `qwen4.zig` — and compiling `qmm_affine8_s8` at `SIMD16` when `!use_xmx` — lifts plain `S=1` decode by **+13.1%** (`17.05 -> 19.28 tok/s`), `MTP gamma=2` by **+13.0%** (`19.61 -> 22.15 tok/s`), `S=512` prefill by **+16.7%** (`65.9 -> 76.9 tok/s`), and `S=16x32` prefill by **+26.9%** (`48.3 -> 61.3 tok/s`) with zero changes on Apple, AMD, NVIDIA, or Intel Xe3 GPUs (`NANOVK_NO_SIMD16=1` available for A/B testing).
+
+---
+
 ## Performance Progression
 
 ### Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (tok/s)
