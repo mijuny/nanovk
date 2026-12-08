@@ -1,0 +1,178 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common_bda.glsl"
+
+// Pure-BDA Intel Xe-LPG Native SIMD16 Zero-Spill Expert-Deduplicated MoE Gate+Up+SiLU (S = 2..7)!
+// - 8 rows/WG (8 SIMD16 subgroups x 16 lanes = 128 threads, requiredSubgroupSize = 16).
+// - Workgroup-uniform dedup list stored in 72 bytes of SLM (zero per-thread array spills!).
+// - Streams 1 uint (8 nibbles) at a time with [[dont_unroll]] -> 0:0 GRF spills on Xe-LPG's 256-bit GRFs!
+// Dispatch: (ceil(H / 8) = 64, S * 8, 1), local_size_x = 128, requiredSubgroupSize = 16.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;          // bf16 [S, K] (K = 2048)
+    uint64_t gw_addr;         // u32 [256, H, K/8]
+    uint64_t gs_addr;         // bf16 [256, H, K/64]
+    uint64_t gb_addr;         // bf16 [256, H, K/64]
+    uint64_t uw_addr;         // u32 [256, H, K/8]
+    uint64_t us_addr;         // bf16 [256, H, K/64]
+    uint64_t ub_addr;         // bf16 [256, H, K/64]
+    uint64_t idx_addr;        // u32 [S, 8]
+    uint64_t out_addr;        // bf16 [S, 8, H] (H = 512)
+    uint H;                   // 512
+    uint K;                   // 2048
+    uint top_k;               // 8
+    uint group_size;          // 64
+    uint64_t cache_slot_addr; // unused on UMA
+    uint64_t cache_pool_addr; // unused on UMA
+} p;
+
+shared uint s_skip;
+shared uint s_mcnt;
+shared uint s_ms[8];
+shared uint s_mslot[8];
+
+vec3 dot8_gu(uvec4 xv, uint pg, uint pu) {
+    float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u);
+    float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u);
+    float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u);
+    float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u);
+    float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u);
+    float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u);
+    float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u);
+    float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u);
+    float xs = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+    float dg = x0 * float((pg >>  0u) & 0xFu) + x1 * float((pg >>  4u) & 0xFu)
+             + x2 * float((pg >>  8u) & 0xFu) + x3 * float((pg >> 12u) & 0xFu)
+             + x4 * float((pg >> 16u) & 0xFu) + x5 * float((pg >> 20u) & 0xFu)
+             + x6 * float((pg >> 24u) & 0xFu) + x7 * float((pg >> 28u) & 0xFu);
+    float du = x0 * float((pu >>  0u) & 0xFu) + x1 * float((pu >>  4u) & 0xFu)
+             + x2 * float((pu >>  8u) & 0xFu) + x3 * float((pu >> 12u) & 0xFu)
+             + x4 * float((pu >> 16u) & 0xFu) + x5 * float((pu >> 20u) & 0xFu)
+             + x6 * float((pu >> 24u) & 0xFu) + x7 * float((pu >> 28u) & 0xFu);
+    return vec3(dg, du, xs);
+}
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    uint S = gl_NumWorkGroups.y >> 3u;
+    uint s_primary = slot >> 3u;
+    UintBufRO idx_b = UintBufRO(p.idx_addr);
+    uint expert = idx_b.v[slot];
+
+    if (gl_LocalInvocationID.x == 0u) {
+        uint skip = 0u;
+        uint prior_end = s_primary << 3u;
+        for (uint k0 = 0u; k0 < prior_end; ++k0) {
+            if (idx_b.v[k0] == expert) { skip = 1u; break; }
+        }
+        s_skip = skip;
+        if (skip == 0u) {
+            s_ms[0] = s_primary;
+            s_mslot[0] = slot;
+            uint cnt = 1u;
+            for (uint s2 = s_primary + 1u; s2 < S; ++s2) {
+                uint base2 = s2 << 3u;
+                for (uint k2 = 0u; k2 < 8u; ++k2) {
+                    if (idx_b.v[base2 + k2] == expert) {
+                        s_ms[cnt] = s2;
+                        s_mslot[cnt] = base2 + k2;
+                        cnt += 1u;
+                        break;
+                    }
+                }
+            }
+            s_mcnt = cnt;
+        }
+    }
+    barrier();
+    if (s_skip != 0u) return;
+
+    uint j = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (j >= p.H) return;
+
+    uint m_cnt = s_mcnt;
+    uint lane = gl_SubgroupInvocationID; // 0..15
+    uint wpr = p.K >> 3u;                // 256 uvec4/row (= 256 u32 of nibbles/row!)
+    uint gpr = p.K >> 6u;                // 32 groups/row
+    uint row = expert * p.H + j;
+    uint w_u32_base = row * wpr;         // 256 u32/row
+    uint g_base = row * gpr;
+    uint g_half = lane >> 1u;
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    UintBufRO gw_u = UintBufRO(p.gw_addr);
+    U16BufRO gs = U16BufRO(p.gs_addr);
+    U16BufRO gb = U16BufRO(p.gb_addr);
+    UintBufRO uw_u = UintBufRO(p.uw_addr);
+    U16BufRO us = U16BufRO(p.us_addr);
+    U16BufRO ub = U16BufRO(p.ub_addr);
+    U16BufWO out_b = U16BufWO(p.out_addr);
+
+    if (m_cnt == 2u) {
+        float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+        uint st0 = s_ms[0] * wpr;
+        uint st1 = s_ms[1] * wpr;
+        [[dont_unroll]] for (uint b = 0u; b < 4u; ++b) {
+            uint g = b * 8u + g_half;
+            float sc_g = bf16_to_f32(gs.v[g_base + g]);
+            float bi_g = bf16_to_f32(gb.v[g_base + g]);
+            float sc_u = bf16_to_f32(us.v[g_base + g]);
+            float bi_u = bf16_to_f32(ub.v[g_base + g]);
+            uint off = b * 64u + lane * 4u;
+            vec3 s0 = vec3(0.0);
+            vec3 s1 = vec3(0.0);
+            [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint pg = gw_u.v[w_u32_base + off + c];
+                uint pu = uw_u.v[w_u32_base + off + c];
+                s0 += dot8_gu(x_v4.v[st0 + off + c], pg, pu);
+                s1 += dot8_gu(x_v4.v[st1 + off + c], pg, pu);
+            }
+            ag0 = fma(s0.x, sc_g, fma(s0.z, bi_g, ag0));
+            au0 = fma(s0.y, sc_u, fma(s0.z, bi_u, au0));
+            ag1 = fma(s1.x, sc_g, fma(s1.z, bi_g, ag1));
+            au1 = fma(s1.y, sc_u, fma(s1.z, bi_u, au1));
+        }
+        float gv0 = subgroupAdd(ag0), uv0 = subgroupAdd(au0);
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(gv0));
+            float uf = bf16_to_f32(f32_to_bf16(uv0));
+            out_b.v[s_mslot[0] * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+        float gv1 = subgroupAdd(ag1), uv1 = subgroupAdd(au1);
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(gv1));
+            float uf = bf16_to_f32(f32_to_bf16(uv1));
+            out_b.v[s_mslot[1] * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+        return;
+    }
+
+    // m_cnt == 1 (common S=2/3 non-duplicate case) or m_cnt >= 3:
+    [[dont_unroll]] for (uint m = 0u; m < m_cnt; ++m) {
+        float ag = 0.0, au = 0.0;
+        uint stm = s_ms[m] * wpr;
+        [[dont_unroll]] for (uint b = 0u; b < 4u; ++b) {
+            uint g = b * 8u + g_half;
+            float sc_g = bf16_to_f32(gs.v[g_base + g]);
+            float bi_g = bf16_to_f32(gb.v[g_base + g]);
+            float sc_u = bf16_to_f32(us.v[g_base + g]);
+            float bi_u = bf16_to_f32(ub.v[g_base + g]);
+            uint off = b * 64u + lane * 4u;
+            vec3 s = vec3(0.0);
+            [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint pg = gw_u.v[w_u32_base + off + c];
+                uint pu = uw_u.v[w_u32_base + off + c];
+                s += dot8_gu(x_v4.v[stm + off + c], pg, pu);
+            }
+            ag = fma(s.x, sc_g, fma(s.z, bi_g, ag));
+            au = fma(s.y, sc_u, fma(s.z, bi_u, au));
+        }
+        float gv = subgroupAdd(ag), uv = subgroupAdd(au);
+        if (lane == 0u) {
+            float gf = bf16_to_f32(f32_to_bf16(gv));
+            float uf = bf16_to_f32(f32_to_bf16(uv));
+            out_b.v[s_mslot[m] * p.H + j] = f32_to_bf16((gf / (1.0 + exp(-gf))) * uf);
+        }
+    }
+}

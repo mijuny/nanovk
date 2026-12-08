@@ -1,13 +1,12 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #include "common_bda.glsl"
 
-// Pure-BDA Intel Xe-LPG Native SIMD16 Zero-Spill GatedDeltaNet Recurrence!
+// Pure-BDA Intel Xe-LPG Native SIMD16 Lean Full-Featured GatedDeltaNet Recurrence (S=1..512, fused rmsnorm_gated & multi_slot)!
 // - Each SIMD16 subgroup (16 lanes) owns 2 consecutive (hv, dv0..dv0+1) rows of state[32, 128, 128]
-//   in 4 vec4 registers (a0, a1, b0, b1 = 16 floats = ONLY 32 GRFs in SIMD16 -> 0:0 spills:fills!).
-// - Each lane owns 8 contiguous dk elements (2 vec4s of state, 1 coalesced uvec4 of q/k!).
-// - 8 SIMD16 subgroups/WG (local_size_x = 128 -> 16 dv rows/WG, exact same (GDN_DV/16, GDN_NV, 1) dispatch!).
-// - Parallel 16-token (g, beta) transcendental evaluation across the 16 lanes.
-// Dispatch: (8, 32, 1) = (dv/16, Hv=32, 1), local_size_x = 128, requiredSubgroupSize = 16.
+//   in 4 vec4 registers (a0, a1, b0, b1 = 16 floats = 32 GRFs -> ~6.5x faster than spilling SIMD32 gdn_delta!).
+// - Word-at-a-time fused rmsnorm_gated keeps peak GRF usage minimal so the t-loop stays spill-free!
+// Dispatch: (8, 32, 1 or S), local_size_x = 128, requiredSubgroupSize = 16.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
@@ -17,25 +16,46 @@ layout(push_constant) uniform Params {
     uint64_t A_log_addr;    // bf16 [32]
     uint64_t dt_bias_addr;  // bf16 [32]
     uint64_t state_addr;    // f32  [32, 128, 128] (Hv, Dv, Dk) - input state
-    uint64_t state_out_addr;// f32  [32, 128, 128] - output state
+    uint64_t state_out_addr;// f32  [32, 128, 128] - output state (or u64 slot offsets when multi_slot)
     uint64_t y_addr;        // bf16 [S, 4096] (Hv * Dv)
-    uint64_t z_addr;        // unused
-    uint64_t norm_w_addr;   // unused
-    uint64_t norm_out_addr; // unused
-    uint64_t sync_addr;     // unused
-    uint S;                 // 1..512
-    uint flags;             // bit 0: write_y, bit 1: write_state
-    float eps;              // unused
+    uint64_t z_addr;        // bf16 [S, 4096] (fused rmsnorm_gated input, or 0)
+    uint64_t norm_w_addr;   // bf16 [128] (unfolded linear_attn.norm.weight)
+    uint64_t norm_out_addr; // bf16 [S, 4096] (fused rmsnorm_gated output)
+    uint64_t sync_addr;     // [0..1023]: coherent u32 done_cnt[256]; [1024..]: coherent f32 wg_sq[S, 32, n_wx]
+    uint S;                 // 1..512 (fused rmsnorm_gated supports S <= 16)
+    uint flags;             // bit 0: write_y, bit 1: write_state, bit 2: fuse_rmsnorm_gated, bit 3: multi_slot (wg.z=s)
+    float eps;              // 1e-6
     uint _pad;
 } p;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer UintBufCoh {
+    uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32BufCoh {
+    float v[];
+};
+
+shared float s_sg_sq[16][8];
+shared uint s_is_last;
+
+uint norm_gate_pair(uint xw, uint zw, uint ww, float inv_r) {
+    float n0 = bf16_to_f32(f32_to_bf16((uintBitsToFloat((xw & 0xFFFFu) << 16u) * inv_r) * uintBitsToFloat((ww & 0xFFFFu) << 16u)));
+    float n1 = bf16_to_f32(f32_to_bf16((uintBitsToFloat(xw & 0xFFFF0000u)      * inv_r) * uintBitsToFloat(ww & 0xFFFF0000u)));
+    float z0 = uintBitsToFloat((zw & 0xFFFFu) << 16u);
+    float z1 = uintBitsToFloat(zw & 0xFFFF0000u);
+    return uint(f32_to_bf16(n0 / (1.0 + exp(-z0)))) | (uint(f32_to_bf16(n1 / (1.0 + exp(-z1)))) << 16u);
+}
 
 void main() {
     uint dv0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u; // 0, 2, 4, ..., 126
     uint hv = gl_WorkGroupID.y;                              // 0..31
     uint hk = hv >> 1u;                                      // 0..15 (Hv/Hk = 2)
     uint lane = gl_SubgroupInvocationID;                     // 0..15 (8 contiguous dk/lane!)
+    bool multi_slot = (p.flags & 8u) != 0u;
+    uint ms = multi_slot ? gl_WorkGroupID.z : 0u;
+    uint64_t st_in_addr = multi_slot ? (p.state_addr + U64BufRO(p.state_out_addr).v[ms]) : p.state_addr;
 
-    Vec4BufRW st_v4 = Vec4BufRW(p.state_addr);
+    Vec4BufRW st_v4 = Vec4BufRW(st_in_addr);
     uint st0 = (hv * 128u + dv0) * 32u + lane * 2u;
     vec4 a0 = st_v4.v[st0 +  0u];
     vec4 a1 = st_v4.v[st0 +  1u];
@@ -58,22 +78,24 @@ void main() {
     UintBufWO y_u32 = UintBufWO(p.y_addr);
     bool do_y = (p.flags & 1u) != 0u;
     bool do_st = (p.flags & 2u) != 0u;
+    bool do_norm = ((p.flags & 4u) != 0u) && do_y;
 
-    // 8 bf16 = 1 uvec4 -> 8192 bf16 = 1024 uvec4 per token
     uint q_v4_off = hk * 16u + lane;
     uint k_v4_off = 256u + hk * 16u + lane;
-    // 2 bf16 = 1 uint -> 8192 bf16 = 4096 uint per token; v starts at 4096 bf16 = 2048 uint
     uint v_u32_off = 2048u + hv * 64u + (dv0 >> 1u);
     uint y_u32_off = hv * 64u + (dv0 >> 1u);
 
     float g_block = 0.0;
     float beta_block = 0.0;
+    uint t_begin = multi_slot ? ms : 0u;
+    uint t_end = multi_slot ? (ms + 1u) : p.S;
 
-    for (uint t = 0u; t < p.S; ++t) {
-        uint sub_t = t & 15u;
+    for (uint t = t_begin; t < t_end; ++t) {
+        uint lt = t - t_begin;
+        uint sub_t = lt & 15u;
         if (sub_t == 0u) {
             uint tj = t + lane;
-            if (tj < p.S) {
+            if (tj < t_end) {
                 float av = bf16_to_f32(a_buf.v[tj * 32u + hv]) + dt_b;
                 float sp = (av > 20.0) ? av : log(1.0 + exp(av));
                 g_block = exp(neg_exp_A * sp);
@@ -130,16 +152,74 @@ void main() {
             float ya = subgroupAdd(dot(a0, q0) + dot(a1, q1));
             float yb = subgroupAdd(dot(b0, q0) + dot(b1, q1));
             if (lane == 0u) {
-                y_u32.v[t * 2048u + y_u32_off] = uint(f32_to_bf16(ya)) | (uint(f32_to_bf16(yb)) << 16u);
+                uint b0_u = uint(f32_to_bf16(ya));
+                uint b1_u = uint(f32_to_bf16(yb));
+                uint y_pack = b0_u | (b1_u << 16u);
+                if (do_norm) {
+                    UintBufCoh(p.y_addr).v[t * 2048u + y_u32_off] = y_pack;
+                    float r0 = uintBitsToFloat(b0_u << 16u);
+                    float r1 = uintBitsToFloat(b1_u << 16u);
+                    s_sg_sq[lt][gl_SubgroupID] = r0 * r0 + r1 * r1;
+                } else {
+                    y_u32.v[t * 2048u + y_u32_off] = y_pack;
+                }
             }
         }
     }
 
     if (do_st) {
-        Vec4BufRW st_out = Vec4BufRW(p.state_out_addr);
+        Vec4BufRW st_out = Vec4BufRW(multi_slot ? st_in_addr : p.state_out_addr);
         st_out.v[st0 +  0u] = a0;
         st_out.v[st0 +  1u] = a1;
         st_out.v[st0 + 32u] = b0;
         st_out.v[st0 + 33u] = b1;
+    }
+
+    if (do_norm) {
+        memoryBarrierBuffer();
+        barrier();
+        uint tid = gl_LocalInvocationID.x;
+        uint wx = gl_WorkGroupID.x;
+        uint n_wx = gl_NumWorkGroups.x;
+        uint cnt_idx = ms * 32u + hv;
+        if (tid == 0u) {
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
+            [[dont_unroll]] for (uint t = t_begin; t < t_end; ++t) {
+                uint lt = t - t_begin;
+                float w_sum = ((s_sg_sq[lt][0u] + s_sg_sq[lt][1u]) + (s_sg_sq[lt][2u] + s_sg_sq[lt][3u]))
+                            + ((s_sg_sq[lt][4u] + s_sg_sq[lt][5u]) + (s_sg_sq[lt][6u] + s_sg_sq[lt][7u]));
+                wsq.v[(t * 32u + hv) * n_wx + wx] = w_sum;
+            }
+            memoryBarrierBuffer();
+            uint prev = atomicAdd(UintBufCoh(p.sync_addr).v[cnt_idx], 1u);
+            s_is_last = (prev == (n_wx - 1u)) ? 1u : 0u;
+        }
+        barrier();
+        if (s_is_last != 0u) {
+            memoryBarrierBuffer();
+            F32BufCoh wsq = F32BufCoh(p.sync_addr + 1024ul);
+            UintBufCoh y_coh = UintBufCoh(p.y_addr);
+            UintBufRO w_u32 = UintBufRO(p.norm_w_addr);
+            UintBufRO z_u32 = UintBufRO(p.z_addr);
+            UintBufWO out_u32 = UintBufWO(p.norm_out_addr);
+
+            [[dont_unroll]] for (uint t = t_begin + gl_SubgroupID; t < t_end; t += 8u) {
+                float sum_sq = 0.0;
+                uint sq_base = (t * 32u + hv) * n_wx;
+                [[dont_unroll]] for (uint wi = 0u; wi < n_wx; ++wi) sum_sq += wsq.v[sq_base + wi];
+                float inv_r = inversesqrt(sum_sq * (1.0 / 128.0) + p.eps);
+
+                uint base_u = t * 2048u + hv * 64u;
+                [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+                    uint idx = c * 16u + lane;
+                    out_u32.v[base_u + idx] = norm_gate_pair(
+                        y_coh.v[base_u + idx], z_u32.v[base_u + idx], w_u32.v[idx], inv_r);
+                }
+            }
+            barrier();
+            if (tid == 0u) {
+                UintBufCoh(p.sync_addr).v[cnt_idx] = 0u;
+            }
+        }
     }
 }

@@ -1,0 +1,166 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#include "common_bda.glsl"
+
+// Pure-BDA Intel Xe-LPG Native SIMD16 Hybrid FP16-Inner / FP32-Outer MoE BF16 Router GEMM!
+// BM=32, BN=64, BK=32, 8 SIMD16 subgroups (local_size_x = 128, requiredSubgroupSize = 16).
+// - Each subgroup owns 32 experts (2 strips x 16 lanes) x 8 tokens -> 16 FP32 outer accs + 16 FP16 inner partials!
+// - SLM: sW[32][9] (2.25 KiB) + sX[64][9] (4.5 KiB) = 6.75 KiB (100% 32-bank conflict-free, 0:0 spills!).
+// Dispatch: (ceil(num_experts / 32) = 8, ceil(S / 64), 1), local_size_x = 128, requiredSubgroupSize = 16.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t x_addr;    // bf16 [S, dim]
+    uint64_t w_addr;    // bf16 [num_experts, dim]
+    uint64_t out_addr;  // f32  [S, num_experts]
+    uint dim;           // 2048 (multiple of 32)
+    uint num_experts;   // 256
+    uint S;             // tokens
+} p;
+
+shared f16vec4 sW[32][9];
+shared f16vec4 sX[64][9];
+
+void main() {
+    uint e0 = gl_WorkGroupID.x * 32u;
+    uint s0 = gl_WorkGroupID.y * 64u;
+    uint tid = gl_LocalInvocationID.x;   // 0..127
+    uint sg = gl_SubgroupID;             // 0..7 (1 along E x 8 along N)
+    uint lane = gl_SubgroupInvocationID; // 0..15
+
+    uint sg_n = sg * 8u;                 // 0, 8, ..., 56
+    uint v4_per_row = p.dim >> 3u;       // 256 uvec4/row
+
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    Uvec4BufRO w_v4 = Uvec4BufRO(p.w_addr);
+
+    // W load: 128 threads = 32 experts x 4 chunks (1 uvec4 = 2 f16vec4 -> BK=32!)
+    uint w_row = tid >> 2u;  // 0..31
+    uint w_c   = tid & 3u;   // 0..3
+    uint w_kv  = w_c << 1u;  // 0, 2, 4, 6
+    uint ge_l  = e0 + w_row;
+    bool valid_w = (ge_l < p.num_experts);
+    uint w_row_base = ge_l * v4_per_row;
+
+    // X load: 128 threads = 64 tokens x 2 halves (2 uvec4 = 4 f16vec4 -> BK=32!)
+    uint x_row  = tid >> 1u; // 0..63
+    uint x_half = tid & 1u;  // 0..1
+    uint x_kv   = x_half << 2u; // 0 or 4
+    uint gs_l   = s0 + x_row;
+    bool valid_x = (gs_l < p.S);
+    uint x_row_base = gs_l * v4_per_row;
+
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+    vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+    bool sg_active = (s0 + sg_n < p.S);
+    uint x_lane = sg_n + (lane & 7u);
+
+    for (uint vi0 = 0u; vi0 < v4_per_row; vi0 += 4u) {
+        if (valid_w) {
+            uvec4 wv = w_v4.v[w_row_base + vi0 + w_c];
+            sW[w_row][w_kv + 0u] = f16vec4(
+                float16_t(uintBitsToFloat((wv.x & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(wv.x & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((wv.y & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(wv.y & 0xFFFF0000u))
+            );
+            sW[w_row][w_kv + 1u] = f16vec4(
+                float16_t(uintBitsToFloat((wv.z & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(wv.z & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((wv.w & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(wv.w & 0xFFFF0000u))
+            );
+        } else {
+            sW[w_row][w_kv + 0u] = f16vec4(0.0hf);
+            sW[w_row][w_kv + 1u] = f16vec4(0.0hf);
+        }
+
+        if (valid_x) {
+            uvec4 xv0 = x_v4.v[x_row_base + vi0 + x_half * 2u + 0u];
+            sX[x_row][x_kv + 0u] = f16vec4(
+                float16_t(uintBitsToFloat((xv0.x & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv0.x & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((xv0.y & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv0.y & 0xFFFF0000u))
+            );
+            sX[x_row][x_kv + 1u] = f16vec4(
+                float16_t(uintBitsToFloat((xv0.z & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv0.z & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((xv0.w & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv0.w & 0xFFFF0000u))
+            );
+            uvec4 xv1 = x_v4.v[x_row_base + vi0 + x_half * 2u + 1u];
+            sX[x_row][x_kv + 2u] = f16vec4(
+                float16_t(uintBitsToFloat((xv1.x & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv1.x & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((xv1.y & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv1.y & 0xFFFF0000u))
+            );
+            sX[x_row][x_kv + 3u] = f16vec4(
+                float16_t(uintBitsToFloat((xv1.z & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv1.z & 0xFFFF0000u)),
+                float16_t(uintBitsToFloat((xv1.w & 0xFFFFu) << 16u)),
+                float16_t(uintBitsToFloat(xv1.w & 0xFFFF0000u))
+            );
+        } else {
+            sX[x_row][x_kv + 0u] = f16vec4(0.0hf);
+            sX[x_row][x_kv + 1u] = f16vec4(0.0hf);
+            sX[x_row][x_kv + 2u] = f16vec4(0.0hf);
+            sX[x_row][x_kv + 3u] = f16vec4(0.0hf);
+        }
+        barrier();
+
+        if (sg_active) {
+            f16vec2 p0 = f16vec2(0.0hf), p1 = f16vec2(0.0hf), p2 = f16vec2(0.0hf), p3 = f16vec2(0.0hf);
+            f16vec2 p4 = f16vec2(0.0hf), p5 = f16vec2(0.0hf), p6 = f16vec2(0.0hf), p7 = f16vec2(0.0hf);
+
+            [[dont_unroll]] for (uint kv = 0u; kv < 8u; ++kv) {
+                f16vec4 xk = sX[x_lane][kv];
+                f16vec4 w0 = sW[lane +  0u][kv];
+                f16vec4 w1 = sW[lane + 16u][kv];
+
+#define FMA_HF(W, COMP, XVAL) { \
+                    float16_t _w = (W); \
+                    float16_t _x = (XVAL); \
+                    p0.COMP = fma(_w, subgroupBroadcast(_x, 0u), p0.COMP); \
+                    p1.COMP = fma(_w, subgroupBroadcast(_x, 1u), p1.COMP); \
+                    p2.COMP = fma(_w, subgroupBroadcast(_x, 2u), p2.COMP); \
+                    p3.COMP = fma(_w, subgroupBroadcast(_x, 3u), p3.COMP); \
+                    p4.COMP = fma(_w, subgroupBroadcast(_x, 4u), p4.COMP); \
+                    p5.COMP = fma(_w, subgroupBroadcast(_x, 5u), p5.COMP); \
+                    p6.COMP = fma(_w, subgroupBroadcast(_x, 6u), p6.COMP); \
+                    p7.COMP = fma(_w, subgroupBroadcast(_x, 7u), p7.COMP); \
+                }
+                FMA_HF(w0.x, x, xk.x) FMA_HF(w0.y, x, xk.y) FMA_HF(w0.z, x, xk.z) FMA_HF(w0.w, x, xk.w)
+                FMA_HF(w1.x, y, xk.x) FMA_HF(w1.y, y, xk.y) FMA_HF(w1.z, y, xk.z) FMA_HF(w1.w, y, xk.w)
+#undef FMA_HF
+            }
+
+            a0 += vec2(p0); a1 += vec2(p1); a2 += vec2(p2); a3 += vec2(p3);
+            a4 += vec2(p4); a5 += vec2(p5); a6 += vec2(p6); a7 += vec2(p7);
+        }
+        barrier();
+    }
+
+    if (!sg_active) return;
+
+    F32BufWO out_b = F32BufWO(p.out_addr);
+    uint re0 = e0 + lane;
+    bool e0v = (re0 +  0u < p.num_experts);
+    bool e1v = (re0 + 16u < p.num_experts);
+#define ST_LOG(OFF, V) { \
+        uint _si = s0 + sg_n + (OFF); \
+        if (_si < p.S) { \
+            uint _base = _si * p.num_experts + re0; \
+            if (e0v) out_b.v[_base +  0u] = (V).x; \
+            if (e1v) out_b.v[_base + 16u] = (V).y; \
+        } \
+    }
+    ST_LOG(0u, a0) ST_LOG(1u, a1) ST_LOG(2u, a2) ST_LOG(3u, a3)
+    ST_LOG(4u, a4) ST_LOG(5u, a5) ST_LOG(6u, a6) ST_LOG(7u, a7)
+#undef ST_LOG
+}

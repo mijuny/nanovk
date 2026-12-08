@@ -1,11 +1,13 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common_bda.glsl"
 
-// Pure-BDA Intel Xe-LPG Zero-Spill Native SIMD16 GQA-4-Head Shared Causal FlashAttention-2!
+// Pure-BDA Intel Xe-LPG Native SIMD16 Zero-Spill FP16-SLM GQA-4-Head Shared Causal FlashAttention-2!
 // - 4 query heads sharing 1 KV head x Br=4 queries = 16 Q-rows = 16 SIMD16 subgroups (local_size_x = 256).
-// - Bc=8 K/V tiles pre-unpacked ONCE to FP32 vec4 in 16 KiB SLM (16x fewer bf16/i8 unpacks in inner loop!).
-// - Sequential 1-vec4-at-a-time K/V reads + [[dont_unroll]] -> 0:0 spills:fills!
+// - Bc=16 K/V tiles pre-unpacked ONCE via 128-bit uvec4 loads to f16vec4 in 16 KiB SLM
+//   (2x fewer barriers than Bc=8 FP32 SLM, 2x FP16 Q*K dot throughput, 0:0 GRF spills!).
+// - Softmax (m_val, l_val, score) and V output accumulators (oa..od) remain full FP32!
 // - Supports BOTH BF16 and Q8_0 KV caches (k_scale_addr != 0).
 // Dispatch: (ATTN_NH / 4 = 4, ceil(S / 4), 1), local_size_x = 256, requiredSubgroupSize = 16.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -24,9 +26,9 @@ layout(push_constant) uniform Params {
     uint S;                  // number of query tokens
 } p;
 
-// Bc = 8 KV tokens x 64 vec4 (= 256 floats) -> 8 KiB K + 8 KiB V = 16 KiB SLM!
-shared vec4 sK[8][64];
-shared vec4 sV[8][64];
+// Bc = 16 KV tokens x 64 f16vec4 (= 256 float16_t) -> 8 KiB K + 8 KiB V = 16 KiB SLM!
+shared f16vec4 sK[16][64];
+shared f16vec4 sV[16][64];
 
 uint pack_bf16x2(float a, float b) {
     return ((floatBitsToUint(a) + 0x8000u) >> 16u) | ((floatBitsToUint(b) + 0x8000u) & 0xFFFF0000u);
@@ -41,13 +43,22 @@ vec4 unpack_bf16_u2(uvec2 v) {
     );
 }
 
-vec4 unpack_i8_u1(uint w, float sc) {
-    return vec4(
+f16vec4 unpack_bf16_f16v4(uvec2 v) {
+    return f16vec4(
+        float16_t(uintBitsToFloat((v.x & 0xFFFFu) << 16u)),
+        float16_t(uintBitsToFloat(v.x & 0xFFFF0000u)),
+        float16_t(uintBitsToFloat((v.y & 0xFFFFu) << 16u)),
+        float16_t(uintBitsToFloat(v.y & 0xFFFF0000u))
+    );
+}
+
+f16vec4 unpack_i8_f16v4(uint w, float sc) {
+    return f16vec4(vec4(
         float(bitfieldExtract(int(w),  0, 8)),
         float(bitfieldExtract(int(w),  8, 8)),
         float(bitfieldExtract(int(w), 16, 8)),
         float(bitfieldExtract(int(w), 24, 8))
-    ) * sc;
+    ) * sc);
 }
 
 void main() {
@@ -68,14 +79,16 @@ void main() {
     uint q_last  = min(q_base + 3u, p.S - 1u);
     uint max_pos = p.pos0 + q_last;
 
-    Uvec2BufRO q_v2 = Uvec2BufRO(p.q_addr);
-    vec4 qa = vec4(0.0), qb = vec4(0.0), qc = vec4(0.0), qd = vec4(0.0);
+    Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
+    f16vec4 qa = f16vec4(0.0hf), qb = f16vec4(0.0hf), qc = f16vec4(0.0hf), qd = f16vec4(0.0hf);
     if (valid_q) {
-        uint qoff = gq * 1024u + hq * 64u + lane * 4u;
-        qa = unpack_bf16_u2(q_v2.v[qoff + 0u]) * p.scale;
-        qb = unpack_bf16_u2(q_v2.v[qoff + 1u]) * p.scale;
-        qc = unpack_bf16_u2(q_v2.v[qoff + 2u]) * p.scale;
-        qd = unpack_bf16_u2(q_v2.v[qoff + 3u]) * p.scale;
+        uint qoff = gq * 512u + hq * 32u + lane * 2u;
+        uvec4 q0 = q_v4.v[qoff + 0u];
+        uvec4 q1 = q_v4.v[qoff + 1u];
+        qa = f16vec4(unpack_bf16_u2(q0.xy) * p.scale);
+        qb = f16vec4(unpack_bf16_u2(q0.zw) * p.scale);
+        qc = f16vec4(unpack_bf16_u2(q1.xy) * p.scale);
+        qd = f16vec4(unpack_bf16_u2(q1.zw) * p.scale);
     }
 
     vec4 oa = vec4(0.0), ob = vec4(0.0), oc = vec4(0.0), od = vec4(0.0);
@@ -83,65 +96,82 @@ void main() {
     float l_val = 0.0;
 
     bool is_q8 = (p.k_scale_addr != 0ul);
-    Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr);
-    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
-    UintBufRO k_u32 = UintBufRO(p.k_cache_addr);
-    UintBufRO v_u32 = UintBufRO(p.v_cache_addr);
+    Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
+    Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
     F32BufRO ks_buf = F32BufRO(p.k_scale_addr);
     F32BufRO vs_buf = F32BufRO(p.v_scale_addr);
-    uint s_base      = kv_h * p.max_ctx;
-    uint kv_base_v2  = s_base * 64u;
+    uint s_base     = kv_h * p.max_ctx;
+    uint kv_base_bf = s_base * 32u; // 256 bf16 = 32 uvec4/row
+    uint kv_base_q8 = s_base * 16u; // 256 i8   = 16 uvec4/row
 
-    // 256 threads = 8 KV rows x 32 threads/row -> 2 vec4 per thread (64 vec4/row)!
-    uint l_row = tid >> 5u;         // 0..7
-    uint l_col = (tid & 31u) << 1u; // 0, 2, ..., 62
+    // 256 threads = 16 KV rows x 16 threads/row -> 4 f16vec4 (= 16 elements) per thread!
+    uint l_row = tid >> 4u;         // 0..15
+    uint l_grp = tid & 15u;         // 0..15
+    uint l_col = l_grp << 2u;       // 0, 4, ..., 60
 
     uint lane_v4 = lane << 2u;      // 0, 4, ..., 60
 
-    for (uint kv0 = 0u; kv0 <= max_pos; kv0 += 8u) {
+    for (uint kv0 = 0u; kv0 <= max_pos; kv0 += 16u) {
         uint kp_load = kv0 + l_row;
         if (kp_load <= max_pos) {
-            uint kb = kv_base_v2 + kp_load * 64u + l_col;
             if (!is_q8) {
-                sK[l_row][l_col + 0u] = unpack_bf16_u2(k_v2.v[kb + 0u]);
-                sK[l_row][l_col + 1u] = unpack_bf16_u2(k_v2.v[kb + 1u]);
-                sV[l_row][l_col + 0u] = unpack_bf16_u2(v_v2.v[kb + 0u]);
-                sV[l_row][l_col + 1u] = unpack_bf16_u2(v_v2.v[kb + 1u]);
+                uint kb = kv_base_bf + kp_load * 32u + (l_grp << 1u);
+                uvec4 ka = k_v4.v[kb + 0u];
+                uvec4 kbv = k_v4.v[kb + 1u];
+                sK[l_row][l_col + 0u] = unpack_bf16_f16v4(ka.xy);
+                sK[l_row][l_col + 1u] = unpack_bf16_f16v4(ka.zw);
+                sK[l_row][l_col + 2u] = unpack_bf16_f16v4(kbv.xy);
+                sK[l_row][l_col + 3u] = unpack_bf16_f16v4(kbv.zw);
+
+                uvec4 va = v_v4.v[kb + 0u];
+                uvec4 vbv = v_v4.v[kb + 1u];
+                sV[l_row][l_col + 0u] = unpack_bf16_f16v4(va.xy);
+                sV[l_row][l_col + 1u] = unpack_bf16_f16v4(va.zw);
+                sV[l_row][l_col + 2u] = unpack_bf16_f16v4(vbv.xy);
+                sV[l_row][l_col + 3u] = unpack_bf16_f16v4(vbv.zw);
             } else {
                 float ksc = ks_buf.v[s_base + kp_load];
                 float vsc = vs_buf.v[s_base + kp_load];
-                sK[l_row][l_col + 0u] = unpack_i8_u1(k_u32.v[kb + 0u], ksc);
-                sK[l_row][l_col + 1u] = unpack_i8_u1(k_u32.v[kb + 1u], ksc);
-                sV[l_row][l_col + 0u] = unpack_i8_u1(v_u32.v[kb + 0u], vsc);
-                sV[l_row][l_col + 1u] = unpack_i8_u1(v_u32.v[kb + 1u], vsc);
+                uint kq = kv_base_q8 + kp_load * 16u + l_grp;
+                uvec4 kw = k_v4.v[kq];
+                sK[l_row][l_col + 0u] = unpack_i8_f16v4(kw.x, ksc);
+                sK[l_row][l_col + 1u] = unpack_i8_f16v4(kw.y, ksc);
+                sK[l_row][l_col + 2u] = unpack_i8_f16v4(kw.z, ksc);
+                sK[l_row][l_col + 3u] = unpack_i8_f16v4(kw.w, ksc);
+
+                uvec4 vw = v_v4.v[kq];
+                sV[l_row][l_col + 0u] = unpack_i8_f16v4(vw.x, vsc);
+                sV[l_row][l_col + 1u] = unpack_i8_f16v4(vw.y, vsc);
+                sV[l_row][l_col + 2u] = unpack_i8_f16v4(vw.z, vsc);
+                sV[l_row][l_col + 3u] = unpack_i8_f16v4(vw.w, vsc);
             }
         }
         barrier();
 
         if (valid_q && kv0 <= my_pos) {
-            uint j_end = min(8u, my_pos - kv0 + 1u);
+            uint j_end = min(16u, my_pos - kv0 + 1u);
             [[dont_unroll]] for (uint j = 0u; j < j_end; ++j) {
-                float acc = dot(qa, sK[j][lane_v4 + 0u]);
-                acc += dot(qb, sK[j][lane_v4 + 1u]);
-                acc += dot(qc, sK[j][lane_v4 + 2u]);
-                acc += dot(qd, sK[j][lane_v4 + 3u]);
-                float score = subgroupAdd(acc);
+                float16_t acc_hf = dot(qa, sK[j][lane_v4 + 0u]);
+                acc_hf += dot(qb, sK[j][lane_v4 + 1u]);
+                acc_hf += dot(qc, sK[j][lane_v4 + 2u]);
+                acc_hf += dot(qd, sK[j][lane_v4 + 3u]);
+                float score = subgroupAdd(float(acc_hf));
 
                 if (score > m_val) {
                     float alpha = exp(m_val - score);
                     m_val = score;
                     l_val = l_val * alpha + 1.0;
-                    oa = fma(oa, vec4(alpha), sV[j][lane_v4 + 0u]);
-                    ob = fma(ob, vec4(alpha), sV[j][lane_v4 + 1u]);
-                    oc = fma(oc, vec4(alpha), sV[j][lane_v4 + 2u]);
-                    od = fma(od, vec4(alpha), sV[j][lane_v4 + 3u]);
+                    oa = fma(oa, vec4(alpha), vec4(sV[j][lane_v4 + 0u]));
+                    ob = fma(ob, vec4(alpha), vec4(sV[j][lane_v4 + 1u]));
+                    oc = fma(oc, vec4(alpha), vec4(sV[j][lane_v4 + 2u]));
+                    od = fma(od, vec4(alpha), vec4(sV[j][lane_v4 + 3u]));
                 } else {
                     float w = exp(score - m_val);
                     l_val += w;
-                    oa = fma(sV[j][lane_v4 + 0u], vec4(w), oa);
-                    ob = fma(sV[j][lane_v4 + 1u], vec4(w), ob);
-                    oc = fma(sV[j][lane_v4 + 2u], vec4(w), oc);
-                    od = fma(sV[j][lane_v4 + 3u], vec4(w), od);
+                    oa = fma(vec4(sV[j][lane_v4 + 0u]), vec4(w), oa);
+                    ob = fma(vec4(sV[j][lane_v4 + 1u]), vec4(w), ob);
+                    oc = fma(vec4(sV[j][lane_v4 + 2u]), vec4(w), oc);
+                    od = fma(vec4(sV[j][lane_v4 + 3u]), vec4(w), od);
                 }
             }
         }
