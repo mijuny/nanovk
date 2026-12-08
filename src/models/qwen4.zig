@@ -2683,8 +2683,8 @@ pub const Qwen4Model = struct {
                 .H = SHARED_INTER,
                 .K = DIM,
             };
-            if (S == 2) {
-                b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, 1, 1);
+            if (S >= 2 and (S & 1) == 0) {
+                b.dispatch(self.pipes.sh_gate_up_s2, &sh_gu, SHARED_INTER / 4, S / 2, 1);
             } else if (S == 3) {
                 b.dispatch(self.pipes.sh_gate_up_s3, &sh_gu, SHARED_INTER / 4, 1, 1);
             } else {
@@ -2707,55 +2707,79 @@ pub const Qwen4Model = struct {
             self.dispatchQmm8(b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
             b.barrier();
 
-            const c_slot = self.expSlotAddr(l);
-            const c_pool = self.expPoolAddr(l);
-            const gu_pc = MoeGateUpPush{
-                .x_addr = self.dAddr(self.sl.mixed),
-                .gw_addr = lw.sw_gate.w,
-                .gs_addr = lw.sw_gate.s,
-                .gb_addr = lw.sw_gate.b,
-                .uw_addr = lw.sw_up.w,
-                .us_addr = lw.sw_up.s,
-                .ub_addr = lw.sw_up.b,
-                .idx_addr = self.dAddr(self.sl.top8_idx),
-                .out_addr = self.dAddr(self.sl.moe_mid),
-                .H = MOE_INTER,
-                .K = DIM,
-                .top_k = TOP_K,
-                .group_size = 64,
-                .cache_slot_addr = c_slot,
-                .cache_pool_addr = c_pool,
-            };
-            if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
-                b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
+            if (self.pipes.gdn_chunk_xmx != null and S >= 8 and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
+                const d_buf = self.vram_scratch orelse self.scratch;
+                self.recordRoutedMoe(b, l, lw, d_buf, self.sl, S, false);
+                b.barrier();
+                const dn1 = MoeDownCombinePush{
+                    .mid_addr = self.dAddr(self.sl.moe_down_tmp),
+                    .w_addr = self.dAddr(self.sl.sh_out),
+                    .s_addr = self.dAddr(self.sl.sh_egate),
+                    .b_addr = self.dAddr(self.sl.hc_inject),
+                    .idx_addr = self.dAddr(self.sl.top8_w),
+                    .out_addr = self.dAddr(self.sl.hyper),
+                    .M = DIM,
+                    .K = MOE_INTER,
+                    .top_k = TOP_K,
+                    .group_size = 64,
+                    .phase = 1,
+                };
+                b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                b.barrier();
             } else {
-                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
-            }
-            b.barrier();
+                const c_slot = self.expSlotAddr(l);
+                const c_pool = self.expPoolAddr(l);
+                const gu_pc = MoeGateUpPush{
+                    .x_addr = self.dAddr(self.sl.mixed),
+                    .gw_addr = lw.sw_gate.w,
+                    .gs_addr = lw.sw_gate.s,
+                    .gb_addr = lw.sw_gate.b,
+                    .uw_addr = lw.sw_up.w,
+                    .us_addr = lw.sw_up.s,
+                    .ub_addr = lw.sw_up.b,
+                    .idx_addr = self.dAddr(self.sl.top8_idx),
+                    .out_addr = self.dAddr(self.sl.moe_mid),
+                    .H = MOE_INTER,
+                    .K = DIM,
+                    .top_k = TOP_K,
+                    .group_size = 64,
+                    .cache_slot_addr = c_slot,
+                    .cache_pool_addr = c_pool,
+                };
+                if (self.pipes.gdn_chunk_xmx != null and S >= 2 and S <= 7) {
+                    b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 8, S * TOP_K, 1);
+                } else if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
+                    b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
+                } else {
+                    b.dispatch(self.pipes.moe_gate_up, &gu_pc, if (self.pipes.gdn_chunk_xmx != null) (MOE_INTER / 8) else (MOE_INTER / 4), TOP_K, S);
+                }
+                b.barrier();
 
-            const dnf = MoeDownFusedPush{
-                .mid_addr = self.dAddr(self.sl.moe_mid),
-                .w_addr = lw.sw_down.w,
-                .s_addr = lw.sw_down.s,
-                .b_addr = lw.sw_down.b,
-                .idx_addr = self.dAddr(self.sl.top8_idx),
-                .rw_addr = self.dAddr(self.sl.top8_w),
-                .sh_out_addr = self.dAddr(self.sl.sh_out),
-                .sh_egate_addr = self.dAddr(self.sl.sh_egate),
-                .hc_inject_addr = self.dAddr(self.sl.hc_inject),
-                .hyper_addr = self.dAddr(self.sl.hyper),
-                .M = DIM,
-                .K = MOE_INTER,
-                .S = S,
-                .cache_slot_addr = c_slot,
-                .cache_pool_addr = c_pool,
-            };
-            if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
-                b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
-            } else {
-                b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+                const dnf = MoeDownFusedPush{
+                    .mid_addr = self.dAddr(self.sl.moe_mid),
+                    .w_addr = lw.sw_down.w,
+                    .s_addr = lw.sw_down.s,
+                    .b_addr = lw.sw_down.b,
+                    .idx_addr = self.dAddr(self.sl.top8_idx),
+                    .rw_addr = self.dAddr(self.sl.top8_w),
+                    .sh_out_addr = self.dAddr(self.sl.sh_out),
+                    .sh_egate_addr = self.dAddr(self.sl.sh_egate),
+                    .hc_inject_addr = self.dAddr(self.sl.hc_inject),
+                    .hyper_addr = self.dAddr(self.sl.hyper),
+                    .M = DIM,
+                    .K = MOE_INTER,
+                    .S = S,
+                    .cache_slot_addr = c_slot,
+                    .cache_pool_addr = c_pool,
+                };
+                if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
+                    b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
+                } else {
+                    const dn_wgx: u32 = if (self.pipes.gdn_chunk_xmx != null) (DIM / 8) else (DIM / 4);
+                    b.dispatch(self.pipes.moe_down_fused, &dnf, dn_wgx, S, 1);
+                }
+                b.barrier();
             }
-            b.barrier();
         }
 
         // 3. Final HC Mixer + Affine6 LM Head + Argmax / Candidate Compaction

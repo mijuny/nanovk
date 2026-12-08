@@ -1,14 +1,14 @@
 # nanovk
 
-**Zero-dependency Zig 0.16 + Pure-Vulkan BDA (`VK_KHR_buffer_device_address` + `VK_KHR_cooperative_matrix`) + Optional Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/SSE server — running one unified native binary across Apple Silicon (Linux/Asahi), AMD RDNA 4 (Mesa RADV), and NVIDIA RTX (Discrete VRAM + PCIe).**
+**Zero-dependency Zig 0.16 + Pure-Vulkan BDA (`VK_KHR_buffer_device_address` + `VK_KHR_cooperative_matrix`) + Optional Dual-ANE (`libane.so`) local LLM inference engine and OpenAI/Ollama SSE server — running one unified native binary across Apple Silicon (Linux/Asahi), AMD RDNA 4 (Mesa RADV), NVIDIA RTX (Discrete VRAM + PCIe), and Intel Arc Xe3 (Mesa ANV).**
 
-`nanovk` compiles into a single self-contained native binary with **91 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32` on Apple G13D, Wave32 WMMA on AMD RDNA 4, Tensor Cores on NVIDIA RTX Ampere through Blackwell), pre-recorded reusable Vulkan command buffers, continuous multi-slot GPU micro-batching (`1..8` concurrent requests with isolated per-slot VRAM state), automatic full-VRAM or hybrid VRAM + pinned-RAM slab allocation with a **multi-slab 64-bit BDA `HotExpertCache`** for discrete GPUs, asymmetric concurrent Dual-ANE (`accel0` + `accel1`, 330 H13J handles) prefill offload on Apple Silicon, symmetric **Q8_0 KV cache** with **GQA 8-Head Shared Split-KV FlashDecoding** (`32K-96K` context), a **2-slot pinned-RAM KV Archive** (instant 13-30 ms session switching), and a native Zig OpenAI + Ollama HTTP/SSE/NDJSON server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, GPU top-K candidate compaction, 1-submit fused speculative MTP verify+draft, O(1) hash-chained multi-length suffix prompt-lookup across the full context, exact rejection sampling, and optional stateless zero-retention mode via `--no-prefix-cache`) with zero Python runtime dependencies.
+`nanovk` compiles into a single self-contained native binary with **107 embedded GLSL 460 compute shaders**, zero Vulkan descriptor sets, hardware `VK_KHR_cooperative_matrix` (`simd_matrix_fmadd32` on Apple G13D, Wave32 WMMA on AMD RDNA 4, Tensor Cores on NVIDIA RTX Ampere through Blackwell, and `8x16x16` BF16 XMX + native `SIMD16` on Intel Xe3), pre-recorded reusable Vulkan command buffers, continuous multi-slot GPU micro-batching (`1..8` concurrent requests with isolated per-slot VRAM state), automatic full-VRAM or hybrid VRAM + pinned-RAM slab allocation with a **multi-slab 64-bit BDA `HotExpertCache`** for discrete GPUs, asymmetric concurrent Dual-ANE (`accel0` + `accel1`, 330 H13J handles) prefill offload on Apple Silicon, symmetric **Q8_0 KV cache** with **GQA 8-Head Shared Split-KV FlashDecoding** (`32K-96K` context), a **2-slot pinned-RAM KV Archive** (instant 13-30 ms session switching), and a native Zig OpenAI + Ollama HTTP/SSE/NDJSON server (Tiktoken BPE tokenizer, ChatML/thinking/XML tool-calling, GPU top-K candidate compaction, 1-submit fused speculative MTP verify+draft, O(1) hash-chained multi-length suffix prompt-lookup across the full context, exact rejection sampling, and optional stateless zero-retention mode via `--no-prefix-cache`) with zero Python runtime dependencies.
 
 ---
 
 ## Multi-Vendor Cross-Platform Summary (`v0.6.0`)
 
-One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inkling-2-Mini** (NVFP4/MXFP8 MoE) across all three GPU vendors on Linux:
+One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inkling-2-Mini** (NVFP4/MXFP8 MoE) across all four GPU vendors on Linux:
 
 ![nanovk v0.6.0 Multi-GPU Comparison](docs/images/qwen4_multi_gpu_comparison.svg)
 
@@ -103,25 +103,26 @@ Measured on Arch/Omarchy Linux (`roihu`: x86_64, 64 GiB RAM, **NVIDIA GeForce RT
 
 ---
 
-## Intel Xe3 Integrated GPU Benchmarks (`intel-xe3` Branch — Arc B390 Panther Lake, Mesa ANV 26.2.5)
+## Intel Xe3 Integrated GPU Benchmarks (Arc B390 Panther Lake, Mesa ANV 26.2.5)
 
 Measured on Arch/Omarchy Linux (`tuli`: ASUS ExpertBook B9406CAA, Intel Core Ultra X7 358H, **Intel Arc B390** Panther Lake / Xe3 iGPU, 30.6 GiB LPDDR5x UMA, `22.97 GiB` ANV `DEVICE_LOCAL` heap, `ttm.pages_limit=6291456` [24 GiB], plugged in `AC=1`).
 
-| Model & Workload (`intel-xe3`) | Initial Baseline (`AC=1`) | Optimized (`AC=1`) | Gain / Notes |
+| Model & Workload (Intel Xe3 / Arc B390) | Initial Baseline (`AC=1`) | Unified `v0.6.0` + Xe3 (`AC=1`) | Gain / Notes |
 |---|---:|---:|---|
-| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`8x16x16` BF16 XMX) | 657.2 tok/s (`779.1 ms`) | **1,021.5 tok/s** (`501.2 ms`) | **+55.4%** (beats M1 Ultra GPU `860.8` & Dual-ANE `1,004.2`; `947.7+` warm sustained), `next_tok=271`, `cos=0.9683–0.9693` |
-| **Qwen4-35B-A3B** `30x GDN delta+rmsn` (Prefill `S=512`) | 77.9 ms (sequential) | **27.0–28.1 ms** (chunkwise WY XMX) | **2.8x–2.9x faster** (`qwen4_gdn_chunk_xmx`: `1.58–1.81 ms` vs `4.85–7.94 ms` seq) |
-| **Qwen4-35B-A3B** `40x MoE grp+gate_up` + `down_gemm` (`S=512`) | 233.0 + 111.0 ms | **128.6–130.5 + 73.3 ms** (`TILE_T=32`) | **-140 ms** (**1.70x faster** MoE via `TILE_T=32` SIMD16 Gate+Up, `sW0/sW1` Down, `uvec4` SLM) |
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`8x16x16` BF16 XMX) | 657.2 tok/s (`779.1 ms`) | **1,001.1–1,021.5 tok/s** (`501.2–511.4 ms`) | **+55.4%** peak (`S=16x32`: **`159.9 tok/s`**, `10x AttnFlash(4K)`: `76.3 ms`), `next_tok=271`, `cos=0.9683–0.9693` |
+| **Qwen4-35B-A3B** `30x GDN delta+rmsn` (Prefill `S=512`) | 77.9 ms (sequential) | **27.0–28.3 ms** (chunkwise WY XMX) | **2.8x–2.9x faster** (`qwen4_gdn_chunk_xmx`: `1.58–1.81 ms` vs `4.77–7.94 ms` seq) |
+| **Qwen4-35B-A3B** `40x MoE grp+gate_up` + `down_gemm` (`S=512`) | 233.0 + 111.0 ms | **125.3–130.5 + 73.3–73.9 ms** (`TILE_T=32`) | **-145 ms** (**1.73x faster** MoE via `TILE_T=32` SIMD16 Gate+Up, `sW0/sW1` Down, `uvec4` SLM) |
 | **Qwen4-35B-A3B** `10x FullAttention` (`S=512`, Q8_0 KV) | 57.0 ms | **40.0–41.4 ms** | **-29%** (GQA-4 shared `Br=16` XMX FlashAttn, 2x fewer K/V loads, per-head rescale skip, `SG_BARRIER()`) |
-| **Qwen4-35B-A3B** Live `:8098` Server + `pi` (`32K` Q8_0 KV, MTP) | 10.41 s ready | **35.8–43.5 tok/s** (`3K–7.1K` ctx) | `3,092`-tok `pi` prefill `5.19–5.51 s`, `2.6K` tool delta `3.92 s` (`664 tok/s`), `30–35`-tok delta `223–296 ms` |
-| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1` / `gamma=2`, 128 tok) | 38.56 / 36.08 tok/s | **41.31 / 44.12 tok/s** | **`gamma=2` +22.3%** (`22.67 ms/tok`, `77.0%` accept, `2.54 tok/rd`); `gamma=1` `81.4%` accept (`24.21 ms/tok`) |
-| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (128 tok, Q8_0 KV) | 29.13 tok/s (`34.33 ms/tok`) | **30.27 tok/s** (`33.03 ms/tok`) | `30.93 ms` (`32.3 tok/s`) kernel = **~88.3%** of `113 GB/s` LPDDR5x UMA roofline |
-| **Qwen4-35B-A3B** Batched Verify (`S=1 / 2 / 3 / 4 / 8 / 16`) | `35.6 / 37.2 / 41.9 / 51.0 / 87.9 / 162.8 ms` | **`30.9 / 34.8 / 40.8 / 48.9 / 74.1 / 103.6 ms`** | `S=8` **-15.7%** (`9.26 ms/tok`), `S=16` **-36.4%** (`154.1 tok/s` `S=16x32`) via `SIMD16` HC/MoE + `S>=8` XMX |
-| **Inkling-2-Mini** `S=1` / `S=4` / `S=8` Profile | 25.9 / 47.7 / 60.6 tok/s | **25.9–26.1 / 50.0–51.3 / 61.6–62.4 tok/s** | `16/16` `S=8` parity, `13/13` `Rewind(keep=3)` parity (`15.53 GiB` / 66 slabs) |
+| **Qwen4-35B-A3B** Live `:8098` Server (`pi` SSE + Ollama JSON, `32K` Q8 KV) | 10.41 s ready | **45.95 tok/s** (`pi`) / **48.59 tok/s** (Ollama JSON) | `3,092`-tok `pi` prefill **`4.98 s`** (`620.8 tok/s`), `kv-archive` `33.9 MiB` in `4.4 ms`, `spec=97.6–100%` |
+| **Qwen4-35B-A3B** Multi-Slot GPU Batching (`qwen4-multibatch-bench`) | — | **33.6 / 55.2 / 71.2 / 80.7 agg tok/s** | `B=1 / 2 / 4 / 8` (`29.74 / 36.24 / 56.21 / 99.13 ms/step`, pre-recorded CBs, `B=1` **~92%** of 113 GB/s roofline) |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1` / `gamma=2`, 128 tok) | 38.56 / 36.08 tok/s | **41.1–41.3 / 41.4–44.1 tok/s** | `gamma=2` **+22.3%** peak (`77.0%` accept, `2.54 tok/rd`); `gamma=1` `81.4%` accept (pre-recorded CB) |
+| **Qwen4-35B-A3B** CLI Plain `S=1` Decode (128 tok, Q8_0 KV) | 29.13 tok/s (`34.33 ms/tok`) | **29.5–30.3 tok/s** (`33.0–33.9 ms/tok`) | `29.74–30.93 ms` kernel = **88–92%** of `113 GB/s` LPDDR5x UMA roofline |
+| **Qwen4-35B-A3B** Batched Verify (`S=1 / 2 / 3 / 4 / 8 / 16`) | `35.6 / 37.2 / 41.9 / 51.0 / 87.9 / 162.8 ms` | **`30.9 / 34.8 / 40.8 / 48.9 / 74.1 / 103.6 ms`** | `S=8` **-15.7%** (`9.26 ms/tok`), `S=16` **-36.4%** (`159.9 tok/s` `S=16x32`) via `SIMD16` HC/MoE + `S>=8` XMX |
+| **Inkling-2-Mini** `S=1` / `S=4` / `S=8` Profile | 25.9 / 47.7 / 60.6 tok/s | **25.8–26.1 / 50.9–51.3 / 60.6–62.4 tok/s** | `16/16` `S=8` parity, `13/13` `Rewind(keep=3)` parity (`15.53 GiB` / 66 slabs) |
 | **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | 113.2 / 113.9 GB/s | **113.2 GB/s** (`HOST_CACHED`) / **113.9 GB/s** (`WC`) | `99.4–104.0 GB/s` on battery (`AC=0`) |
-| **Affine8 `S=512` XMX Microbench** (`M=4096, K=2048`) | 2.61 ms (`3.30 TFLOPS`, `AC=0`) | **1.57 ms** (**5.46 TFLOPS**, `AC=1`) | **9.43x** over scalar `S8`; all **7/7** Qwen4 XMX shaders pass `nanovk xmx-test` (`cos >= 0.999995`) |
+| **Affine8 `S=512` XMX Microbench** (`M=4096, K=2048`) | 2.61 ms (`3.30 TFLOPS`, `AC=0`) | **1.57–1.68 ms** (**5.11–5.46 TFLOPS**, `AC=1`) | **7.8x–9.4x** over scalar `S8`; all **7/7** Qwen4 XMX shaders pass `nanovk xmx-test` (`cos >= 0.999995`) |
 
-### Key Intel Xe3 / Mesa ANV Engineering Notes (`intel-xe3`)
+### Key Intel Xe3 / Mesa ANV Engineering Notes
 
 1. **Native Xe3 `SIMD16` Selection (`createPipelineSubgroup16` / `force32`):** Mesa ANV on Xe3 reports `subgroupSize=32` with `min=16..max=32`. `vk_ctx.zig` forces `requiredSubgroupSize = 32` for SIMD32-assumed kernels and selects native Xe3 **`SIMD16`** (`createPipelineSubgroup16()`) for both prefill (`qwen4_moe_gate_up_gemm_xmx`, eliminating GRF spills) and decode (`qmm_affine8{,_s2,_s3}`, `qwen4_moe_gate_up_xmx16`, streaming 1-`uvec4` expert-dedup `qwen4_moe_gate_up_s2_xmx16` for `S=2..7`, 128-bit `uvec4` `qwen4_moe_down_fused_xmx16`, and 128-bit `uvec4` HyperConnection `qwen4_hc_norm_down_xmx16` / `qwen4_hc_up{,_s2,_s3}_xmx16`), pushing `S=1` decode to ~88.3% of LPDDR5x bandwidth (`30.93 ms` kernel / `30.27 tok/s` CLI), `MTP gamma=1` to `41.31 tok/s`, and `MTP gamma=2` to **`44.12 tok/s`**.
 2. **Native BF16 `8x16x16` XMX Prefill (`TILE_T=32` MoE + GQA-4 FlashAttn + Zero-Unpack `uvec4` SLM):** Nine `8x16x16` BF16 XMX prefill shaders (`*_xmx.comp`) are auto-selected when `!has_coop_mat_16x16 && has_coop_mat_8x16 && has_coop_mat_bf16`: direct 128-bit `uvec4` loads with `gl_CooperativeMatrixLayoutColumnMajor`, 128-bit `uvec4` packed dequant stores into `< 24 KiB` SLM (2 WGs/Xe-core in 48 KiB SLM), `BK=64` matching `group_size=64`, **`TILE_T=32`** expert grouping (`qwen4_moe_group_xmx` cutting redundant MoE weight reads ~30% at `S=512` and accelerating `S >= 8` verify/PromptLookup), **GQA-4-head shared `Br=16` FlashAttention** (`qwen4_attn_flash_xmx`, 256 threads / 4 heads × 16 queries cutting K/V loads & Q8_0 dequants 2x with per-head rescale skip), and subgroup-private `SG_BARRIER()` epilogues.
