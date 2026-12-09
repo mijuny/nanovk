@@ -1333,7 +1333,7 @@ const ScratchLayout = struct {
     attn_k: u64, // bf16 [MAX_BATCH, 512]
     attn_v: u64, // bf16 [MAX_BATCH, 512]
     attn_out: u64, // bf16 [MAX_BATCH, 4096]
-    attn_split: u64, // f32 [min(B, MAX_BATCH), 16, 24, 260] GQA Split-KV partials (3.05 MiB)
+    attn_split: u64, // f32 [512, 16, 260] GQA Split-KV partials (8.13 MiB; supports up to 128 splits for S<=4, 64 for S<=8, 32 for S<=16)
 
     // MoE + Shared Expert scratch
     router_logits: u64, // f32 [MAX_BATCH, 256]
@@ -1416,7 +1416,8 @@ const ScratchLayout = struct {
         l.attn_k = alloc(&off, B * ATTN_KV_DIM * 2);
         l.attn_v = alloc(&off, B * ATTN_KV_DIM * 2);
         l.attn_out = alloc(&off, B * ATTN_Q_DIM * 2);
-        l.attn_split = alloc(&off, @min(B, MAX_BATCH) * ATTN_NH * 24 * 260 * 4);
+        const split_slots: u64 = @max(@as(u64, @min(B, MAX_BATCH)) * 32, 4 * 128);
+        l.attn_split = alloc(&off, split_slots * ATTN_NH * 260 * 4);
 
         l.router_logits = alloc(&off, B * NUM_EXPERTS * 4);
         l.top8_idx = alloc(&off, B * TOP_K * 4);
@@ -1752,10 +1753,10 @@ pub const Qwen4Model = struct {
     pos: u32,
     cand_delta: f32 = 0.0,
     dflash_tap_addr: u64 = 0,
-    // Pre-recorded reusable command buffers: [mode: 0=S1 plain, 1=S2 verify+draft1][gdn_buf_idx: 0..1][split_bucket: 0..3]
-    step_cbs: [2][2][4]StepCbSlot = std.mem.zeroes([2][2][4]StepCbSlot),
-    // Pre-recorded reusable multi-slot command buffers: [B-1: 0..MAX_SLOTS-1][split_bucket: 0..3]
-    multi_cbs: [MAX_SLOTS][4]StepCbSlot = std.mem.zeroes([MAX_SLOTS][4]StepCbSlot),
+    // Pre-recorded reusable command buffers: [mode: 0=S1 plain, 1=S2 verify+draft1][gdn_buf_idx: 0..1][split_bucket: 0..5]
+    step_cbs: [2][2][6]StepCbSlot = std.mem.zeroes([2][2][6]StepCbSlot),
+    // Pre-recorded reusable multi-slot command buffers: [B-1: 0..MAX_SLOTS-1][split_bucket: 0..5]
+    multi_cbs: [MAX_SLOTS][6]StepCbSlot = std.mem.zeroes([MAX_SLOTS][6]StepCbSlot),
 
     const StepCbSlot = struct {
         cb: vk_ctx.vk.VkCommandBuffer = null,
@@ -1765,8 +1766,12 @@ pub const Qwen4Model = struct {
         mtp_bk: u8 = 255,
     };
 
+    const MAX_SPLIT_SLOTS: u32 = 512;
+
     fn splitBucket(self: *const Qwen4Model, p: u32, S: u32) usize {
         if (self.ctx.info.is_discrete) {
+            if (p >= 32768) return 5;
+            if (p >= 8192) return 4;
             if (p >= 2048) return 3;
             if (p >= 768) return 2;
             if (p >= 256) return 1;
@@ -1784,6 +1789,22 @@ pub const Qwen4Model = struct {
         }
         if (p >= 2048) return 2;
         return 1;
+    }
+
+    fn sdpaNumSplits(self: *const Qwen4Model, pos0: u32, S: u32) u32 {
+        const s_clamped: u32 = @max(S, 1);
+        const cap: u32 = @min(@as(u32, 128), MAX_SPLIT_SLOTS / s_clamped);
+        if (self.ctx.info.is_discrete) {
+            const want: u32 = if (pos0 >= 32768) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else if (pos0 >= 768) 16 else 8;
+            return @min(want, cap);
+        }
+        const want: u32 = if (S == 1)
+            (if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else 16)
+        else if (S == 2)
+            (if (pos0 >= 4096) 32 else 16)
+        else
+            (if (pos0 >= 2048) 24 else 16);
+        return @min(want, cap);
     }
 
     fn loadQuant(store: *const weights.WeightStore, comptime fmt: []const u8, args: anytype) !QuantLinear {
@@ -2835,8 +2856,9 @@ pub const Qwen4Model = struct {
         ctrl_addr: u64,
     ) void {
         const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
-        const use_split = (S <= MAX_BATCH and max_pos >= 256 and split_addr != 0);
-        const num_splits: u32 = if (max_pos >= 2048) 24 else if (max_pos >= 768) 16 else 8;
+        const split_thresh: u32 = if (self.ctx.info.is_discrete) 256 else 1024;
+        const use_split = (S <= MAX_BATCH and max_pos >= split_thresh and split_addr != 0);
+        const num_splits: u32 = self.sdpaNumSplits(max_pos, S);
         if (self.kv_q8) {
             var pc = AttnSdpaQ8Push{
                 .q_addr = q_addr,
@@ -3151,14 +3173,7 @@ pub const Qwen4Model = struct {
         const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
         const split_thresh: u32 = if (self.ctx.info.is_discrete) 256 else 1024;
         const use_split = (S <= MAX_BATCH and pos0 >= split_thresh and split_addr != 0);
-        const num_splits: u32 = if (self.ctx.info.is_discrete)
-            (if (pos0 >= 2048) 24 else if (pos0 >= 768) 16 else 8)
-        else if (S == 1)
-            (if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else 16)
-        else if (S == 2)
-            (if (pos0 >= 4096) 32 else 16)
-        else
-            (if (pos0 >= 2048) 24 else 16);
+        const num_splits: u32 = self.sdpaNumSplits(pos0, S);
         if (self.kv_q8) {
             var pc = AttnSdpaQ8Push{
                 .q_addr = q_addr,

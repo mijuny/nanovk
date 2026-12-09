@@ -6,7 +6,7 @@
 // - ZERO per-element dequant multiply: 1 scalar k_scale after subgroupAdd(dot) and 1 scalar bv = beta * v_scale!
 // - phase == 0 (short ctx): 1-pass 8-subgroup Split-K FlashDecoding, dispatch (16, S, 1)
 // - phase == 1 (long ctx): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in L1 -> 8x less DRAM BW!),
-//   contiguous KV chunks per split, dispatch (2, S, num_splits) where num_splits <= 64!
+//   contiguous KV chunks per split, dispatch (2, S, num_splits) where num_splits <= 128!
 // - phase == 2 (long ctx reduce): merges num_splits partials + fused sigmoid gate, dispatch (16, S, 1)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,14 +22,14 @@ layout(push_constant) uniform Params {
     uint pos0;
     uint max_ctx;
     float scale;             // 0.0625
-    uint num_splits;         // 1..64
+    uint num_splits;         // 1..128
     uint phase;              // 0 = 1-pass, 1 = GQA Split-KV map, 2 = Split-KV reduce+gate
     uint _pad;
     uint64_t pos_addr;       // optional: u32[1] dynamic pos0 for pre-recorded command buffers
 } p;
 
-shared float s_m[64];
-shared float s_l[64];
+shared float s_m[128];
+shared float s_l[128];
 shared float s_a[8][256];
 
 void run_kv_loop(
@@ -53,7 +53,11 @@ void run_kv_loop(
 
     for (uint kp = kp_start; kp < kp_end; kp += kp_step) {
         uint off_v2 = kv_base_v2 + kp * 32u + lane;
+        // Issue K, V, and scale loads together to overlap V fetch with K dot + subgroupAdd + exp!
         uvec2 kv = k_v2.v[off_v2];
+        uvec2 vv = v_v2.v[off_v2];
+        float ks = k_sc.v[sc_base + kp];
+        float vs = v_sc.v[sc_base + kp];
         int kx = int(kv.x);
         int ky = int(kv.y);
         float dot_p = q0 * float(bitfieldExtract(kx,  0, 8))
@@ -64,7 +68,7 @@ void run_kv_loop(
                     + q5 * float(bitfieldExtract(ky,  8, 8))
                     + q6 * float(bitfieldExtract(ky, 16, 8))
                     + q7 * float(bitfieldExtract(ky, 24, 8));
-        float score = subgroupAdd(dot_p) * (k_sc.v[sc_base + kp] * p.scale);
+        float score = subgroupAdd(dot_p) * (ks * p.scale);
 
         float alpha = 1.0;
         float beta;
@@ -75,9 +79,8 @@ void run_kv_loop(
         } else {
             beta = exp(score - m);
         }
-        float bv = beta * v_sc.v[sc_base + kp];
+        float bv = beta * vs;
 
-        uvec2 vv = v_v2.v[off_v2];
         int vx = int(vv.x);
         int vy = int(vv.y);
         a0 = fma(a0, alpha, bv * float(bitfieldExtract(vx,  0, 8)));

@@ -5,7 +5,7 @@
 // - Vectorized 128-bit uvec4 Q/K/V loads (8 contiguous bf16/lane).
 // - phase == 0 (short ctx): 1-pass 8-subgroup Split-K FlashDecoding, dispatch (16, S, 1)
 // - phase == 1 (long ctx): GQA 8-Head Shared Split-KV (all 8 Q heads share 1 KV head in L1),
-//   contiguous KV chunks per split, dispatch (2, S, num_splits) where num_splits <= 64
+//   contiguous KV chunks per split, dispatch (2, S, num_splits) where num_splits <= 128
 // - phase == 2 (long ctx reduce): merges num_splits partials + fused sigmoid gate, dispatch (16, S, 1)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,14 +19,14 @@ layout(push_constant) uniform Params {
     uint pos0;
     uint kv_stride;          // max_ctx * 256
     float scale;             // 0.0625
-    uint num_splits;         // 1..64
+    uint num_splits;         // 1..128
     uint phase;              // 0 = 1-pass, 1 = GQA Split-KV map, 2 = Split-KV reduce+gate
     uint _pad;
     uint64_t pos_addr;       // optional: u32[1] dynamic pos0 for pre-recorded command buffers
 } p;
 
-shared float s_m[64];
-shared float s_l[64];
+shared float s_m[128];
+shared float s_l[128];
 shared float s_a[8][256];
 
 void run_kv_loop(
@@ -48,6 +48,7 @@ void run_kv_loop(
     for (uint kp = kp_start; kp < kp_end; kp += kp_step) {
         uint row_v4 = kv_v4_base + kp * 32u + lane;
         uvec4 kv = k_v4.v[row_v4];
+        uvec4 vv = v_v4.v[row_v4];
         float dot_p = q0 * uintBitsToFloat((kv.x & 0xFFFFu) << 16u)
                     + q1 * uintBitsToFloat(kv.x & 0xFFFF0000u)
                     + q2 * uintBitsToFloat((kv.y & 0xFFFFu) << 16u)
@@ -68,7 +69,6 @@ void run_kv_loop(
             beta = exp(score - m);
         }
 
-        uvec4 vv = v_v4.v[row_v4];
         a0 = fma(a0, alpha, beta * uintBitsToFloat((vv.x & 0xFFFFu) << 16u));
         a1 = fma(a1, alpha, beta * uintBitsToFloat(vv.x & 0xFFFF0000u));
         a2 = fma(a2, alpha, beta * uintBitsToFloat((vv.y & 0xFFFFu) << 16u));

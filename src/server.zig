@@ -379,13 +379,17 @@ fn readHttpRequest(allocator: std.mem.Allocator, fd: c_int, max_req_bytes: usize
     }
 }
 
-/// 3-slot live monotonic Prefix KV/GDN Checkpoint Cache + 2-slot Pinned-RAM Archived Full-KV Cache!
+/// 8-slot live monotonic Prefix KV/GDN Checkpoint Cache + 2-slot Pinned-RAM Archived Full-KV Cache!
 /// - Live slots share VRAM FullAttn/MTP KV (zero KV copy on monotonic turns):
-///     [0] system+tools prefix; [1] previous prompt end; [2] previous full turn end.
+///     [0] system+tools prefix; [1] latest prompt end; [2] latest full turn end;
+///     [3..7] rolling historical turn checkpoints (demoted on turn advance so retries/edits
+///     in long 50K-128K agent sessions restore a recent turn instead of falling back to sys_end!).
 /// - Archived sessions (up to 2, for >= 1024-token sessions) snapshot FullAttn+MTP KV into pinned host RAM
-///   in ONE ~6-10 ms PCIe DMA batch before a non-matching request (e.g., OpenCode's ~490-tok title generator
-///   or switching between OpenCode 13K and Pi 3K) resets live VRAM KV -> restores in ~12 ms instead of 24 s!
+///   in ONE ~6-34 ms PCIe DMA batch before a non-matching request resets live VRAM KV!
 const PrefixCache = struct {
+    const MAX_LIVE_SLOTS: usize = 8;
+    const HIST_START: usize = 3;
+    const MIN_HIST_GAP: u32 = 256;
     const MAX_ARCHIVES: usize = 2;
     const MIN_ARCHIVE_TOKENS: usize = 1024;
 
@@ -406,7 +410,7 @@ const PrefixCache = struct {
     };
 
     allocator: std.mem.Allocator,
-    slots: [3]?qwen4.Qwen4Model.PrefixSnapshot = .{ null, null, null },
+    slots: [MAX_LIVE_SLOTS]?qwen4.Qwen4Model.PrefixSnapshot = .{null} ** MAX_LIVE_SLOTS,
     archives: [MAX_ARCHIVES]?ArchivedSession = .{ null, null },
     use_tick: u64 = 0,
 
@@ -605,13 +609,81 @@ const PrefixCache = struct {
         return 0;
     }
 
+    fn demoteToHistory(self: *PrefixCache, cand_in: qwen4.Qwen4Model.PrefixSnapshot) void {
+        var cand = cand_in;
+        if (cand.pos < 512) {
+            cand.deinit(self.allocator);
+            return;
+        }
+        // Skip if a history slot (or sys_end) is already within MIN_HIST_GAP tokens
+        if (self.slots[0]) |s0| {
+            if (cand.pos <= s0.pos + MIN_HIST_GAP) {
+                cand.deinit(self.allocator);
+                return;
+            }
+        }
+        var empty_idx: ?usize = null;
+        for (HIST_START..MAX_LIVE_SLOTS) |hi| {
+            if (self.slots[hi]) |hs| {
+                const diff = if (cand.pos >= hs.pos) (cand.pos - hs.pos) else (hs.pos - cand.pos);
+                if (diff < MIN_HIST_GAP) {
+                    cand.deinit(self.allocator);
+                    return;
+                }
+            } else if (empty_idx == null) {
+                empty_idx = hi;
+            }
+        }
+        if (empty_idx) |ei| {
+            self.slots[ei] = cand;
+            return;
+        }
+        // All history slots full: evict the slot with the smallest nearest-neighbor pos gap
+        // (breaking ties toward older/smaller pos, and never evicting the highest-pos recent checkpoint).
+        var max_hist_pos: u32 = 0;
+        for (HIST_START..MAX_LIVE_SLOTS) |hi| {
+            const p = self.slots[hi].?.pos;
+            if (p > max_hist_pos) max_hist_pos = p;
+        }
+        var evict_idx: usize = HIST_START;
+        var min_gap: u32 = std.math.maxInt(u32);
+        var evict_pos: u32 = std.math.maxInt(u32);
+        for (HIST_START..MAX_LIVE_SLOTS) |hi| {
+            const p = self.slots[hi].?.pos;
+            if (p == max_hist_pos) continue;
+            var nearest: u32 = std.math.maxInt(u32);
+            if (self.slots[0]) |s0| {
+                const d = if (p >= s0.pos) (p - s0.pos) else (s0.pos - p);
+                if (d < nearest) nearest = d;
+            }
+            for (HIST_START..MAX_LIVE_SLOTS) |hj| {
+                if (hj == hi) continue;
+                const pj = self.slots[hj].?.pos;
+                const d = if (p >= pj) (p - pj) else (pj - p);
+                if (d < nearest) nearest = d;
+            }
+            if (nearest < min_gap or (nearest == min_gap and p < evict_pos)) {
+                min_gap = nearest;
+                evict_pos = p;
+                evict_idx = hi;
+            }
+        }
+        self.slots[evict_idx].?.deinit(self.allocator);
+        self.slots[evict_idx] = cand;
+    }
+
     fn saveSlot(self: *PrefixCache, slot: usize, model: *const qwen4.Qwen4Model, tokens: []const u32) void {
-        if (tokens.len == 0) return;
-        if (self.slots[slot]) |*old| {
+        if (tokens.len == 0 or slot >= MAX_LIVE_SLOTS) return;
+        if (self.slots[slot]) |old| {
             // Skip redundant copy if identical prefix already saved
             if (old.tokens.len == tokens.len and std.mem.eql(u32, old.tokens, tokens)) return;
-            old.deinit(self.allocator);
             self.slots[slot] = null;
+            if ((slot == 1 or slot == 2) and old.tokens.len < tokens.len and std.mem.eql(u32, old.tokens, tokens[0..old.tokens.len])) {
+                self.demoteToHistory(old);
+            } else {
+                var tmp = old;
+                tmp.deinit(self.allocator);
+            }
         }
         self.slots[slot] = model.capturePrefixSnapshot(self.allocator, tokens) catch null;
     }
@@ -904,9 +976,12 @@ fn prefillWithCache(
             target_end = sys_end;
         }
         // On UMA, short remainders <= 64 use S=16 stepBatch (except Intel Xe3 XMX & Apple G13D where coopmat prefillChunk wins above 24);
-        // on discrete PCIe GPUs, grouped Tensor Core MoE deduplication makes prefillChunk faster for all S > 16!
+        // on discrete GPUs, grouped Tensor Core MoE makes prefillChunk faster for short ctx, EXCEPT at very long ctx (>= 16K)
+        // with tiny incremental remainders (<= 48 tok) where non-split FlashAttn launches only 16-32 WGs vs 512-1024 WGs in GQA Split-KV SDPA!
         const uma_cutoff: usize = if (m.pipes.gdn_chunk_xmx != null or m.pipes.gdn_chunk_g13d != null) 24 else 64;
-        if (!st.ctx.info.is_discrete and target_end - off <= uma_cutoff and target_end - off > qwen4.MAX_BATCH) {
+        const rem_len = target_end - off;
+        const discrete_long_small = st.ctx.info.is_discrete and off >= 16384 and rem_len <= 48 and rem_len > qwen4.MAX_BATCH;
+        if ((!st.ctx.info.is_discrete and rem_len <= uma_cutoff and rem_len > qwen4.MAX_BATCH) or discrete_long_small) {
             target_end = off + qwen4.MAX_BATCH;
         }
         const chunk = prompt[off..target_end];
