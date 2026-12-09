@@ -71,12 +71,12 @@ void main() {
     }
 
     Uvec4BufRO q_v4 = Uvec4BufRO(p.q_addr);
-    Uvec2BufRO k_v2 = Uvec2BufRO(p.k_cache_addr);
-    Uvec2BufRO v_v2 = Uvec2BufRO(p.v_cache_addr);
+    Uvec4BufRO k_v4 = Uvec4BufRO(p.k_cache_addr);
+    Uvec4BufRO v_v4 = Uvec4BufRO(p.v_cache_addr);
     F32BufRO k_sc = F32BufRO(p.k_scale_addr);
     F32BufRO v_sc = F32BufRO(p.v_scale_addr);
     uint sc_base = kv_h * p.max_ctx;
-    uint kv_base_v2 = sc_base * 32u;
+    uint kv_base_v4 = sc_base * 16u;
 
     uint q_r = tid >> 3u;
     uint q_c8 = tid & 7u;
@@ -109,11 +109,11 @@ void main() {
     uint k_dk_half = sg & 1u;
     uint dk_sg_off = k_dk_half * 32u;
 
-    uint kr0 = tid >> 3u;
-    uint kc8 = tid & 7u;
+    uint kr = tid >> 2u;   // 0..31 (128 threads = 32 rows x 4 uvec4 = 128-bit single load/thread!)
+    uint kc16 = tid & 3u;  // 0..3
 
-    uint vr0 = tid >> 4u;
-    uint vc8 = tid & 15u;
+    uint vr = tid >> 3u;   // 0..15 (128 threads = 16 rows x 8 uvec4 = 128-bit single load/thread!)
+    uint vc16 = tid & 7u;  // 0..7
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -131,26 +131,30 @@ void main() {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
         for (uint dp = 0u; dp < 4u; ++dp) {
-            uint d_v2_base = dp * 8u + kc8;
-            for (uint it = 0u; it < 2u; ++it) {
-                uint kr = kr0 + it * 16u;
-                uint gkv = kv0 + kr;
-                uint dst = kr * SK_STRIDE + kc8 * 8u;
-                if (gkv <= max_pos) {
-                    uvec2 kv = k_v2.v[kv_base_v2 + gkv * 32u + d_v2_base];
-                    int kx = int(kv.x);
-                    int ky = int(kv.y);
-                    sKV[dst + 0u] = float16_t(bitfieldExtract(kx,  0, 8));
-                    sKV[dst + 1u] = float16_t(bitfieldExtract(kx,  8, 8));
-                    sKV[dst + 2u] = float16_t(bitfieldExtract(kx, 16, 8));
-                    sKV[dst + 3u] = float16_t(bitfieldExtract(kx, 24, 8));
-                    sKV[dst + 4u] = float16_t(bitfieldExtract(ky,  0, 8));
-                    sKV[dst + 5u] = float16_t(bitfieldExtract(ky,  8, 8));
-                    sKV[dst + 6u] = float16_t(bitfieldExtract(ky, 16, 8));
-                    sKV[dst + 7u] = float16_t(bitfieldExtract(ky, 24, 8));
-                } else {
-                    for (uint i = 0u; i < 8u; ++i) sKV[dst + i] = float16_t(0.0);
-                }
+            uint d_v4_base = dp * 4u + kc16;
+            uint gkv = kv0 + kr;
+            uint dst = kr * SK_STRIDE + kc16 * 16u;
+            if (gkv <= max_pos) {
+                uvec4 kv = k_v4.v[kv_base_v4 + gkv * 16u + d_v4_base];
+                int k0 = int(kv.x), k1 = int(kv.y), k2 = int(kv.z), k3 = int(kv.w);
+                sKV[dst +  0u] = float16_t(bitfieldExtract(k0,  0, 8));
+                sKV[dst +  1u] = float16_t(bitfieldExtract(k0,  8, 8));
+                sKV[dst +  2u] = float16_t(bitfieldExtract(k0, 16, 8));
+                sKV[dst +  3u] = float16_t(bitfieldExtract(k0, 24, 8));
+                sKV[dst +  4u] = float16_t(bitfieldExtract(k1,  0, 8));
+                sKV[dst +  5u] = float16_t(bitfieldExtract(k1,  8, 8));
+                sKV[dst +  6u] = float16_t(bitfieldExtract(k1, 16, 8));
+                sKV[dst +  7u] = float16_t(bitfieldExtract(k1, 24, 8));
+                sKV[dst +  8u] = float16_t(bitfieldExtract(k2,  0, 8));
+                sKV[dst +  9u] = float16_t(bitfieldExtract(k2,  8, 8));
+                sKV[dst + 10u] = float16_t(bitfieldExtract(k2, 16, 8));
+                sKV[dst + 11u] = float16_t(bitfieldExtract(k2, 24, 8));
+                sKV[dst + 12u] = float16_t(bitfieldExtract(k3,  0, 8));
+                sKV[dst + 13u] = float16_t(bitfieldExtract(k3,  8, 8));
+                sKV[dst + 14u] = float16_t(bitfieldExtract(k3, 16, 8));
+                sKV[dst + 15u] = float16_t(bitfieldExtract(k3, 24, 8));
+            } else {
+                for (uint i = 0u; i < 16u; ++i) sKV[dst + i] = float16_t(0.0);
             }
             barrier();
 
@@ -244,25 +248,29 @@ void main() {
         }
 
 #define PV_LOAD_V(KV_OFF, VH) { \
-            for (uint vi = 0u; vi < 2u; ++vi) { \
-                uint vr = vr0 + vi * 8u; \
-                uint gkv = kv0 + (KV_OFF) + vr; \
-                uint sv_off = vr * SV_STRIDE + vc8 * 8u; \
-                if (gkv <= max_pos) { \
-                    uvec2 vv = v_v2.v[kv_base_v2 + gkv * 32u + (VH) * 16u + vc8]; \
-                    int vx = int(vv.x); \
-                    int vy = int(vv.y); \
-                    sKV[sv_off + 0u] = float16_t(bitfieldExtract(vx,  0, 8)); \
-                    sKV[sv_off + 1u] = float16_t(bitfieldExtract(vx,  8, 8)); \
-                    sKV[sv_off + 2u] = float16_t(bitfieldExtract(vx, 16, 8)); \
-                    sKV[sv_off + 3u] = float16_t(bitfieldExtract(vx, 24, 8)); \
-                    sKV[sv_off + 4u] = float16_t(bitfieldExtract(vy,  0, 8)); \
-                    sKV[sv_off + 5u] = float16_t(bitfieldExtract(vy,  8, 8)); \
-                    sKV[sv_off + 6u] = float16_t(bitfieldExtract(vy, 16, 8)); \
-                    sKV[sv_off + 7u] = float16_t(bitfieldExtract(vy, 24, 8)); \
-                } else { \
-                    for (uint i = 0u; i < 8u; ++i) sKV[sv_off + i] = float16_t(0.0); \
-                } \
+            uint gkv = kv0 + (KV_OFF) + vr; \
+            uint sv_off = vr * SV_STRIDE + vc16 * 16u; \
+            if (gkv <= max_pos) { \
+                uvec4 vv = v_v4.v[kv_base_v4 + gkv * 16u + (VH) * 8u + vc16]; \
+                int v0 = int(vv.x), v1 = int(vv.y), v2 = int(vv.z), v3 = int(vv.w); \
+                sKV[sv_off +  0u] = float16_t(bitfieldExtract(v0,  0, 8)); \
+                sKV[sv_off +  1u] = float16_t(bitfieldExtract(v0,  8, 8)); \
+                sKV[sv_off +  2u] = float16_t(bitfieldExtract(v0, 16, 8)); \
+                sKV[sv_off +  3u] = float16_t(bitfieldExtract(v0, 24, 8)); \
+                sKV[sv_off +  4u] = float16_t(bitfieldExtract(v1,  0, 8)); \
+                sKV[sv_off +  5u] = float16_t(bitfieldExtract(v1,  8, 8)); \
+                sKV[sv_off +  6u] = float16_t(bitfieldExtract(v1, 16, 8)); \
+                sKV[sv_off +  7u] = float16_t(bitfieldExtract(v1, 24, 8)); \
+                sKV[sv_off +  8u] = float16_t(bitfieldExtract(v2,  0, 8)); \
+                sKV[sv_off +  9u] = float16_t(bitfieldExtract(v2,  8, 8)); \
+                sKV[sv_off + 10u] = float16_t(bitfieldExtract(v2, 16, 8)); \
+                sKV[sv_off + 11u] = float16_t(bitfieldExtract(v2, 24, 8)); \
+                sKV[sv_off + 12u] = float16_t(bitfieldExtract(v3,  0, 8)); \
+                sKV[sv_off + 13u] = float16_t(bitfieldExtract(v3,  8, 8)); \
+                sKV[sv_off + 14u] = float16_t(bitfieldExtract(v3, 16, 8)); \
+                sKV[sv_off + 15u] = float16_t(bitfieldExtract(v3, 24, 8)); \
+            } else { \
+                for (uint i = 0u; i < 16u; ++i) sKV[sv_off + i] = float16_t(0.0); \
             } \
             barrier(); \
         }
