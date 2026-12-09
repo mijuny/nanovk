@@ -486,8 +486,16 @@ pub const Inkling2Mtp = struct {
         self.ctx_total = 0;
     }
 
-    fn scratchBuf(self: *const Inkling2Mtp) vk_ctx.GpuBuf {
+    pub fn scratchBuf(self: *const Inkling2Mtp) vk_ctx.GpuBuf {
         return self.vram_scratch orelse self.scratch;
+    }
+
+    pub fn fRnnOffset(self: *const Inkling2Mtp) u64 {
+        return self.sl.f_rnn_bf16;
+    }
+
+    pub fn fRnnBytes() u64 {
+        return DIM * 2;
     }
 
     fn sAddr(self: *const Inkling2Mtp, off: u64) u64 {

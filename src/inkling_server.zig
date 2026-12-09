@@ -319,6 +319,328 @@ fn formatIsoTimestamp(buf: *[32]u8) []const u8 {
     ) catch "2026-01-01T00:00:00Z";
 }
 
+/// 6-slot rolling live Prefix Checkpoint Cache + 2-slot Pinned-RAM Full-KV Session Archive for Inkling-2-Mini.
+/// - Live slots share VRAM Full-Attention KV (8 visits, strictly append-only -> ZERO full-KV copy on live rollback!):
+///     [0] system+tools prefix (sys_end); [1] latest prompt end; [2] latest full turn end;
+///     [3..5] rolling historical turn checkpoints for instant (~15 ms) agent retries/edits.
+/// - Archived sessions (up to 2, for >= 512-token sessions) snapshot the 8 Full-Attention KV visits (32 KiB/tok)
+///   into pinned host RAM in ~10-40 ms before a non-matching request resets live VRAM!
+const InklingPrefixCache = struct {
+    const MAX_LIVE_SLOTS: usize = 6;
+    const HIST_START: usize = 3;
+    const MIN_HIST_GAP: u32 = 256;
+    const MAX_ARCHIVES: usize = 2;
+    const MIN_ARCHIVE_TOKENS: usize = 512;
+
+    const ArchivedSession = struct {
+        kv: inkling2.Inkling2Model.KvBackup,
+        snaps: [3]?inkling2.Inkling2Model.PrefixSnapshot = .{ null, null, null }, // [0]=sys_end, [1]=prompt_end, [2]=deepest
+        last_used: u64 = 0,
+
+        fn deinit(self: *ArchivedSession, allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx) void {
+            self.kv.deinit(ctx);
+            for (&self.snaps) |*s| {
+                if (s.*) |*sp| {
+                    sp.deinit(allocator, ctx);
+                    s.* = null;
+                }
+            }
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    slots: [MAX_LIVE_SLOTS]?inkling2.Inkling2Model.PrefixSnapshot = .{null} ** MAX_LIVE_SLOTS,
+    archives: [MAX_ARCHIVES]?ArchivedSession = .{ null, null },
+    use_tick: u64 = 0,
+
+    fn init(allocator: std.mem.Allocator) InklingPrefixCache {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *InklingPrefixCache, ctx: *const vk_ctx.VkCtx) void {
+        self.clearLiveSlots(ctx);
+        for (&self.archives) |*a| {
+            if (a.*) |*arch| {
+                arch.deinit(self.allocator, ctx);
+                a.* = null;
+            }
+        }
+    }
+
+    fn clearLiveSlots(self: *InklingPrefixCache, ctx: *const vk_ctx.VkCtx) void {
+        for (&self.slots) |*s| {
+            if (s.*) |*snap| {
+                snap.deinit(self.allocator, ctx);
+                s.* = null;
+            }
+        }
+    }
+
+    fn archiveLiveSlots(self: *InklingPrefixCache, model: *const inkling2.Inkling2Model, exclude_idx: ?usize) void {
+        var deepest_idx: ?usize = null;
+        var deepest_pos: u32 = 0;
+        for (self.slots, 0..) |slot_opt, idx| {
+            const sp = slot_opt orelse continue;
+            if (sp.pos > deepest_pos) {
+                deepest_pos = sp.pos;
+                deepest_idx = idx;
+            }
+        }
+        const di = deepest_idx orelse {
+            self.clearLiveSlots(model.ctx);
+            return;
+        };
+        if (deepest_pos < MIN_ARCHIVE_TOKENS) {
+            self.clearLiveSlots(model.ctx);
+            return;
+        }
+
+        var target_opt: ?usize = null;
+        for (0..MAX_ARCHIVES) |ai| {
+            if (exclude_idx != null and ai == exclude_idx.?) continue;
+            if (self.archives[ai] == null) {
+                target_opt = ai;
+                break;
+            }
+        }
+        if (target_opt == null) {
+            var oldest_tick: u64 = std.math.maxInt(u64);
+            for (0..MAX_ARCHIVES) |ai| {
+                if (exclude_idx != null and ai == exclude_idx.?) continue;
+                if (self.archives[ai]) |arch| {
+                    if (arch.last_used < oldest_tick) {
+                        oldest_tick = arch.last_used;
+                        target_opt = ai;
+                    }
+                }
+            }
+        }
+        const target = target_opt orelse {
+            self.clearLiveSlots(model.ctx);
+            return;
+        };
+
+        const t0 = nowNs();
+        const kv = model.captureKvBackup(deepest_pos) catch {
+            self.clearLiveSlots(model.ctx);
+            return;
+        };
+        const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+
+        if (self.archives[target]) |*old| {
+            old.deinit(self.allocator, model.ctx);
+            self.archives[target] = null;
+        }
+        self.use_tick += 1;
+        var new_arch = ArchivedSession{
+            .kv = kv,
+            .last_used = self.use_tick,
+        };
+        if (di != 0 and self.slots[0] != null) {
+            new_arch.snaps[0] = self.slots[0];
+            self.slots[0] = null;
+        }
+        if (di != 1 and self.slots[1] != null) {
+            new_arch.snaps[1] = self.slots[1];
+            self.slots[1] = null;
+        }
+        new_arch.snaps[2] = self.slots[di];
+        self.slots[di] = null;
+        self.clearLiveSlots(model.ctx);
+        self.archives[target] = new_arch;
+
+        std.debug.print("  [ink-kv-archive] saved slot {d}: {d} tok ({d:.1} MiB RAM) in {d:.1}ms\n", .{
+            target,
+            deepest_pos,
+            @as(f64, @floatFromInt(kv.buf.size)) / (1024.0 * 1024.0),
+            ms,
+        });
+    }
+
+    fn restoreLongestPrefix(
+        self: *InklingPrefixCache,
+        model: *inkling2.Inkling2Model,
+        mtp_opt: ?inkling2.Inkling2Model.MtpStateRef,
+        prompt: []const u32,
+    ) usize {
+        var best_live_idx: ?usize = null;
+        var best_live_len: usize = 0;
+        for (self.slots, 0..) |slot_opt, idx| {
+            const snap = slot_opt orelse continue;
+            if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
+            if (snap.tokens.len > best_live_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
+                best_live_len = snap.tokens.len;
+                best_live_idx = idx;
+            }
+        }
+
+        var best_arch_idx: ?usize = null;
+        var best_arch_si: usize = 0;
+        var best_arch_len: usize = 0;
+        for (self.archives, 0..) |arch_opt, ai| {
+            const arch = arch_opt orelse continue;
+            for (arch.snaps, 0..) |snap_opt, si| {
+                const snap = snap_opt orelse continue;
+                if (snap.tokens.len == 0 or snap.tokens.len >= prompt.len) continue;
+                if (snap.tokens.len > best_arch_len and std.mem.eql(u32, snap.tokens, prompt[0..snap.tokens.len])) {
+                    best_arch_len = snap.tokens.len;
+                    best_arch_idx = ai;
+                    best_arch_si = si;
+                }
+            }
+        }
+
+        // 1. Live VRAM hit (0.0 ms on monotonic turn, ~15 ms sliding+conv DMA on rewind!)
+        if (best_live_idx) |bi| {
+            if (best_live_len >= best_arch_len) {
+                const snap = &self.slots[bi].?;
+                model.restorePrefixSnapshot(snap, mtp_opt, false) catch {
+                    self.clearLiveSlots(model.ctx);
+                    model.resetCache();
+                    return 0;
+                };
+                const restored_pos = snap.pos;
+                for (&self.slots) |*s| {
+                    if (s.*) |*sp| {
+                        if (sp.pos > restored_pos) {
+                            sp.deinit(self.allocator, model.ctx);
+                            s.* = null;
+                        }
+                    }
+                }
+                return best_live_len;
+            }
+        }
+
+        // 2. Archived pinned-RAM hit (~20-35 ms full-KV + sliding + conv + MTP restore!)
+        if (best_arch_idx) |ai| {
+            self.archiveLiveSlots(model, ai);
+            const arch = &self.archives[ai].?;
+            const snap = &arch.snaps[best_arch_si].?;
+            const t0 = nowNs();
+            model.restoreKvBackup(&arch.kv, snap.pos) catch {
+                model.resetCache();
+                return 0;
+            };
+            model.restorePrefixSnapshot(snap, mtp_opt, true) catch {
+                model.resetCache();
+                return 0;
+            };
+            const ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+            self.use_tick += 1;
+            arch.last_used = self.use_tick;
+
+            // Promote matched checkpoint(s) back to live slots
+            if (arch.snaps[0]) |*s0| {
+                if (s0.pos <= snap.pos) {
+                    self.slots[0] = s0.*;
+                    arch.snaps[0] = null;
+                }
+            }
+            if (arch.snaps[1]) |*s1| {
+                if (s1.pos <= snap.pos) {
+                    self.slots[1] = s1.*;
+                    arch.snaps[1] = null;
+                }
+            }
+            if (best_arch_si == 2) {
+                self.slots[2] = arch.snaps[2];
+                arch.snaps[2] = null;
+            }
+            arch.deinit(self.allocator, model.ctx);
+            self.archives[ai] = null;
+
+            std.debug.print("  [ink-kv-archive] restored slot {d}: {d} tok in {d:.1}ms\n", .{
+                ai,
+                best_arch_len,
+                ms,
+            });
+            return best_arch_len;
+        }
+
+        // 3. Complete miss: preserve current >=512-tok live session before resetting VRAM!
+        self.archiveLiveSlots(model, null);
+        model.resetCache();
+        return 0;
+    }
+
+    fn saveSlot(
+        self: *InklingPrefixCache,
+        slot_idx: usize,
+        model: *const inkling2.Inkling2Model,
+        mtp_opt: ?inkling2.Inkling2Model.MtpStateRef,
+        tokens: []const u32,
+    ) void {
+        if (slot_idx >= MAX_LIVE_SLOTS or tokens.len == 0) return;
+        // Skip redundant recapture if slot already holds this exact token sequence
+        if (self.slots[slot_idx]) |*existing| {
+            if (existing.pos == model.pos and existing.tokens.len == tokens.len and std.mem.eql(u32, existing.tokens, tokens)) {
+                return;
+            }
+        }
+        const snap = model.capturePrefixSnapshot(self.allocator, tokens, mtp_opt) catch return;
+        if (self.slots[slot_idx]) |*old| {
+            old.deinit(self.allocator, model.ctx);
+        }
+        self.slots[slot_idx] = snap;
+    }
+
+    fn saveTurnEnd(
+        self: *InklingPrefixCache,
+        model: *const inkling2.Inkling2Model,
+        mtp_opt: ?inkling2.Inkling2Model.MtpStateRef,
+        tokens: []const u32,
+    ) void {
+        if (tokens.len == 0) return;
+        // Demote previous slot[2] into rolling history [3..5] if spaced >= MIN_HIST_GAP
+        if (self.slots[2]) |prev| {
+            var too_close = false;
+            if (self.slots[0]) |s0| {
+                if (prev.pos <= s0.pos + MIN_HIST_GAP) too_close = true;
+            }
+            if (!too_close) {
+                for (self.slots[HIST_START..]) |hs_opt| {
+                    if (hs_opt) |hs| {
+                        const diff = if (prev.pos >= hs.pos) prev.pos - hs.pos else hs.pos - prev.pos;
+                        if (diff < MIN_HIST_GAP) {
+                            too_close = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!too_close) {
+                var dst_i: usize = HIST_START;
+                var found_empty = false;
+                for (HIST_START..MAX_LIVE_SLOTS) |hi| {
+                    if (self.slots[hi] == null) {
+                        dst_i = hi;
+                        found_empty = true;
+                        break;
+                    }
+                }
+                if (!found_empty) {
+                    var min_pos: u32 = std.math.maxInt(u32);
+                    for (HIST_START..MAX_LIVE_SLOTS) |hi| {
+                        if (self.slots[hi]) |hs| {
+                            if (hs.pos < min_pos) {
+                                min_pos = hs.pos;
+                                dst_i = hi;
+                            }
+                        }
+                    }
+                    if (self.slots[dst_i]) |*evicted| {
+                        evicted.deinit(self.allocator, model.ctx);
+                    }
+                }
+                self.slots[dst_i] = prev;
+                self.slots[2] = null;
+            }
+        }
+        self.saveSlot(2, model, mtp_opt, tokens);
+    }
+};
+
 const InklingServerState = struct {
     allocator: std.mem.Allocator,
     cfg: server_mod.ServeConfig,
@@ -327,6 +649,7 @@ const InklingServerState = struct {
     tok: *tok_mod.Tokenizer,
     model: *inkling2.Inkling2Model,
     mtp: ?*inkling2_mtp.Inkling2Mtp,
+    prefix_cache: InklingPrefixCache,
     cached_ids: std.ArrayList(u32),
     lookup: prompt_lookup.PromptLookupIndex,
     req_counter: u64 = 0,
@@ -334,7 +657,19 @@ const InklingServerState = struct {
     model_size_bytes: u64 = 0,
     model_digest: [64]u8 = [_]u8{'0'} ** 64,
 
+    fn mtpRef(self: *InklingServerState) ?inkling2.Inkling2Model.MtpStateRef {
+        const m = self.mtp orelse return null;
+        return .{
+            .ctx_kv_slab = m.ctx_kv_slab,
+            .scratch_buf = m.scratchBuf(),
+            .f_rnn_off = m.fRnnOffset(),
+            .f_rnn_bytes = inkling2_mtp.Inkling2Mtp.fRnnBytes(),
+            .ctx_total = &m.ctx_total,
+        };
+    }
+
     fn resetAll(self: *InklingServerState) void {
+        self.prefix_cache.clearLiveSlots(self.ctx);
         self.model.resetCache();
         if (self.mtp) |m| m.reset();
         if (self.cached_ids.items.len > 0) {
@@ -587,7 +922,11 @@ fn handleGenerate(
 
     // Build prompt token IDs
     var prompt_ids: []u32 = &.{};
-    defer if (prompt_ids.len > 0) allocator.free(prompt_ids);
+    var sys_end: usize = 0;
+    defer {
+        if (prompt_ids.len > 0) std.crypto.secureZero(u32, prompt_ids);
+        if (prompt_ids.len > 0) allocator.free(prompt_ids);
+    }
 
     if (api_mode == .openai_completions) {
         const p_str = getOptString(obj, "prompt") orelse {
@@ -657,6 +996,7 @@ fn handleGenerate(
             return;
         };
         prompt_ids = rendered.ids;
+        sys_end = rendered.sys_end;
     }
 
     if (prompt_ids.len == 0) {
@@ -684,15 +1024,17 @@ fn handleGenerate(
 
     const t_req_start = nowNs();
 
-    // Monotonic prefix cache match: reuse live KV + conv + MTP state if prompt strictly extends cached_ids!
+    // Rolling 6-slot live + 2-slot archived prefix cache match
     var cached_tokens: usize = 0;
-    if (st.cfg.enable_prefix_cache and
-        st.cached_ids.items.len > 0 and
-        prompt_ids.len > st.cached_ids.items.len and
-        st.model.pos == st.cached_ids.items.len and
-        std.mem.eql(u32, prompt_ids[0..st.cached_ids.items.len], st.cached_ids.items))
-    {
-        cached_tokens = st.cached_ids.items.len;
+    if (st.cfg.enable_prefix_cache) {
+        cached_tokens = st.prefix_cache.restoreLongestPrefix(st.model, st.mtpRef(), prompt_ids);
+        if (cached_tokens == 0) {
+            if (st.mtp) |m| m.reset();
+        }
+        st.cached_ids.clearRetainingCapacity();
+        if (cached_tokens > 0) {
+            st.cached_ids.appendSlice(st.allocator, prompt_ids[0..cached_tokens]) catch {};
+        }
     } else {
         st.resetAll();
     }
@@ -707,35 +1049,44 @@ fn handleGenerate(
 
     const greedy = s_cfg.isGreedy();
     const use_mtp = (st.mtp != null);
+    const use_gpu_cands = !greedy and !s_cfg.hasPenalties();
+    const cand_window: f32 = if (use_gpu_cands) @max(s_cfg.temperature * 10.0, 5.0) else 0.0;
 
     var seen_counts: std.AutoHashMapUnmanaged(u32, u32) = .{};
     defer seen_counts.deinit(allocator);
     const seen_ptr: ?*const std.AutoHashMapUnmanaged(u32, u32) = if (s_cfg.hasPenalties()) &seen_counts else null;
 
-    // 1. Batched prefill (chunks up to MAX_BATCH=30, final logits chunk <= MAX_LOGITS_BATCH=8) with SSE keepalives
+    // 1. Batched prefill (chunks up to MAX_BATCH=256, final logits chunk <= MAX_LOGITS_BATCH=8) with SSE keepalives
     const t_pf_start = nowNs();
     var last_ka = t_pf_start;
     var first_tok: u32 = 0;
     var off: usize = cached_tokens;
     var pf_chunks: usize = 0;
+    const want_sys_ckpt = st.cfg.enable_prefix_cache and sys_end >= 64 and sys_end < prompt_ids.len and cached_tokens < sys_end;
     const mtp_obs_start: usize = if (prompt_ids.len > inkling2_mtp.CTX_CAP) (prompt_ids.len - inkling2_mtp.CTX_CAP) else 0;
+    const sys_mtp_start: usize = if (sys_end > inkling2_mtp.CTX_CAP) (sys_end - inkling2_mtp.CTX_CAP) else 0;
     while (off < prompt_ids.len) {
         const rem = prompt_ids.len - off;
-        const n: usize = if (rem <= inkling2.MAX_LOGITS_BATCH)
+        var n: usize = if (rem <= inkling2.MAX_LOGITS_BATCH)
             rem
         else if (rem <= inkling2.MAX_BATCH)
             rem - 1 // leave 1 final token for logits <= MAX_LOGITS_BATCH
         else
             inkling2.MAX_BATCH;
+        // Stop cleanly at sys_end so slot[0] snapshots the exact system+tools prefix!
+        if (want_sys_ckpt and off < sys_end and off + n > sys_end) {
+            n = sys_end - off;
+        }
         const is_last = (off + n == prompt_ids.len);
-        const need_mtp_obs = use_mtp and (off + n > mtp_obs_start);
+        const need_mtp_obs = use_mtp and ((off + n > mtp_obs_start) or (want_sys_ckpt and off < sys_end and off + n > sys_mtp_start));
         const pos0: u32 = st.model.pos;
-        const br = st.model.stepBatch(
+        const br = st.model.stepBatchEx(
             prompt_ids[off .. off + n],
             is_last,
-            is_last and !greedy,
+            is_last and !greedy and !use_gpu_cands,
             need_mtp_obs,
             false,
+            if (is_last and use_gpu_cands) cand_window else 0.0,
         ) catch return;
         if (st.mtp) |m| {
             if (need_mtp_obs) {
@@ -746,10 +1097,16 @@ fn handleGenerate(
         }
         if (st.cfg.enable_prefix_cache) {
             st.cached_ids.appendSlice(st.allocator, prompt_ids[off .. off + n]) catch {};
+            if (want_sys_ckpt and off + n == sys_end) {
+                st.prefix_cache.saveSlot(0, st.model, st.mtpRef(), prompt_ids[0..sys_end]);
+            }
         }
         if (is_last) {
             if (greedy) {
                 first_tok = br.next_toks[n - 1];
+            } else if (use_gpu_cands) {
+                const dist = sampler.buildFilteredDistFromCands(st.model.candIdsRow(n - 1), st.model.candValsRow(n - 1), s_cfg);
+                first_tok = dist.sample(&rng);
             } else {
                 const dist = sampler.buildFilteredDistF32(st.model.logitsF32Row(n - 1), s_cfg, seen_ptr);
                 first_tok = dist.sample(&rng);
@@ -769,6 +1126,9 @@ fn handleGenerate(
                 last_ka = now;
             }
         }
+    }
+    if (st.cfg.enable_prefix_cache and prompt_ids.len >= 64) {
+        st.prefix_cache.saveSlot(1, st.model, st.mtpRef(), prompt_ids);
     }
     _ = st.model.syncHotExpertsCapped(64, 24);
     const pf_ns = nowNs() - t_pf_start;
@@ -939,12 +1299,13 @@ fn handleGenerate(
         }
 
         const S: u32 = 1 + n_draft;
-        const br = st.model.stepBatch(
+        const br = st.model.stepBatchEx(
             verify_buf[0..S],
             true,
-            !greedy,
+            !greedy and !use_gpu_cands,
             use_mtp,
             n_draft > 0,
+            if (use_gpu_cands) cand_window else 0.0,
         ) catch break;
 
         total_drafted += n_draft;
@@ -959,7 +1320,10 @@ fn handleGenerate(
         } else {
             var diverged = false;
             for (0..n_draft) |j| {
-                const dist = sampler.buildFilteredDistF32(st.model.logitsF32Row(j), s_cfg, seen_ptr);
+                const dist = if (use_gpu_cands)
+                    sampler.buildFilteredDistFromCands(st.model.candIdsRow(j), st.model.candValsRow(j), s_cfg)
+                else
+                    sampler.buildFilteredDistF32(st.model.logitsF32Row(j), s_cfg, seen_ptr);
                 const d_tok = verify_buf[1 + j];
                 const p_d = dist.probOf(d_tok);
                 const u = rng.random().float(f32);
@@ -972,7 +1336,10 @@ fn handleGenerate(
                 }
             }
             if (!diverged) {
-                const dist = sampler.buildFilteredDistF32(st.model.logitsF32Row(n_acc), s_cfg, seen_ptr);
+                const dist = if (use_gpu_cands)
+                    sampler.buildFilteredDistFromCands(st.model.candIdsRow(n_acc), st.model.candValsRow(n_acc), s_cfg)
+                else
+                    sampler.buildFilteredDistF32(st.model.logitsF32Row(n_acc), s_cfg, seen_ptr);
                 bonus = dist.sample(&rng);
             }
         }
@@ -1273,6 +1640,8 @@ fn handleGenerate(
 
     if (!st.cfg.enable_prefix_cache or unload_after) {
         st.resetAll();
+    } else if (st.cached_ids.items.len == st.model.pos and st.cached_ids.items.len > prompt_ids.len) {
+        st.prefix_cache.saveTurnEnd(st.model, st.mtpRef(), st.cached_ids.items);
     }
 }
 
@@ -1407,11 +1776,13 @@ pub fn runInklingServer(allocator: std.mem.Allocator, cfg: server_mod.ServeConfi
         .tok = &tok,
         .model = &model,
         .mtp = mtp_ptr,
+        .prefix_cache = InklingPrefixCache.init(allocator),
         .cached_ids = .empty,
         .lookup = lookup,
         .started_at = unixSec(),
         .model_size_bytes = model.store.total_bytes,
     };
+    defer st.prefix_cache.deinit(&ctx);
     defer st.cached_ids.deinit(allocator);
 
     _ = c.signal(c.SIGPIPE, c.SIG_IGN);

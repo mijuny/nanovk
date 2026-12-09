@@ -1,23 +1,25 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Expert-Coalesced Batched NVFP4 MoE Down Projection (S = 2..8, ZERO local arrays!)
-// Processes up to 4 tokens hitting the same expert in ONE weight load (2x-3x less DRAM traffic!).
-// Dispatch: (ceil(M / 32), S * top_k, 1), local_size_x = 256 (inactive tiles exit on cycle 1!)
+// Pure-BDA CSR Expert-Persistent Batched NVFP4/MXFP8 MoE Down Projection (S = 2..256, ZERO local arrays!)
+// Processes ALL tokens hitting an expert in 8-token chunks inside ONE workgroup so each workgroup's 10-21 KiB
+// weight slice stays hot in SM L1/L2 across chunks with ZERO redundant PCIe loads!
+// Dispatch: (ceil(M/32) or ceil(M/8), min(S*top_k, 128), 1), local_size_x = 256
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t mid_addr;     // bf16 [S * top_k, K]
-    uint64_t w_addr;       // u32 [128, M, K/8]
-    uint64_t s_addr;       // u8  [128, M, K/16]
-    uint64_t gs_addr;      // f32 [128]
-    uint64_t tiles_addr;   // uvec4 [S * top_k]: (expert, cnt in 1..4, packed_sk, 0)
-    uint64_t count_addr;   // u32 [1]
-    uint64_t out_addr;     // bf16 [S * top_k, M]
-    uint M;                // 2304
-    uint K;                // 1152
+    uint64_t mid_addr;        // bf16 [S * top_k, K]
+    uint64_t w_addr;          // u32 [128, M, K/8]
+    uint64_t s_addr;          // u8  [128, M, K/16]
+    uint64_t gs_addr;         // f32 [128]
+    uint64_t tiles_addr;      // uvec4 [128]: (expert, sk_offset, total_cnt, 0)
+    uint64_t sorted_sk_addr;  // u32 [S * top_k]
+    uint64_t count_addr;      // u32 [1]
+    uint64_t out_addr;        // bf16 [S * top_k, M]
+    uint M;                   // 2304
+    uint K;                   // 1152
     uint64_t cache_slot_addr; // optional u64[128] VRAM hot-expert BDA base (0 = RAM miss)
-    uint mode;             // 0 = NVFP4, 1 = MXFP8
+    uint mode;                // 0 = NVFP4, 1 = MXFP8
 } p;
 
 float fp8_decode_scaled(uint bits) {
@@ -62,19 +64,10 @@ void main() {
     uint u = gl_WorkGroupID.y;
     if (u >= UintBufRO(p.count_addr).v[0]) return;
 
-    uvec4 t0 = Uvec4BufRO(p.tiles_addr).v[u * 2u + 0u];
-    uvec4 t1 = Uvec4BufRO(p.tiles_addr).v[u * 2u + 1u];
+    uvec4 t0 = Uvec4BufRO(p.tiles_addr).v[u];
     uint expert = t0.x;
-    uint cnt = t0.y;
-
-    uint sk0 = t0.z & 0xFFFFu;
-    uint sk1 = t0.z >> 16u;
-    uint sk2 = t0.w & 0xFFFFu;
-    uint sk3 = t0.w >> 16u;
-    uint sk4 = t1.x & 0xFFFFu;
-    uint sk5 = t1.x >> 16u;
-    uint sk6 = t1.y & 0xFFFFu;
-    uint sk7 = t1.y >> 16u;
+    uint sk_off = t0.y;
+    uint total_cnt = t0.z;
 
     uint lid = gl_LocalInvocationID.x;
     uint sg_in_wg = lid >> 5u;
@@ -83,10 +76,11 @@ void main() {
     uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
     bool in_vram = (sb != 0ul);
     Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
+    UintBufRO sk_buf = UintBufRO(p.sorted_sk_addr);
     U16BufWO out_buf = U16BufWO(p.out_addr);
 
     if (p.mode != 0u) {
-        // Batched expert-coalesced MXFP8 Down projection (1..8 tokens per expert load)
+        // Batched CSR expert-persistent MXFP8 Down projection (8 tokens/pass, L1-cached weights!)
         uint m = gl_WorkGroupID.x * 8u + sg_in_wg;
         if (m >= p.M) return;
         uint row = in_vram ? m : (expert * p.M + m);
@@ -99,55 +93,68 @@ void main() {
         uint w_base = row * v2_per_row;
         uint s_base = row * gpr;
 
-        uint xb0 = sk0 * v2_per_row;
-        uint xb1 = sk1 * v2_per_row;
-        uint xb2 = sk2 * v2_per_row;
-        uint xb3 = sk3 * v2_per_row;
-        uint xb4 = sk4 * v2_per_row;
-        uint xb5 = sk5 * v2_per_row;
-        uint xb6 = sk6 * v2_per_row;
-        uint xb7 = sk7 * v2_per_row;
-
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
-
         #define ACC_MXFP8_DN(XB, ACC) { \
             uvec4 xv = mid_v4.v[(XB) + wi]; \
             UNPACK_BF16_8(xv, x0, x1, x2, x3, x4, x5, x6, x7) \
             ACC = fma((x0*w0 + x1*w1 + x2*w2 + x3*w3) + (x4*w4 + x5*w5 + x6*w6 + x7*w7), sc, ACC); \
         }
 
-        for (uint wi = lane; wi < v2_per_row; wi += 32u) {
-            uvec2 pw = w_v2.v[w_base + wi];
-            float sc = e8m0_to_f32(uint(s_buf.v[s_base + (wi >> 2u)]));
-            float w0 = e4m3_to_f32((pw.x >>  0u) & 0xFFu);
-            float w1 = e4m3_to_f32((pw.x >>  8u) & 0xFFu);
-            float w2 = e4m3_to_f32((pw.x >> 16u) & 0xFFu);
-            float w3 = e4m3_to_f32((pw.x >> 24u) & 0xFFu);
-            float w4 = e4m3_to_f32((pw.y >>  0u) & 0xFFu);
-            float w5 = e4m3_to_f32((pw.y >>  8u) & 0xFFu);
-            float w6 = e4m3_to_f32((pw.y >> 16u) & 0xFFu);
-            float w7 = e4m3_to_f32((pw.y >> 24u) & 0xFFu);
+        for (uint base = 0u; base < total_cnt; base += 8u) {
+            uint cnt = min(8u, total_cnt - base);
+            uint b_off = sk_off + base;
+            uint sk0 = sk_buf.v[b_off + 0u];
+            uint sk1 = (cnt > 1u) ? sk_buf.v[b_off + 1u] : sk0;
+            uint sk2 = (cnt > 2u) ? sk_buf.v[b_off + 2u] : sk0;
+            uint sk3 = (cnt > 3u) ? sk_buf.v[b_off + 3u] : sk0;
+            uint sk4 = (cnt > 4u) ? sk_buf.v[b_off + 4u] : sk0;
+            uint sk5 = (cnt > 5u) ? sk_buf.v[b_off + 5u] : sk0;
+            uint sk6 = (cnt > 6u) ? sk_buf.v[b_off + 6u] : sk0;
+            uint sk7 = (cnt > 7u) ? sk_buf.v[b_off + 7u] : sk0;
 
-            ACC_MXFP8_DN(xb0, a0)
-            if (cnt > 1u) { ACC_MXFP8_DN(xb1, a1) }
-            if (cnt > 2u) { ACC_MXFP8_DN(xb2, a2) }
-            if (cnt > 3u) { ACC_MXFP8_DN(xb3, a3) }
-            if (cnt > 4u) { ACC_MXFP8_DN(xb4, a4) }
-            if (cnt > 5u) { ACC_MXFP8_DN(xb5, a5) }
-            if (cnt > 6u) { ACC_MXFP8_DN(xb6, a6) }
-            if (cnt > 7u) { ACC_MXFP8_DN(xb7, a7) }
+            uint xb0 = sk0 * v2_per_row;
+            uint xb1 = sk1 * v2_per_row;
+            uint xb2 = sk2 * v2_per_row;
+            uint xb3 = sk3 * v2_per_row;
+            uint xb4 = sk4 * v2_per_row;
+            uint xb5 = sk5 * v2_per_row;
+            uint xb6 = sk6 * v2_per_row;
+            uint xb7 = sk7 * v2_per_row;
+
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+            for (uint wi = lane; wi < v2_per_row; wi += 32u) {
+                uvec2 pw = w_v2.v[w_base + wi];
+                float sc = e8m0_to_f32(uint(s_buf.v[s_base + (wi >> 2u)]));
+                float w0 = e4m3_to_f32((pw.x >>  0u) & 0xFFu);
+                float w1 = e4m3_to_f32((pw.x >>  8u) & 0xFFu);
+                float w2 = e4m3_to_f32((pw.x >> 16u) & 0xFFu);
+                float w3 = e4m3_to_f32((pw.x >> 24u) & 0xFFu);
+                float w4 = e4m3_to_f32((pw.y >>  0u) & 0xFFu);
+                float w5 = e4m3_to_f32((pw.y >>  8u) & 0xFFu);
+                float w6 = e4m3_to_f32((pw.y >> 16u) & 0xFFu);
+                float w7 = e4m3_to_f32((pw.y >> 24u) & 0xFFu);
+
+                ACC_MXFP8_DN(xb0, a0)
+                if (cnt > 1u) { ACC_MXFP8_DN(xb1, a1) }
+                if (cnt > 2u) { ACC_MXFP8_DN(xb2, a2) }
+                if (cnt > 3u) { ACC_MXFP8_DN(xb3, a3) }
+                if (cnt > 4u) { ACC_MXFP8_DN(xb4, a4) }
+                if (cnt > 5u) { ACC_MXFP8_DN(xb5, a5) }
+                if (cnt > 6u) { ACC_MXFP8_DN(xb6, a6) }
+                if (cnt > 7u) { ACC_MXFP8_DN(xb7, a7) }
+            }
+
+            { float s0 = subgroupAdd(a0); if (lane == 0u) out_buf.v[sk0 * p.M + m] = f32_to_bf16(s0); }
+            if (cnt > 1u) { float s1 = subgroupAdd(a1); if (lane == 0u) out_buf.v[sk1 * p.M + m] = f32_to_bf16(s1); }
+            if (cnt > 2u) { float s2 = subgroupAdd(a2); if (lane == 0u) out_buf.v[sk2 * p.M + m] = f32_to_bf16(s2); }
+            if (cnt > 3u) { float s3 = subgroupAdd(a3); if (lane == 0u) out_buf.v[sk3 * p.M + m] = f32_to_bf16(s3); }
+            if (cnt > 4u) { float s4 = subgroupAdd(a4); if (lane == 0u) out_buf.v[sk4 * p.M + m] = f32_to_bf16(s4); }
+            if (cnt > 5u) { float s5 = subgroupAdd(a5); if (lane == 0u) out_buf.v[sk5 * p.M + m] = f32_to_bf16(s5); }
+            if (cnt > 6u) { float s6 = subgroupAdd(a6); if (lane == 0u) out_buf.v[sk6 * p.M + m] = f32_to_bf16(s6); }
+            if (cnt > 7u) { float s7 = subgroupAdd(a7); if (lane == 0u) out_buf.v[sk7 * p.M + m] = f32_to_bf16(s7); }
         }
         #undef ACC_MXFP8_DN
-
-        { float s0 = subgroupAdd(a0); if (lane == 0u) out_buf.v[sk0 * p.M + m] = f32_to_bf16(s0); }
-        if (cnt > 1u) { float s1 = subgroupAdd(a1); if (lane == 0u) out_buf.v[sk1 * p.M + m] = f32_to_bf16(s1); }
-        if (cnt > 2u) { float s2 = subgroupAdd(a2); if (lane == 0u) out_buf.v[sk2 * p.M + m] = f32_to_bf16(s2); }
-        if (cnt > 3u) { float s3 = subgroupAdd(a3); if (lane == 0u) out_buf.v[sk3 * p.M + m] = f32_to_bf16(s3); }
-        if (cnt > 4u) { float s4 = subgroupAdd(a4); if (lane == 0u) out_buf.v[sk4 * p.M + m] = f32_to_bf16(s4); }
-        if (cnt > 5u) { float s5 = subgroupAdd(a5); if (lane == 0u) out_buf.v[sk5 * p.M + m] = f32_to_bf16(s5); }
-        if (cnt > 6u) { float s6 = subgroupAdd(a6); if (lane == 0u) out_buf.v[sk6 * p.M + m] = f32_to_bf16(s6); }
-        if (cnt > 7u) { float s7 = subgroupAdd(a7); if (lane == 0u) out_buf.v[sk7 * p.M + m] = f32_to_bf16(s7); }
         return;
     }
 
@@ -162,61 +169,75 @@ void main() {
     uint s_shift = (lane_r & 3u) << 3u;
 
     uint row_id = in_vram ? m_r : (expert * p.M + m_r);
-    uint wp = row_id * half_groups + lane_r;
-    uint sw = row_id * s_words_per_row + (lane_r >> 2u);
-
-    uint xp0 = sk0 * x_v4_stride + (lane_r << 1u);
-    uint xp1 = sk1 * x_v4_stride + (lane_r << 1u);
-    uint xp2 = sk2 * x_v4_stride + (lane_r << 1u);
-    uint xp3 = sk3 * x_v4_stride + (lane_r << 1u);
-    uint xp4 = sk4 * x_v4_stride + (lane_r << 1u);
-    uint xp5 = sk5 * x_v4_stride + (lane_r << 1u);
-    uint xp6 = sk6 * x_v4_stride + (lane_r << 1u);
-    uint xp7 = sk7 * x_v4_stride + (lane_r << 1u);
+    uint wp_init = row_id * half_groups + lane_r;
+    uint sw_init = row_id * s_words_per_row + (lane_r >> 2u);
 
     Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x2D9000ul) : p.w_addr);
     UintBufRO s_u32 = UintBufRO(in_vram ? (sb + 0x41D000ul) : p.s_addr);
-
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
-
-    for (uint h = lane_r; h < half_groups; h += 8u) {
-        uvec2 ww = w_v2.v[wp];
-        wp += 8u;
-        uint sw_val = s_u32.v[sw];
-        sw += 2u;
-        float sc = fp8_decode_scaled((sw_val >> s_shift) & 0xFFu);
-
-        uint wy = ww.y;
-        vec2 y37 = unpackHalf2x16((wy & 0x80008000u) + ((wy & 0x70007000u) >> 3u));
-        vec2 y26 = unpackHalf2x16(((wy & 0x08000800u) << 4u) + ((wy & 0x07000700u) << 1u));
-        vec2 y15 = unpackHalf2x16(((wy & 0x00800080u) << 8u) + ((wy & 0x00700070u) << 5u));
-        vec2 y04 = unpackHalf2x16(((wy & 0x00080008u) << 12u) + ((wy & 0x00070007u) << 9u));
-
-        uint wx = ww.x;
-        vec2 x37 = unpackHalf2x16((wx & 0x80008000u) + ((wx & 0x70007000u) >> 3u));
-        vec2 x26 = unpackHalf2x16(((wx & 0x08000800u) << 4u) + ((wx & 0x07000700u) << 1u));
-        vec2 x15 = unpackHalf2x16(((wx & 0x00800080u) << 8u) + ((wx & 0x00700070u) << 5u));
-        vec2 x04 = unpackHalf2x16(((wx & 0x00080008u) << 12u) + ((wx & 0x00070007u) << 9u));
-
-        { uvec4 xa = mid_v4.v[xp0]; uvec4 xb = mid_v4.v[xp0 + 1u]; xp0 += 16u; DOT_PAIR16(xa, xb, acc0) }
-        if (cnt > 1u) { uvec4 xa = mid_v4.v[xp1]; uvec4 xb = mid_v4.v[xp1 + 1u]; xp1 += 16u; DOT_PAIR16(xa, xb, acc1) }
-        if (cnt > 2u) { uvec4 xa = mid_v4.v[xp2]; uvec4 xb = mid_v4.v[xp2 + 1u]; xp2 += 16u; DOT_PAIR16(xa, xb, acc2) }
-        if (cnt > 3u) { uvec4 xa = mid_v4.v[xp3]; uvec4 xb = mid_v4.v[xp3 + 1u]; xp3 += 16u; DOT_PAIR16(xa, xb, acc3) }
-        if (cnt > 4u) { uvec4 xa = mid_v4.v[xp4]; uvec4 xb = mid_v4.v[xp4 + 1u]; xp4 += 16u; DOT_PAIR16(xa, xb, acc4) }
-        if (cnt > 5u) { uvec4 xa = mid_v4.v[xp5]; uvec4 xb = mid_v4.v[xp5 + 1u]; xp5 += 16u; DOT_PAIR16(xa, xb, acc5) }
-        if (cnt > 6u) { uvec4 xa = mid_v4.v[xp6]; uvec4 xb = mid_v4.v[xp6 + 1u]; xp6 += 16u; DOT_PAIR16(xa, xb, acc6) }
-        if (cnt > 7u) { uvec4 xa = mid_v4.v[xp7]; uvec4 xb = mid_v4.v[xp7 + 1u]; xp7 += 16u; DOT_PAIR16(xa, xb, acc7) }
-    }
-
     float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
 
-    FINISH_STORE(acc0, sk0)
-    if (cnt > 1u) { FINISH_STORE(acc1, sk1) }
-    if (cnt > 2u) { FINISH_STORE(acc2, sk2) }
-    if (cnt > 3u) { FINISH_STORE(acc3, sk3) }
-    if (cnt > 4u) { FINISH_STORE(acc4, sk4) }
-    if (cnt > 5u) { FINISH_STORE(acc5, sk5) }
-    if (cnt > 6u) { FINISH_STORE(acc6, sk6) }
-    if (cnt > 7u) { FINISH_STORE(acc7, sk7) }
+    for (uint base = 0u; base < total_cnt; base += 8u) {
+        uint cnt = min(8u, total_cnt - base);
+        uint b_off = sk_off + base;
+        uint sk0 = sk_buf.v[b_off + 0u];
+        uint sk1 = (cnt > 1u) ? sk_buf.v[b_off + 1u] : sk0;
+        uint sk2 = (cnt > 2u) ? sk_buf.v[b_off + 2u] : sk0;
+        uint sk3 = (cnt > 3u) ? sk_buf.v[b_off + 3u] : sk0;
+        uint sk4 = (cnt > 4u) ? sk_buf.v[b_off + 4u] : sk0;
+        uint sk5 = (cnt > 5u) ? sk_buf.v[b_off + 5u] : sk0;
+        uint sk6 = (cnt > 6u) ? sk_buf.v[b_off + 6u] : sk0;
+        uint sk7 = (cnt > 7u) ? sk_buf.v[b_off + 7u] : sk0;
+
+        uint xp0 = sk0 * x_v4_stride + (lane_r << 1u);
+        uint xp1 = sk1 * x_v4_stride + (lane_r << 1u);
+        uint xp2 = sk2 * x_v4_stride + (lane_r << 1u);
+        uint xp3 = sk3 * x_v4_stride + (lane_r << 1u);
+        uint xp4 = sk4 * x_v4_stride + (lane_r << 1u);
+        uint xp5 = sk5 * x_v4_stride + (lane_r << 1u);
+        uint xp6 = sk6 * x_v4_stride + (lane_r << 1u);
+        uint xp7 = sk7 * x_v4_stride + (lane_r << 1u);
+
+        uint wp = wp_init;
+        uint sw = sw_init;
+        float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+        for (uint h = lane_r; h < half_groups; h += 8u) {
+            uvec2 ww = w_v2.v[wp];
+            wp += 8u;
+            uint sw_val = s_u32.v[sw];
+            sw += 2u;
+            float sc = fp8_decode_scaled((sw_val >> s_shift) & 0xFFu);
+
+            uint wy = ww.y;
+            vec2 y37 = unpackHalf2x16((wy & 0x80008000u) + ((wy & 0x70007000u) >> 3u));
+            vec2 y26 = unpackHalf2x16(((wy & 0x08000800u) << 4u) + ((wy & 0x07000700u) << 1u));
+            vec2 y15 = unpackHalf2x16(((wy & 0x00800080u) << 8u) + ((wy & 0x00700070u) << 5u));
+            vec2 y04 = unpackHalf2x16(((wy & 0x00080008u) << 12u) + ((wy & 0x00070007u) << 9u));
+
+            uint wx = ww.x;
+            vec2 x37 = unpackHalf2x16((wx & 0x80008000u) + ((wx & 0x70007000u) >> 3u));
+            vec2 x26 = unpackHalf2x16(((wx & 0x08000800u) << 4u) + ((wx & 0x07000700u) << 1u));
+            vec2 x15 = unpackHalf2x16(((wx & 0x00800080u) << 8u) + ((wx & 0x00700070u) << 5u));
+            vec2 x04 = unpackHalf2x16(((wx & 0x00080008u) << 12u) + ((wx & 0x00070007u) << 9u));
+
+            { uvec4 xa = mid_v4.v[xp0]; uvec4 xb = mid_v4.v[xp0 + 1u]; xp0 += 16u; DOT_PAIR16(xa, xb, acc0) }
+            if (cnt > 1u) { uvec4 xa = mid_v4.v[xp1]; uvec4 xb = mid_v4.v[xp1 + 1u]; xp1 += 16u; DOT_PAIR16(xa, xb, acc1) }
+            if (cnt > 2u) { uvec4 xa = mid_v4.v[xp2]; uvec4 xb = mid_v4.v[xp2 + 1u]; xp2 += 16u; DOT_PAIR16(xa, xb, acc2) }
+            if (cnt > 3u) { uvec4 xa = mid_v4.v[xp3]; uvec4 xb = mid_v4.v[xp3 + 1u]; xp3 += 16u; DOT_PAIR16(xa, xb, acc3) }
+            if (cnt > 4u) { uvec4 xa = mid_v4.v[xp4]; uvec4 xb = mid_v4.v[xp4 + 1u]; xp4 += 16u; DOT_PAIR16(xa, xb, acc4) }
+            if (cnt > 5u) { uvec4 xa = mid_v4.v[xp5]; uvec4 xb = mid_v4.v[xp5 + 1u]; xp5 += 16u; DOT_PAIR16(xa, xb, acc5) }
+            if (cnt > 6u) { uvec4 xa = mid_v4.v[xp6]; uvec4 xb = mid_v4.v[xp6 + 1u]; xp6 += 16u; DOT_PAIR16(xa, xb, acc6) }
+            if (cnt > 7u) { uvec4 xa = mid_v4.v[xp7]; uvec4 xb = mid_v4.v[xp7 + 1u]; xp7 += 16u; DOT_PAIR16(xa, xb, acc7) }
+        }
+
+        FINISH_STORE(acc0, sk0)
+        if (cnt > 1u) { FINISH_STORE(acc1, sk1) }
+        if (cnt > 2u) { FINISH_STORE(acc2, sk2) }
+        if (cnt > 3u) { FINISH_STORE(acc3, sk3) }
+        if (cnt > 4u) { FINISH_STORE(acc4, sk4) }
+        if (cnt > 5u) { FINISH_STORE(acc5, sk5) }
+        if (cnt > 6u) { FINISH_STORE(acc6, sk6) }
+        if (cnt > 7u) { FINISH_STORE(acc7, sk7) }
+    }
 }

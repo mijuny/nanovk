@@ -35,7 +35,7 @@ pub const D_REL: u32 = 16;
 pub const R_DIM: u32 = NUM_HEADS * D_REL; // 384
 pub const REL_EXTENT: u32 = 1024;
 pub const SLIDING_WINDOW: u32 = 1024;
-pub const SLIDING_RING: u32 = SLIDING_WINDOW + 128; // 1152: zero ring-wrap collision for batched S<=128 & O(1) rollback!
+pub const SLIDING_RING: u32 = SLIDING_WINDOW + 256; // 1280: zero ring-wrap collision for batched S<=256 & O(1) rollback!
 pub const NUM_EXPERTS: u32 = 128;
 pub const TOP_K: u32 = 8;
 pub const INTERMEDIATE: u32 = 1152;
@@ -43,8 +43,9 @@ pub const VOCAB_PADDED: u32 = 201024;
 pub const VOCAB_UNPADDED: u32 = 200058;
 pub const GATE_RANK: u32 = 64;
 pub const RMS_EPS: f32 = 1e-6;
-pub const MAX_BATCH: u32 = 128;
+pub const MAX_BATCH: u32 = 256;
 pub const MAX_LOGITS_BATCH: u32 = 8;
+pub const CAND_CAP: u32 = 256;
 
 // Push constant structs (must match GLSL shaders byte-for-byte)
 pub const RmsNormPush = extern struct {
@@ -213,6 +214,7 @@ const MoeDownCombinePush = extern struct {
 const MoeGroupPush = extern struct {
     idx_addr: u64,
     tiles_addr: u64,
+    sorted_sk_addr: u64,
     count_addr: u64,
     total_slots: u32,
     num_experts: u32,
@@ -224,12 +226,14 @@ const MoeBatchedPush = extern struct {
     s_addr: u64,
     gs_addr: u64,
     tiles_addr: u64,
+    sorted_sk_addr: u64,
     count_addr: u64,
     out_addr: u64,
     dim_out: u32,
     K: u32,
     cache_slot_addr: u64 = 0,
     mode: u32 = 0,
+    _pad: u32 = 0,
 };
 
 const ArgmaxSoftcapPush = extern struct {
@@ -237,8 +241,13 @@ const ArgmaxSoftcapPush = extern struct {
     logits_f32: u64,
     out_tok_addr: u64,
     out_val_addr: u64,
+    cand_ids_addr: u64 = 0,
+    cand_vals_addr: u64 = 0,
+    cand_cnt_addr: u64 = 0,
     vocab_size: u32,
     softcap: f32,
+    cand_window: f32 = 0.0,
+    cand_cap: u32 = CAND_CAP,
 };
 
 pub const Affine4Linear = struct {
@@ -305,6 +314,9 @@ const LayerWeights = struct {
 const VisitCache = struct {
     k_addr: u64,
     v_addr: u64,
+    k_off: u64,
+    v_off: u64,
+    is_full: bool,
     max_kv: u32,
     kv_stride: u32,
     conv_k: u64,
@@ -427,17 +439,21 @@ const ScratchLayout = struct {
     mlp_x_bf16: u64, // bf16 [MAX_BATCH, DIM]
     top8_idx: u64, // u32 [MAX_BATCH, 8]
     top8_w: u64, // f32 [MAX_BATCH, 8]
-    moe_tiles: u64, // uvec4 [MAX_BATCH * 8]
+    moe_tiles: u64, // uvec4 [NUM_EXPERTS]
+    moe_sorted_sk: u64, // u32 [MAX_BATCH * 8]
     moe_tile_cnt: u64, // u32 [1]
     moe_mid: u64, // bf16 [MAX_BATCH, 8, INTERMEDIATE]
     moe_down_tmp: u64, // bf16 [MAX_BATCH, 8, DIM]
     moe_out: u64, // bf16 [MAX_BATCH, DIM]
     final_norm_bf16: u64, // bf16 [MAX_BATCH, DIM]
     taps_bf16: u64, // bf16 [4, MAX_BATCH, DIM] (stride = S * DIM)
-    logits_bf16: u64, // bf16 [MAX_BATCH, VOCAB_PADDED]
-    logits_f32: u64, // f32 [VOCAB_UNPADDED]
-    out_tok: u64, // u32 [MAX_BATCH]
-    out_val: u64, // f32 [MAX_BATCH]
+    logits_bf16: u64, // bf16 [MAX_LOGITS_BATCH, VOCAB_PADDED]
+    logits_f32: u64, // f32 [MAX_LOGITS_BATCH, VOCAB_UNPADDED]
+    out_tok: u64, // u32 [MAX_LOGITS_BATCH]
+    out_val: u64, // f32 [MAX_LOGITS_BATCH]
+    cand_ids: u64, // u32 [MAX_LOGITS_BATCH, CAND_CAP]
+    cand_vals: u64, // f32 [MAX_LOGITS_BATCH, CAND_CAP]
+    cand_cnt: u64, // u32 [MAX_LOGITS_BATCH]
     total_size: u64,
 
     fn compute() ScratchLayout {
@@ -490,7 +506,8 @@ const ScratchLayout = struct {
         l.mlp_x_bf16 = alloc(&off, B * DIM * 2);
         l.top8_idx = alloc(&off, B * TOP_K * 4);
         l.top8_w = alloc(&off, B * TOP_K * 4);
-        l.moe_tiles = alloc(&off, B * TOP_K * 32);
+        l.moe_tiles = alloc(&off, NUM_EXPERTS * 16);
+        l.moe_sorted_sk = alloc(&off, B * TOP_K * 4);
         l.moe_tile_cnt = alloc(&off, 16);
         l.moe_mid = alloc(&off, B * TOP_K * INTERMEDIATE * 2);
         l.moe_down_tmp = alloc(&off, B * TOP_K * DIM * 2);
@@ -501,6 +518,9 @@ const ScratchLayout = struct {
         l.logits_f32 = alloc(&off, BL * VOCAB_UNPADDED * 4);
         l.out_tok = alloc(&off, BL * 4);
         l.out_val = alloc(&off, BL * 4);
+        l.cand_ids = alloc(&off, BL * CAND_CAP * 4);
+        l.cand_vals = alloc(&off, BL * CAND_CAP * 4);
+        l.cand_cnt = alloc(&off, BL * 4);
         l.total_size = off;
         return l;
     }
@@ -1172,8 +1192,10 @@ pub const Inkling2Model = struct {
             const l = visit_layer_map[v];
             const max_kv: u32 = if (layers[l].is_full) max_full_ctx else SLIDING_RING;
             const one_kv_bytes: u64 = (@as(u64, NUM_KV_HEADS) * max_kv * HEAD_DIM * 2 + 255) & ~@as(u64, 255);
+            const k_off = kv_off;
             const k_addr = kv_slab.addr + kv_off;
             kv_off += one_kv_bytes;
+            const v_off = kv_off;
             const v_addr = kv_slab.addr + kv_off;
             kv_off += one_kv_bytes;
 
@@ -1206,6 +1228,9 @@ pub const Inkling2Model = struct {
             caches[v] = .{
                 .k_addr = k_addr,
                 .v_addr = v_addr,
+                .k_off = k_off,
+                .v_off = v_off,
+                .is_full = layers[l].is_full,
                 .max_kv = max_kv,
                 .kv_stride = max_kv * HEAD_DIM,
                 .conv_k = ck,
@@ -1307,6 +1332,245 @@ pub const Inkling2Model = struct {
             return .{ .nvfp4 = p.nvfp4, .mxfp8 = p.mxfp8 };
         }
         return .{ .nvfp4 = 100.0, .mxfp8 = 100.0 };
+    }
+
+    pub const MtpStateRef = struct {
+        ctx_kv_slab: vk_ctx.GpuBuf,
+        scratch_buf: vk_ctx.GpuBuf,
+        f_rnn_off: u64,
+        f_rnn_bytes: u64,
+        ctx_total: *u32,
+    };
+
+    /// Compact pinned-RAM checkpoint of recurrent convs (3.66 MiB) + 40 sliding-window KV visits + MTP state.
+    /// Full-attention KV (8 visits) is strictly append-only so live rollbacks copy ZERO full-attention KV!
+    pub const PrefixSnapshot = struct {
+        tokens: []u32,
+        pos: u32,
+        sliding_rows: u32,
+        mtp_ctx_total: u32,
+        has_mtp: bool,
+        state_buf: vk_ctx.GpuBuf,
+
+        pub fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx) void {
+            if (self.tokens.len > 0) std.crypto.secureZero(u32, self.tokens);
+            allocator.free(self.tokens);
+            ctx.freeBuf(self.state_buf);
+            self.tokens = &.{};
+            self.pos = 0;
+        }
+    };
+
+    /// Compact pinned-RAM archive of ONLY the 8 Full-Attention KV visits for 0..max_pos (32 KiB/token).
+    /// Paired with PrefixSnapshot(s) so switching sessions or surviving interleaved requests restores in ~20-35 ms!
+    pub const KvBackup = struct {
+        max_pos: u32,
+        buf: vk_ctx.GpuBuf,
+
+        pub fn deinit(self: *KvBackup, ctx: *const vk_ctx.VkCtx) void {
+            ctx.freeBuf(self.buf);
+            self.max_pos = 0;
+        }
+    };
+
+    pub fn capturePrefixSnapshot(
+        self: *const Inkling2Model,
+        allocator: std.mem.Allocator,
+        tokens: []const u32,
+        mtp_opt: ?MtpStateRef,
+    ) !PrefixSnapshot {
+        const align256 = struct {
+            fn f(v: u64) u64 {
+                return (v + 255) & ~@as(u64, 255);
+            }
+        }.f;
+        const pos = self.pos;
+        const sliding_rows: u32 = @min(pos, SLIDING_RING);
+        const row_bytes: u64 = HEAD_DIM * 2;
+        const per_head_bytes: u64 = @as(u64, sliding_rows) * row_bytes;
+        const full_slide_one: u64 = @as(u64, NUM_KV_HEADS) * SLIDING_RING * row_bytes;
+
+        var total: u64 = align256(self.conv_slab.size);
+        for (self.caches) |vc| {
+            if (vc.is_full) continue;
+            if (sliding_rows == SLIDING_RING) {
+                total += 2 * align256(full_slide_one);
+            } else if (sliding_rows > 0) {
+                total += 2 * NUM_KV_HEADS * per_head_bytes;
+                total = align256(total);
+            }
+        }
+        if (mtp_opt) |ms| {
+            total += align256(ms.ctx_kv_slab.size);
+            total += align256(ms.f_rnn_bytes);
+        }
+
+        const toks_copy = try allocator.dupe(u32, tokens);
+        errdefer allocator.free(toks_copy);
+        const state_buf = try self.ctx.allocBuf(total);
+        errdefer self.ctx.freeBuf(state_buf);
+
+        var b = self.ctx.batch();
+        try b.begin();
+        var off: u64 = 0;
+        b.copyBuf(self.conv_slab, 0, state_buf, off, self.conv_slab.size);
+        off += align256(self.conv_slab.size);
+
+        for (self.caches) |vc| {
+            if (vc.is_full) continue;
+            if (sliding_rows == SLIDING_RING) {
+                b.copyBuf(self.kv_slab, vc.k_off, state_buf, off, full_slide_one);
+                off += align256(full_slide_one);
+                b.copyBuf(self.kv_slab, vc.v_off, state_buf, off, full_slide_one);
+                off += align256(full_slide_one);
+            } else if (sliding_rows > 0) {
+                const head_stride: u64 = @as(u64, vc.max_kv) * row_bytes;
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(self.kv_slab, vc.k_off + @as(u64, h) * head_stride, state_buf, off, per_head_bytes);
+                    off += per_head_bytes;
+                }
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(self.kv_slab, vc.v_off + @as(u64, h) * head_stride, state_buf, off, per_head_bytes);
+                    off += per_head_bytes;
+                }
+                off = align256(off);
+            }
+        }
+        if (mtp_opt) |ms| {
+            b.copyBuf(ms.ctx_kv_slab, 0, state_buf, off, ms.ctx_kv_slab.size);
+            off += align256(ms.ctx_kv_slab.size);
+            b.copyBuf(ms.scratch_buf, ms.f_rnn_off, state_buf, off, ms.f_rnn_bytes);
+            off += align256(ms.f_rnn_bytes);
+        }
+        try b.submitAndWait();
+
+        return .{
+            .tokens = toks_copy,
+            .pos = pos,
+            .sliding_rows = sliding_rows,
+            .mtp_ctx_total = if (mtp_opt) |ms| ms.ctx_total.* else 0,
+            .has_mtp = mtp_opt != null,
+            .state_buf = state_buf,
+        };
+    }
+
+    pub fn restorePrefixSnapshot(
+        self: *Inkling2Model,
+        snap: *const PrefixSnapshot,
+        mtp_opt: ?MtpStateRef,
+        force_copy: bool,
+    ) !void {
+        // Monotonic fast path: live VRAM already holds exact conv + sliding + full + MTP state!
+        if (!force_copy and self.pos == snap.pos) {
+            if (mtp_opt) |ms| {
+                if (snap.has_mtp) ms.ctx_total.* = snap.mtp_ctx_total;
+            }
+            return;
+        }
+        const align256 = struct {
+            fn f(v: u64) u64 {
+                return (v + 255) & ~@as(u64, 255);
+            }
+        }.f;
+        const row_bytes: u64 = HEAD_DIM * 2;
+        const per_head_bytes: u64 = @as(u64, snap.sliding_rows) * row_bytes;
+        const full_slide_one: u64 = @as(u64, NUM_KV_HEADS) * SLIDING_RING * row_bytes;
+
+        var b = self.ctx.batch();
+        try b.begin();
+        var off: u64 = 0;
+        b.copyBuf(snap.state_buf, off, self.conv_slab, 0, self.conv_slab.size);
+        off += align256(self.conv_slab.size);
+
+        for (self.caches) |vc| {
+            if (vc.is_full) continue;
+            if (snap.sliding_rows == SLIDING_RING) {
+                b.copyBuf(snap.state_buf, off, self.kv_slab, vc.k_off, full_slide_one);
+                off += align256(full_slide_one);
+                b.copyBuf(snap.state_buf, off, self.kv_slab, vc.v_off, full_slide_one);
+                off += align256(full_slide_one);
+            } else if (snap.sliding_rows > 0) {
+                const head_stride: u64 = @as(u64, vc.max_kv) * row_bytes;
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(snap.state_buf, off, self.kv_slab, vc.k_off + @as(u64, h) * head_stride, per_head_bytes);
+                    off += per_head_bytes;
+                }
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(snap.state_buf, off, self.kv_slab, vc.v_off + @as(u64, h) * head_stride, per_head_bytes);
+                    off += per_head_bytes;
+                }
+                off = align256(off);
+            }
+        }
+        if (mtp_opt) |ms| {
+            if (snap.has_mtp) {
+                b.copyBuf(snap.state_buf, off, ms.ctx_kv_slab, 0, ms.ctx_kv_slab.size);
+                off += align256(ms.ctx_kv_slab.size);
+                b.copyBuf(snap.state_buf, off, ms.scratch_buf, ms.f_rnn_off, ms.f_rnn_bytes);
+                off += align256(ms.f_rnn_bytes);
+                ms.ctx_total.* = snap.mtp_ctx_total;
+            }
+        }
+        try b.submitAndWait();
+        self.pos = snap.pos;
+    }
+
+    pub fn captureKvBackup(self: *const Inkling2Model, max_pos: u32) !KvBackup {
+        const rows: u32 = @min(max_pos, self.max_full_ctx);
+        const row_bytes: u64 = HEAD_DIM * 2;
+        const per_head_bytes: u64 = @as(u64, rows) * row_bytes;
+        var full_visits: u64 = 0;
+        for (self.caches) |vc| {
+            if (vc.is_full) full_visits += 1;
+        }
+        const total: u64 = @max(full_visits * 2 * NUM_KV_HEADS * per_head_bytes, 256);
+        const buf = try self.ctx.allocBuf(total);
+        errdefer self.ctx.freeBuf(buf);
+
+        if (rows > 0) {
+            var b = self.ctx.batch();
+            try b.begin();
+            var off: u64 = 0;
+            for (self.caches) |vc| {
+                if (!vc.is_full) continue;
+                const head_stride: u64 = @as(u64, vc.max_kv) * row_bytes;
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(self.kv_slab, vc.k_off + @as(u64, h) * head_stride, buf, off, per_head_bytes);
+                    off += per_head_bytes;
+                }
+                for (0..NUM_KV_HEADS) |h| {
+                    b.copyBuf(self.kv_slab, vc.v_off + @as(u64, h) * head_stride, buf, off, per_head_bytes);
+                    off += per_head_bytes;
+                }
+            }
+            try b.submitAndWait();
+        }
+        return .{ .max_pos = rows, .buf = buf };
+    }
+
+    pub fn restoreKvBackup(self: *Inkling2Model, backup: *const KvBackup, restore_pos: u32) !void {
+        const rows: u32 = @min(restore_pos, backup.max_pos);
+        if (rows == 0) return;
+        const row_bytes: u64 = HEAD_DIM * 2;
+        const copy_head_bytes: u64 = @as(u64, rows) * row_bytes;
+        const src_head_stride: u64 = @as(u64, backup.max_pos) * row_bytes;
+
+        var b = self.ctx.batch();
+        try b.begin();
+        var off: u64 = 0;
+        for (self.caches) |vc| {
+            if (!vc.is_full) continue;
+            const dst_head_stride: u64 = @as(u64, vc.max_kv) * row_bytes;
+            for (0..NUM_KV_HEADS) |h| {
+                b.copyBuf(backup.buf, off, self.kv_slab, vc.k_off + @as(u64, h) * dst_head_stride, copy_head_bytes);
+                off += src_head_stride;
+            }
+            for (0..NUM_KV_HEADS) |h| {
+                b.copyBuf(backup.buf, off, self.kv_slab, vc.v_off + @as(u64, h) * dst_head_stride, copy_head_bytes);
+                off += src_head_stride;
+            }
+        }
+        try b.submitAndWait();
     }
 
     pub fn resetCache(self: *Inkling2Model) void {
@@ -1801,10 +2065,11 @@ pub const Inkling2Model = struct {
 
         const moe_mode: u32 = if (lw.is_mxfp8) 1 else 0;
         if (S > 1) {
-            // Expert-coalesced batched NVFP4 + MXFP8 MoE: groups duplicate experts across S tokens -> loads each expert ONCE!
+            // CSR expert-persistent batched NVFP4 + MXFP8 MoE: loads each active expert's weights ONCE into L1/L2!
             const grp_pc = MoeGroupPush{
                 .idx_addr = self.sAddr(self.sl.top8_idx),
                 .tiles_addr = self.sAddr(self.sl.moe_tiles),
+                .sorted_sk_addr = self.sAddr(self.sl.moe_sorted_sk),
                 .count_addr = self.sAddr(self.sl.moe_tile_cnt),
                 .total_slots = S * TOP_K,
                 .num_experts = NUM_EXPERTS,
@@ -1812,12 +2077,14 @@ pub const Inkling2Model = struct {
             b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
             b.barrier();
 
+            const max_active: u32 = @min(S * TOP_K, NUM_EXPERTS);
             const gu_b = MoeBatchedPush{
                 .x_addr = self.sAddr(self.sl.mlp_x_bf16),
                 .w_addr = lw.gate_up_w,
                 .s_addr = lw.gate_up_s,
                 .gs_addr = lw.gate_up_gs,
                 .tiles_addr = self.sAddr(self.sl.moe_tiles),
+                .sorted_sk_addr = self.sAddr(self.sl.moe_sorted_sk),
                 .count_addr = self.sAddr(self.sl.moe_tile_cnt),
                 .out_addr = self.sAddr(self.sl.moe_mid),
                 .dim_out = INTERMEDIATE,
@@ -1825,9 +2092,8 @@ pub const Inkling2Model = struct {
                 .cache_slot_addr = c_slots,
                 .mode = moe_mode,
             };
-            const max_tiles: u32 = @min(S * TOP_K, NUM_EXPERTS + (S * TOP_K) / 8);
             const gu_gx: u32 = if (lw.is_mxfp8) (INTERMEDIATE + 7) / 8 else (2 * INTERMEDIATE + 31) / 32;
-            b.dispatch(self.pipes.moe_gate_up_batched, &gu_b, gu_gx, max_tiles, 1);
+            b.dispatch(self.pipes.moe_gate_up_batched, &gu_b, gu_gx, max_active, 1);
             b.barrier();
 
             const dn_b = MoeBatchedPush{
@@ -1836,6 +2102,7 @@ pub const Inkling2Model = struct {
                 .s_addr = lw.down_s,
                 .gs_addr = lw.down_gs,
                 .tiles_addr = self.sAddr(self.sl.moe_tiles),
+                .sorted_sk_addr = self.sAddr(self.sl.moe_sorted_sk),
                 .count_addr = self.sAddr(self.sl.moe_tile_cnt),
                 .out_addr = self.sAddr(self.sl.moe_down_tmp),
                 .dim_out = DIM,
@@ -1844,7 +2111,7 @@ pub const Inkling2Model = struct {
                 .mode = moe_mode,
             };
             const dn_gx: u32 = if (lw.is_mxfp8) (DIM + 7) / 8 else (DIM + 31) / 32;
-            b.dispatch(self.pipes.moe_down_batched, &dn_b, dn_gx, max_tiles, 1);
+            b.dispatch(self.pipes.moe_down_batched, &dn_b, dn_gx, max_active, 1);
             b.barrier();
         } else {
             const gu_pc = MoeGateUpPush{
@@ -1927,6 +2194,20 @@ pub const Inkling2Model = struct {
         write_logits_f32: bool,
         capture_taps: bool,
         save_conv_hist: bool,
+    ) !BatchResult {
+        return self.stepBatchEx(tokens, compute_logits, write_logits_f32, capture_taps, save_conv_hist, 0.0);
+    }
+
+    /// Extended stepBatch supporting GPU-side top-K candidate compaction (`cand_window > 0.0`)
+    /// so non-penalty sampling transfers ~8 KiB of candidates instead of 3-6 MiB of F32 logits!
+    pub fn stepBatchEx(
+        self: *Inkling2Model,
+        tokens: []const u32,
+        compute_logits: bool,
+        write_logits_f32: bool,
+        capture_taps: bool,
+        save_conv_hist: bool,
+        cand_window: f32,
     ) !BatchResult {
         std.debug.assert(tokens.len >= 1 and tokens.len <= MAX_BATCH);
         if (compute_logits or save_conv_hist) std.debug.assert(tokens.len <= MAX_LOGITS_BATCH);
@@ -2071,19 +2352,30 @@ pub const Inkling2Model = struct {
                 b.dispatch(qmm_lm_pipe, &lm_pc, (VOCAB_UNPADDED + 3) / 4, qmm_gy, 1);
                 b.barrier();
 
+                const use_cands = (cand_window > 0.0);
                 const arg_pc = ArgmaxSoftcapPush{
                     .logits_bf16 = self.sAddr(self.sl.logits_bf16),
                     .logits_f32 = if (write_logits_f32) self.sAddr(self.sl.logits_f32) else 0,
                     .out_tok_addr = self.sAddr(self.sl.out_tok),
                     .out_val_addr = self.sAddr(self.sl.out_val),
+                    .cand_ids_addr = if (use_cands) self.sAddr(self.sl.cand_ids) else 0,
+                    .cand_vals_addr = if (use_cands) self.sAddr(self.sl.cand_vals) else 0,
+                    .cand_cnt_addr = if (use_cands) self.sAddr(self.sl.cand_cnt) else 0,
                     .vocab_size = VOCAB_UNPADDED,
                     .softcap = 30.0,
+                    .cand_window = cand_window,
+                    .cand_cap = CAND_CAP,
                 };
                 b.dispatch(self.pipes.argmax_softcap, &arg_pc, S, 1, 1);
                 if (self.vram_scratch != null) {
                     b.barrierComputeToTransfer();
                     b.copyBuf(sbuf, self.sl.out_tok, self.scratch, self.sl.out_tok, @as(u64, S) * 4);
                     b.copyBuf(sbuf, self.sl.out_val, self.scratch, self.sl.out_val, @as(u64, S) * 4);
+                    if (use_cands) {
+                        b.copyBuf(sbuf, self.sl.cand_ids, self.scratch, self.sl.cand_ids, @as(u64, S) * CAND_CAP * 4);
+                        b.copyBuf(sbuf, self.sl.cand_vals, self.scratch, self.sl.cand_vals, @as(u64, S) * CAND_CAP * 4);
+                        b.copyBuf(sbuf, self.sl.cand_cnt, self.scratch, self.sl.cand_cnt, @as(u64, S) * 4);
+                    }
                     if (write_logits_f32) {
                         b.copyBuf(sbuf, self.sl.logits_f32, self.scratch, self.sl.logits_f32, @as(u64, S) * @as(u64, VOCAB_UNPADDED) * 4);
                     }
@@ -2132,6 +2424,25 @@ pub const Inkling2Model = struct {
         const ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.logits_f32))));
         const base = row * VOCAB_UNPADDED;
         return ptr[base .. base + VOCAB_UNPADDED];
+    }
+
+    pub fn candCount(self: *const Inkling2Model, row: usize) u32 {
+        const ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_cnt))));
+        return ptr[row];
+    }
+
+    pub fn candIdsRow(self: *const Inkling2Model, row: usize) []const u32 {
+        const cnt: usize = @min(self.candCount(row), CAND_CAP);
+        const ptr: [*]const u32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_ids))));
+        const base = row * CAND_CAP;
+        return ptr[base .. base + cnt];
+    }
+
+    pub fn candValsRow(self: *const Inkling2Model, row: usize) []const f32 {
+        const cnt: usize = @min(self.candCount(row), CAND_CAP);
+        const ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.cand_vals))));
+        const base = row * CAND_CAP;
+        return ptr[base .. base + cnt];
     }
 
     pub fn vramAllocatedBytes(self: *const Inkling2Model) u64 {

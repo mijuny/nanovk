@@ -1,21 +1,29 @@
 #version 460
 #include "common_bda.glsl"
 
-// Pure-BDA Final Logit Softcap (tanh(x / 30.0) * 30.0) + Greedy Argmax (supports S = 1..8 via gl_WorkGroupID.x!)
+// Pure-BDA Final Logit Softcap (tanh(x / 30.0) * 30.0) + Greedy Argmax + Optional Top-K Candidate Compaction (S = 1..8)!
+// When cand_window > 0 and cand_ids_addr != 0, compacts all tokens with capped >= (max_v - cand_window)
+// into cand_ids[s, 0..cand_cap-1] and cand_vals[s, 0..cand_cap-1], eliminating 3-6 MiB PCIe logit reads!
 // Dispatch: (S, 1, 1) with local_size_x = 256
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Params {
-    uint64_t logits_bf16;   // bf16 [S, vocab]
-    uint64_t logits_f32;    // optional f32 [S, vocab] softcapped output (0 to skip writing)
-    uint64_t out_tok_addr;  // u32 [S]
-    uint64_t out_val_addr;  // f32 [S]
-    uint vocab_size;        // 200058 (unpadded_vocab_size)
-    float softcap;          // 30.0
+    uint64_t logits_bf16;    // bf16 [S, vocab]
+    uint64_t logits_f32;     // optional f32 [S, vocab] softcapped output (0 to skip writing)
+    uint64_t out_tok_addr;   // u32 [S]
+    uint64_t out_val_addr;   // f32 [S]
+    uint64_t cand_ids_addr;  // optional u32 [S, cand_cap]
+    uint64_t cand_vals_addr; // optional f32 [S, cand_cap]
+    uint64_t cand_cnt_addr;  // optional u32 [S]
+    uint vocab_size;         // 200058 (unpadded_vocab_size)
+    float softcap;           // 30.0
+    float cand_window;       // <= 0 disables candidate compaction
+    uint cand_cap;           // 256
 } p;
 
 shared float s_vals[256];
 shared uint s_idxs[256];
+shared uint s_cand_cnt;
 
 void main() {
     uint s = gl_WorkGroupID.x;
@@ -43,6 +51,7 @@ void main() {
 
     s_vals[tid] = best_v;
     s_idxs[tid] = best_i;
+    if (tid == 0u) s_cand_cnt = 0u;
     barrier();
 
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -61,6 +70,37 @@ void main() {
         UintBufWO(p.out_tok_addr).v[s] = s_idxs[0];
         if (p.out_val_addr != 0ul) {
             F32BufWO(p.out_val_addr).v[s] = s_vals[0];
+        }
+    }
+
+    if (p.cand_window > 0.0 && p.cand_ids_addr != 0ul) {
+        uint best_tok = s_idxs[0];
+        float best_val = s_vals[0];
+        float thresh = best_val - p.cand_window;
+        uint c_base = s * p.cand_cap;
+        UintBufWO cid = UintBufWO(p.cand_ids_addr);
+        F32BufWO cval = F32BufWO(p.cand_vals_addr);
+        if (tid == 0u) {
+            s_cand_cnt = 1u;
+            cid.v[c_base + 0u] = best_tok;
+            cval.v[c_base + 0u] = best_val;
+        }
+        barrier();
+        for (uint i = tid; i < p.vocab_size; i += 256u) {
+            if (i == best_tok) continue;
+            float raw = bf16_to_f32(in_buf.v[base + i]);
+            float capped = do_cap ? (tanh(raw * inv_cap) * p.softcap) : raw;
+            if (capped >= thresh) {
+                uint slot = atomicAdd(s_cand_cnt, 1u);
+                if (slot < p.cand_cap) {
+                    cid.v[c_base + slot] = i;
+                    cval.v[c_base + slot] = capped;
+                }
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            UintBufWO(p.cand_cnt_addr).v[s] = s_cand_cnt;
         }
     }
 }
