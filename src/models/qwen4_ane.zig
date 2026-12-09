@@ -10,6 +10,7 @@ pub const INTER: usize = 512;
 pub const GDN_VAL_DIM: usize = 4096;
 pub const GDN_CONV_DIM: usize = 8192;
 pub const ATTN_QG_DIM: usize = 8192;
+pub const ATTN_Q_DIM: usize = 4096;
 
 fn bf16ToF16Slice(src_bf16: [*]const u16, dst_f16: [*]f16, count: usize) void {
     var i: usize = 0;
@@ -97,12 +98,15 @@ pub const AneSharedExpertBank = struct {
     gdn_z: [NUM_LAYERS]?[2]ane_ctx.AneProg,
     gdn_out: [NUM_LAYERS]?[2]ane_ctx.AneProg,
     gdn_qkv: [NUM_LAYERS]?ane_ctx.AneProg, // die 1 (accel1) asymmetric boost!
-    attn_q: [NUM_LAYERS]?[2]ane_ctx.AneProg, // dual-die 50/50 split (accel0 + accel1)!
+    attn_q: [NUM_LAYERS]?[2]ane_ctx.AneProg, // legacy dual-die 50/50 split on interleaved q_proj (accel0 + accel1)
+    attn_q_only: [NUM_LAYERS]?ane_ctx.AneProg, // column-split Q-only [256, 2048] x [4096, 2048]^T on fast accel1 (10 handles)
+    attn_gate: [NUM_LAYERS]?ane_ctx.AneProg, // column-split attn_output_gate [256, 2048] x [4096, 2048]^T on fast accel1 (10 handles)
     loaded_layers: usize,
     has_gdn_z: bool,
     has_gdn_out: bool,
     has_gdn_qkv: bool,
     has_attn_q: bool,
+    has_attn_split: bool,
 
     fn probeSingleDieBank(
         allocator: std.mem.Allocator,
@@ -197,11 +201,14 @@ pub const AneSharedExpertBank = struct {
         bank.has_gdn_out = false;
         bank.has_gdn_qkv = false;
         bank.has_attn_q = false;
+        bank.has_attn_split = false;
         for (0..NUM_LAYERS) |l| {
             bank.gdn_z[l] = null;
             bank.gdn_out[l] = null;
             bank.gdn_qkv[l] = null;
             bank.attn_q[l] = null;
+            bank.attn_q_only[l] = null;
+            bank.attn_gate[l] = null;
         }
 
         errdefer {
@@ -215,6 +222,8 @@ pub const AneSharedExpertBank = struct {
             deinitOptionalBank(&bank.gdn_out);
             deinitSingleBank(&bank.gdn_qkv);
             deinitOptionalBank(&bank.attn_q);
+            deinitSingleBank(&bank.attn_q_only);
+            deinitSingleBank(&bank.attn_gate);
         }
 
         var path_buf: [512]u8 = undefined;
@@ -246,7 +255,19 @@ pub const AneSharedExpertBank = struct {
                 bank.has_gdn_qkv = probeSingleDieBank(allocator, lib, parent, "gdn_qkv_prefill_s128", "gdn_qkv", false, 30, 1, &bank.gdn_qkv);
             }
             if (!no_extra and std.c.getenv("NANOVK_ANE_NO_ATTNQ") == null) {
-                bank.has_attn_q = probeBank(allocator, lib, parent, "attn_q_prefill_s128", "attn_q", true, 10, &bank.attn_q);
+                if (std.c.getenv("NANOVK_ANE_NO_SPLIT") == null) {
+                    const has_qo = probeSingleDieBank(allocator, lib, parent, "attn_q_only_prefill_s256", "attn_q_only", true, 10, 1, &bank.attn_q_only);
+                    const has_ag = if (has_qo) probeSingleDieBank(allocator, lib, parent, "attn_gate_prefill_s256", "attn_gate", true, 10, 1, &bank.attn_gate) else false;
+                    if (has_qo and has_ag) {
+                        bank.has_attn_split = true;
+                    } else {
+                        deinitSingleBank(&bank.attn_q_only);
+                        deinitSingleBank(&bank.attn_gate);
+                    }
+                }
+                if (!bank.has_attn_split) {
+                    bank.has_attn_q = probeBank(allocator, lib, parent, "attn_q_prefill_s128", "attn_q", true, 10, &bank.attn_q);
+                }
             }
         }
         return bank;
@@ -263,6 +284,8 @@ pub const AneSharedExpertBank = struct {
         deinitOptionalBank(&self.gdn_out);
         deinitSingleBank(&self.gdn_qkv);
         deinitOptionalBank(&self.attn_q);
+        deinitSingleBank(&self.attn_q_only);
+        deinitSingleBank(&self.attn_gate);
     }
 
     fn runLinearDie(
@@ -553,6 +576,36 @@ pub const AneSharedExpertBank = struct {
                 std.atomic.spinLoopHint();
             }
             if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneAttnQFailed;
+        }
+
+        /// Runs 256 tokens of column-split Q-only ([256, 2048] x [4096, 2048]^T) on fast accel1 (~0.79 ms!).
+        pub fn runAttnQOnly256A1(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
+            const aq = &(self.bank.attn_q_only[layer] orelse return error.AneAttnQMissing);
+            var err1 = std.atomic.Value(u32).init(0);
+            runLinearDie(aq, x_bf16, y_bf16, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &err1);
+            if (err1.load(.acquire) != 0) return error.AneAttnQFailed;
+        }
+
+        /// Runs all 512 tokens of column-split Q-only back-to-back on fast accel1 (2x256, ~1.59 ms).
+        pub fn runAttnQOnly512A1(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
+            const aq = &(self.bank.attn_q_only[layer] orelse return error.AneAttnQMissing);
+            var err1 = std.atomic.Value(u32).init(0);
+            runLinearDie(aq, x_bf16, y_bf16, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &err1);
+            if (err1.load(.acquire) == 0) {
+                runLinearDie(aq, x_bf16 + DIE_TOKENS * DIM, y_bf16 + DIE_TOKENS * ATTN_Q_DIM, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &err1);
+            }
+            if (err1.load(.acquire) != 0) return error.AneAttnQFailed;
+        }
+
+        /// Runs all 512 tokens of column-split attn_output_gate back-to-back on fast accel1 (2x256, ~1.59 ms).
+        pub fn runAttnGate512A1(self: *Session, layer: usize, x_bf16: [*]const u16, y_bf16: [*]u16) !void {
+            const ag = &(self.bank.attn_gate[layer] orelse return error.AneAttnQMissing);
+            var err1 = std.atomic.Value(u32).init(0);
+            runLinearDie(ag, x_bf16, y_bf16, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &err1);
+            if (err1.load(.acquire) == 0) {
+                runLinearDie(ag, x_bf16 + DIE_TOKENS * DIM, y_bf16 + DIE_TOKENS * ATTN_Q_DIM, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &err1);
+            }
+            if (err1.load(.acquire) != 0) return error.AneAttnQFailed;
         }
     };
 };

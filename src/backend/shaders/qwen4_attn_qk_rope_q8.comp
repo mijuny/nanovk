@@ -96,15 +96,18 @@ void main() {
     if (wg < 16u) {
         if (p.q_out_addr == 0ul) return;
         uint h = wg;
-        float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[s * 8192u + h * 512u + tid]);
+        uint q_idx = (p.k_in_addr == 0ul) ? (s * 4096u + h * 256u + tid) : (s * 8192u + h * 512u + tid);
+        float v = bf16_to_f32(U16BufRO(p.qg_in_addr).v[q_idx]);
         float rot = norm_partial_rope(v, p.q_norm_addr, my_pos, tid);
         U16BufWO(p.q_out_addr).v[s * 4096u + h * 256u + tid] = f32_to_bf16(rot);
     } else if (wg < 18u) {
+        if (p.k_in_addr == 0ul) return;
         uint h = wg - 16u;
         float v = bf16_to_f32(U16BufRO(p.k_in_addr).v[s * 512u + h * 256u + tid]);
         float rot = norm_partial_rope(v, p.k_norm_addr, my_pos, tid);
         write_q8_vec(rot, p.k_cache_addr + kv_off, p.k_scale_addr + kv_off, h, my_pos, tid);
     } else {
+        if (p.k_in_addr == 0ul) return;
         uint h = wg - 18u;
         float v = bf16_to_f32(U16BufRO(p.v_in_addr).v[s * 512u + h * 256u + tid]);
         write_q8_vec(v, p.v_cache_addr + kv_off, p.v_scale_addr + kv_off, h, my_pos, tid);

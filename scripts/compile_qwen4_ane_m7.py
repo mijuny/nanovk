@@ -59,6 +59,28 @@ BANKS = [
         "K": 2048,
         "N": 8192,
     },
+    {
+        "label": "FullAttn Q-only (column-split)",
+        "out_dir": os.path.join(WORK_ROOT, "attn_q_only_prefill_s256"),
+        "layers": [l for l in range(40) if (l + 1) % 4 == 0],
+        "key_fmt": "language_model.model.layers.{l}.self_attn.q_proj",
+        "name_fmt": "L{l:02d}_attn_q_only",
+        "S": 256,
+        "K": 2048,
+        "N": 4096,
+        "q_split": 0,  # [16, 2, 256, 2048][:, 0, :, :] -> [4096, 2048]
+    },
+    {
+        "label": "FullAttn attn_output_gate (column-split)",
+        "out_dir": os.path.join(WORK_ROOT, "attn_gate_prefill_s256"),
+        "layers": [l for l in range(40) if (l + 1) % 4 == 0],
+        "key_fmt": "language_model.model.layers.{l}.self_attn.q_proj",
+        "name_fmt": "L{l:02d}_attn_gate",
+        "S": 256,
+        "K": 2048,
+        "N": 4096,
+        "q_split": 1,  # [16, 2, 256, 2048][:, 1, :, :] -> [4096, 2048]
+    },
 ]
 
 
@@ -173,6 +195,9 @@ def compile_bank(idx: dict, bank: dict):
         jobs = []
         for l, base in zip(todo_layers, todo_bases):
             w = dequant_affine8_g64(raw[f"{base}.weight"], raw[f"{base}.scales"], raw[f"{base}.biases"])
+            if "q_split" in bank:
+                # q_proj is [8192, 2048] = [16 heads, 2 (Q=0, gate=1), 256, 2048]
+                w = np.ascontiguousarray(w.reshape(16, 2, 256, K)[:, bank["q_split"], :, :].reshape(N, K))
             assert w.shape == (N, K), f"Unexpected shape {w.shape} for {base}, expected {(N, K)}"
             name = bank["name_fmt"].format(l=l)
             jobs.append((out_dir, name, mil_src, np.ascontiguousarray(w).tobytes()))

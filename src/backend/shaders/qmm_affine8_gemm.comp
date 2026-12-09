@@ -23,7 +23,7 @@ layout(push_constant) uniform Params {
     uint K;
     uint group_size;      // 64 or 128
     uint S;
-    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject
+    uint out_mode;        // 0=bf16, 1=f32, 2=bf16(silu(v*0.25)), 3=f32(2*sig(v*0.25)), 4=fuse hc_inject, 5=bf16 Q-only from [16,2,256,K], 6=bf16 gate-only
 } p;
 
 shared float16_t sW[64 * 32]; // [M=64, K=32] row-major (4 KB)
@@ -37,7 +37,7 @@ void store_val(uint s_idx, uint m_idx, float val) {
         F32BufWO(p.extra_addr).v[gl_WorkGroupID.z * (p.S * p.M) + out_idx] = val;
         return;
     }
-    if (p.out_mode == 0u) {
+    if (p.out_mode == 0u || p.out_mode == 5u || p.out_mode == 6u) {
         U16BufWO(p.y_addr).v[out_idx] = f32_to_bf16(val);
     } else if (p.out_mode == 1u) {
         F32BufWO(p.y_addr).v[out_idx] = val;
@@ -91,8 +91,11 @@ void main() {
 
     uint gm_row = m0 + row_l;
     bool valid_m = (gm_row < p.M);
-    uint w_row_base = gm_row * w_v4_per_row;
-    uint g_row_base = gm_row * groups_per_row;
+    uint w_row = (p.out_mode == 5u) ? (((gm_row & ~255u) << 1u) | (gm_row & 255u))
+               : (p.out_mode == 6u) ? (((gm_row & ~255u) << 1u) | (gm_row & 255u) | 256u)
+               : gm_row;
+    uint w_row_base = w_row * w_v4_per_row;
+    uint g_row_base = w_row * groups_per_row;
     uint sw_base = row_l * 32u + k_off;
 
     uint sg_m = (sg >> 1u) * 32u;

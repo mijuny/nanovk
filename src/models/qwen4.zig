@@ -5488,6 +5488,87 @@ pub const Qwen4Model = struct {
                         try b.submitAndWait();
                     }
                     gpu_attn_ns += nowNs() - ta0;
+                } else if (bank.has_attn_split and lw.is_full_attn) {
+                    // Column-split FullAttention Q ([4096, 2048]) + attn_output_gate ([4096, 2048]):
+                    //   - Reuse pl.attn_qg (8 MiB = [512, 8192]) as two packed [512, 4096] halves:
+                    //       q_raw  = base + pl.attn_qg                  (bytes 0..4 MiB)
+                    //       gate   = base + pl.attn_qg + 512*4096*2     (bytes 4..8 MiB)
+                    //   - Pre-FlashAttn: GPU runs K+V+KV-RoPE (+ optional Q[0..255] via out_mode=5) || ANE runs Q!
+                    //   - During FlashAttn: GPU runs Q-RoPE + un-gated FlashAttn(qg_addr=0) || ANE runs gate[0..511]!
+                    //   - Post-FlashAttn: GPU applies attn_out *= sigmoid(gate) + o_proj + mlp_hc!
+                    const ac = self.attn_caches[lw.attn_idx];
+                    const q_raw_addr = base + pl.attn_qg;
+                    const gate_addr = base + pl.attn_qg + @as(u64, S) * ATTN_Q_DIM * 2;
+                    const q_raw_host = attn_qg_host;
+                    const gate_host = attn_qg_host + @as(usize, S) * ATTN_Q_DIM;
+
+                    const q_a1_100 = if (std.c.getenv("NANOVK_ANE_SPLIT_Q")) |v| std.mem.eql(u8, std.mem.span(v), "a1_100") else false;
+
+                    const ta0 = nowNs();
+                    try b.begin();
+                    if (l > 0) {
+                        const dn1 = MoeDownCombinePush{ .mid_addr = base + pl.moe_down_tmp, .w_addr = base + pl.sh_out, .s_addr = base + pl.sh_egate, .b_addr = base + pl.hc_inject, .idx_addr = base + pl.top8_w, .out_addr = base + pl.hyper, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 1 };
+                        b.dispatch(self.pipes.moe_down_combine, &dn1, DIM / 128, S, 1);
+                        b.barrier();
+                    }
+                    if (self.dflash_tap_addr != 0) {
+                        const tap_slot: ?u32 = switch (l) { 20 => 0, 24 => 1, 28 => 2, 32 => 3, 36 => 4, else => null };
+                        if (tap_slot) |slot| {
+                            const tap_pc = DflashTapPush{ .hyper_addr = base + pl.hyper, .tap_addr = self.dflash_tap_addr, .dim = DIM, .num_taps = 5, .tap_slot = slot };
+                            b.dispatch(self.pipes.dflash_tap, &tap_pc, DIM / 256, S, 1);
+                        }
+                    }
+                    self.recordHcMixOn(&b, lw.attn_hc, base, pl, base + pl.hyper, S);
+                    try b.submitAndWait();
+
+                    // Pre-FlashAttn (ASYNC): GPU runs K + V + KV-RoPE (+ Q[0..255] via out_mode=5) || accel1 runs Q[256..511]!
+                    try b.begin();
+                    if (!q_a1_100) {
+                        self.dispatchQmm8(&b, lw.q_proj, base + pl.mixed, q_raw_addr, ATTN_Q_DIM, DIM, 64, 256, 5);
+                    }
+                    self.dispatchQmm8(&b, lw.k_proj, base + pl.mixed, base + pl.attn_k, ATTN_KV_DIM, DIM, 64, S, 0);
+                    self.dispatchQmm8(&b, lw.v_proj, base + pl.mixed, base + pl.attn_v, ATTN_KV_DIM, DIM, 64, S, 0);
+                    b.barrier();
+                    // Write K/V cache (q_out_addr=0 skips Q!) while ANE is still computing Q!
+                    self.dispatchAttnQkRope(&b, ac, 0, base + pl.attn_k, base + pl.attn_v, lw.q_norm, lw.k_norm, 0, self.pos, S);
+                    try b.submitAsync();
+
+                    const tq0 = nowNs();
+                    if (q_a1_100) {
+                        try ane_sess.runAttnQOnly512A1(l, mixed_host, q_raw_host);
+                    } else {
+                        try ane_sess.runAttnQOnly256A1(l, mixed_host + 256 * DIM, q_raw_host + 256 * ATTN_Q_DIM);
+                    }
+                    ane_ns += nowNs() - tq0;
+                    try b.wait();
+
+                    // During FlashAttn (ASYNC): GPU runs packed Q-RoPE + un-gated FlashAttn || accel1 runs attn_output_gate[0..511] (2x256)!
+                    try b.begin();
+                    self.dispatchAttnQkRope(&b, ac, q_raw_addr, 0, 0, lw.q_norm, lw.k_norm, base + pl.attn_q, self.pos, S);
+                    b.barrier();
+                    self.dispatchAttnFlash(&b, ac, base + pl.attn_q, 0, base + pl.attn_out, self.pos, S);
+                    try b.submitAsync();
+
+                    const tg0 = nowNs();
+                    try ane_sess.runAttnGate512A1(l, mixed_host, gate_host);
+                    ane_ns += nowNs() - tg0;
+                    try b.wait();
+
+                    // Post-FlashAttn: attn_out *= sigmoid(gate) (~0.03 ms) + o_proj + mlp_hc
+                    try b.begin();
+                    const gm_pc = SiluMulPush{
+                        .gate_addr = gate_addr,
+                        .up_addr = base + pl.attn_out,
+                        .out_addr = base + pl.attn_out,
+                        .N = (S * ATTN_Q_DIM) | 0x80000000,
+                    };
+                    b.dispatch(self.pipes.silu_mul, &gm_pc, (S * ATTN_Q_DIM + 255) / 256, 1, 1);
+                    b.barrier();
+                    self.dispatchQmm8Extra(&b, lw.o_proj, base + pl.attn_out, base + pl.hyper, base + pl.hc_inject, DIM, ATTN_Q_DIM, 64, S, 4);
+                    b.barrier();
+                    self.recordHcMixOn(&b, lw.mlp_hc, base, pl, base + pl.hyper, S);
+                    try b.submitAndWait();
+                    gpu_attn_ns += nowNs() - ta0;
                 } else if (bank.has_attn_q and lw.is_full_attn) {
                     const ac = self.attn_caches[lw.attn_idx];
                     const ta0 = nowNs();

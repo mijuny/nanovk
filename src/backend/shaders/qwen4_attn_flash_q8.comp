@@ -43,8 +43,12 @@ shared float     s_alpha[16];        //     64 B
 
 void store_gated(uint gq, uint hq, uint d, float o_val) {
     if (gq >= p.S) return;
-    float g_val = bf16_to_f32(U16BufRO(p.qg_addr).v[gq * 8192u + hq * 512u + 256u + d]);
-    U16BufWO(p.out_addr).v[gq * 4096u + hq * 256u + d] = f32_to_bf16(o_val / (1.0 + exp(-g_val)));
+    float y = o_val;
+    if (p.qg_addr != 0ul) {
+        float g_val = bf16_to_f32(U16BufRO(p.qg_addr).v[gq * 8192u + hq * 512u + 256u + d]);
+        y = o_val / (1.0 + exp(-g_val));
+    }
+    U16BufWO(p.out_addr).v[gq * 4096u + hq * 256u + d] = f32_to_bf16(y);
 }
 
 void main() {
