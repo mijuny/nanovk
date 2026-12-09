@@ -5382,7 +5382,10 @@ pub const Qwen4Model = struct {
                     try b.submitAndWait();
 
                     if (bank.has_gdn_qkv) {
-                        // Submit A2 (ASYNC): GPU runs qkv[0..383] + a + b (~1.93 ms) || Dual-ANE runs gdn_z[0..511] + accel1 chains qkv[384..511] (~1.80 ms)!
+                        // Submit A2 (ASYNC): Balanced Dual-ANE (avoids 64 MB dual-die qkv DRAM contention):
+                        //   GPU runs qkv[0..383] + a + b (~1.85 ms) ||
+                        //   accel0 runs gdn_z[0..255] (~0.70 ms) ||
+                        //   accel1 runs gdn_z[256..511] + qkv[384..511] (~1.50 ms)!
                         try b.begin();
                         self.dispatchQmm8(&b, lw.in_proj_qkv, base + pl.mixed, base + pl.gdn_qkv, GDN_CONV_DIM, DIM, 64, 384, 0);
                         self.dispatchQmm8(&b, lw.in_proj_a, base + pl.mixed, base + pl.gdn_a, GDN_NV, DIM, 64, S, 0);
@@ -5502,8 +5505,6 @@ pub const Qwen4Model = struct {
                     const q_raw_host = attn_qg_host;
                     const gate_host = attn_qg_host + @as(usize, S) * ATTN_Q_DIM;
 
-                    const q_a1_100 = if (std.c.getenv("NANOVK_ANE_SPLIT_Q")) |v| std.mem.eql(u8, std.mem.span(v), "a1_100") else false;
-
                     const ta0 = nowNs();
                     try b.begin();
                     if (l > 0) {
@@ -5521,28 +5522,21 @@ pub const Qwen4Model = struct {
                     self.recordHcMixOn(&b, lw.attn_hc, base, pl, base + pl.hyper, S);
                     try b.submitAndWait();
 
-                    // Pre-FlashAttn (ASYNC): GPU runs K + V + KV-RoPE (+ Q[0..255] via out_mode=5) || accel1 runs Q[256..511]!
+                    // Pre-FlashAttn (ASYNC): GPU runs ONLY K + V + KV-RoPE (~0.75 ms) || Dual-ANE runs Q[0..255] on accel0 + Q[256..511] on accel1 (~0.70 ms)!
                     try b.begin();
-                    if (!q_a1_100) {
-                        self.dispatchQmm8(&b, lw.q_proj, base + pl.mixed, q_raw_addr, ATTN_Q_DIM, DIM, 64, 256, 5);
-                    }
                     self.dispatchQmm8(&b, lw.k_proj, base + pl.mixed, base + pl.attn_k, ATTN_KV_DIM, DIM, 64, S, 0);
                     self.dispatchQmm8(&b, lw.v_proj, base + pl.mixed, base + pl.attn_v, ATTN_KV_DIM, DIM, 64, S, 0);
                     b.barrier();
-                    // Write K/V cache (q_out_addr=0 skips Q!) while ANE is still computing Q!
+                    // Write K/V cache (q_out_addr=0 skips Q!) while Dual-ANE computes Q[0..511]!
                     self.dispatchAttnQkRope(&b, ac, 0, base + pl.attn_k, base + pl.attn_v, lw.q_norm, lw.k_norm, 0, self.pos, S);
                     try b.submitAsync();
 
                     const tq0 = nowNs();
-                    if (q_a1_100) {
-                        try ane_sess.runAttnQOnly512A1(l, mixed_host, q_raw_host);
-                    } else {
-                        try ane_sess.runAttnQOnly256A1(l, mixed_host + 256 * DIM, q_raw_host + 256 * ATTN_Q_DIM);
-                    }
+                    try ane_sess.runAttnQOnly512Dual(l, mixed_host, q_raw_host);
                     ane_ns += nowNs() - tq0;
                     try b.wait();
 
-                    // During FlashAttn (ASYNC): GPU runs packed Q-RoPE + un-gated FlashAttn || accel1 runs attn_output_gate[0..511] (2x256)!
+                    // During FlashAttn (ASYNC): GPU runs packed Q-RoPE + un-gated FlashAttn || Dual-ANE runs gate[0..255] on accel0 + gate[256..511] on accel1 (~0.70 ms)!
                     try b.begin();
                     self.dispatchAttnQkRope(&b, ac, q_raw_addr, 0, 0, lw.q_norm, lw.k_norm, base + pl.attn_q, self.pos, S);
                     b.barrier();
@@ -5550,7 +5544,7 @@ pub const Qwen4Model = struct {
                     try b.submitAsync();
 
                     const tg0 = nowNs();
-                    try ane_sess.runAttnGate512A1(l, mixed_host, gate_host);
+                    try ane_sess.runAttnGate512Dual(l, mixed_host, gate_host);
                     ane_ns += nowNs() - tg0;
                     try b.wait();
 
