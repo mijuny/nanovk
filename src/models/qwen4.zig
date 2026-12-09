@@ -58,6 +58,7 @@ const spv_rmsnorm_gated align(4) = @embedFile("spv_qwen4_rmsnorm_gated").*;
 const spv_attn_qk_rope align(4) = @embedFile("spv_qwen4_attn_qk_rope").*;
 const spv_attn_qk_rope_q8 align(4) = @embedFile("spv_qwen4_attn_qk_rope_q8").*;
 const spv_attn_sdpa align(4) = @embedFile("spv_qwen4_attn_sdpa").*;
+const spv_attn_sdpa_g13d align(4) = @embedFile("spv_qwen4_attn_sdpa_g13d").*;
 const spv_attn_sdpa_q8 align(4) = @embedFile("spv_qwen4_attn_sdpa_q8").*;
 const spv_attn_sdpa_q8_g13d align(4) = @embedFile("spv_qwen4_attn_sdpa_q8_g13d").*;
 const spv_attn_flash align(4) = @embedFile("spv_qwen4_attn_flash").*;
@@ -1059,6 +1060,7 @@ pub const Pipelines = struct {
     attn_qk_rope: vk_ctx.ComputePipeline,
     attn_qk_rope_q8: vk_ctx.ComputePipeline,
     attn_sdpa: vk_ctx.ComputePipeline,
+    attn_sdpa_g13d: ?vk_ctx.ComputePipeline,
     attn_sdpa_q8: vk_ctx.ComputePipeline,
     attn_sdpa_q8_g13d: ?vk_ctx.ComputePipeline,
     attn_flash: ?vk_ctx.ComputePipeline,
@@ -1175,6 +1177,10 @@ pub const Pipelines = struct {
             .attn_qk_rope = try ctx.createPipeline(&spv_attn_qk_rope, @sizeOf(AttnQkRopePush)),
             .attn_qk_rope_q8 = try ctx.createPipeline(&spv_attn_qk_rope_q8, @sizeOf(AttnQkRopeQ8Push)),
             .attn_sdpa = try ctx.createPipeline(&spv_attn_sdpa, @sizeOf(AttnSdpaPush)),
+            .attn_sdpa_g13d = if (use_cm16 and ctx.info.has_apple_frag_rc and std.c.getenv("NANOVK_NO_SDPA_G13D") == null)
+                try ctx.createPipeline(&spv_attn_sdpa_g13d, @sizeOf(AttnSdpaPush))
+            else
+                null,
             .attn_sdpa_q8 = try ctx.createPipeline(&spv_attn_sdpa_q8, @sizeOf(AttnSdpaQ8Push)),
             .attn_sdpa_q8_g13d = if (use_cm16 and ctx.info.has_apple_frag_rc and std.c.getenv("NANOVK_NO_SDPA_G13D") == null)
                 try ctx.createPipeline(&spv_attn_sdpa_q8_g13d, @sizeOf(AttnSdpaQ8Push))
@@ -1282,6 +1288,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.attn_qk_rope);
         ctx.destroyPipeline(self.attn_qk_rope_q8);
         ctx.destroyPipeline(self.attn_sdpa);
+        if (self.attn_sdpa_g13d) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.attn_sdpa_q8);
         if (self.attn_sdpa_q8_g13d) |p| ctx.destroyPipeline(p);
         if (self.attn_flash) |p| ctx.destroyPipeline(p);
@@ -2907,16 +2914,7 @@ pub const Qwen4Model = struct {
                 .pos_addr = ctrl_addr,
             };
             if (use_split) {
-                if (self.pipes.attn_sdpa_q8_g13d) |pipe_g13d| {
-                    if (num_splits >= 32) {
-                        pc._pad = S;
-                        b.dispatch(pipe_g13d, &pc, ATTN_NKV, (S + 1) / 2, num_splits);
-                    } else {
-                        b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
-                    }
-                } else {
-                    b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
-                }
+                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
                 b.barrier();
                 pc.phase = 2;
                 b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NH, S, 1);
@@ -3263,7 +3261,16 @@ pub const Qwen4Model = struct {
                 .pos_addr = pos_addr,
             };
             if (use_split) {
-                b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NKV, S, num_splits);
+                if (self.pipes.attn_sdpa_g13d) |pipe_g13d| {
+                    if (S >= 2 and num_splits >= 64) {
+                        pc._pad = S;
+                        b.dispatch(pipe_g13d, &pc, ATTN_NKV, (S + 1) / 2, num_splits);
+                    } else {
+                        b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NKV, S, num_splits);
+                    }
+                } else {
+                    b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NKV, S, num_splits);
+                }
                 b.barrier();
                 pc.phase = 2;
                 b.dispatch(self.pipes.attn_sdpa, &pc, ATTN_NH, S, 1);
@@ -6503,6 +6510,184 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
 
     var rng: u64 = 0x123456789ABCDEF0;
     var b = ctx.batch();
+
+    if (ctx.info.has_apple_frag_rc and pipes.attn_sdpa_g13d != null and pipes.attn_sdpa_q8_g13d != null) {
+        const max_ctx: u32 = 4096;
+        const pos0: u32 = 3008;
+        const num_splits: u32 = 32;
+        const sc: f32 = 1.0 / @sqrt(@as(f32, ATTN_HD));
+        const q_buf = try ctx.allocBuf(@as(u64, 16) * ATTN_Q_DIM * 2);
+        defer ctx.freeBuf(q_buf);
+        const qg_buf = try ctx.allocBuf(@as(u64, 16) * ATTN_QG_DIM * 2);
+        defer ctx.freeBuf(qg_buf);
+        const k_bf16 = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * ATTN_HD * 2);
+        defer ctx.freeBuf(k_bf16);
+        const v_bf16 = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * ATTN_HD * 2);
+        defer ctx.freeBuf(v_bf16);
+        const k_q8 = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * ATTN_HD);
+        defer ctx.freeBuf(k_q8);
+        const v_q8 = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * ATTN_HD);
+        defer ctx.freeBuf(v_q8);
+        const k_sc = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * 4);
+        defer ctx.freeBuf(k_sc);
+        const v_sc = try ctx.allocBuf(@as(u64, ATTN_NKV) * max_ctx * 4);
+        defer ctx.freeBuf(v_sc);
+        const split_buf = try ctx.allocBuf(@as(u64, 16) * ATTN_NH * num_splits * 260 * 4);
+        defer ctx.freeBuf(split_buf);
+        const out_ref = try ctx.allocBuf(@as(u64, 16) * ATTN_Q_DIM * 2);
+        defer ctx.freeBuf(out_ref);
+        const out_g13d = try ctx.allocBuf(@as(u64, 16) * ATTN_Q_DIM * 2);
+        defer ctx.freeBuf(out_g13d);
+        const pos_buf = try ctx.allocBuf(16);
+        defer ctx.freeBuf(pos_buf);
+        pos_buf.asSlice(u32)[0] = pos0;
+
+        helper.fillBf16(q_buf.asSlice(u16).ptr, 16 * ATTN_Q_DIM, &rng, 1.0);
+        helper.fillBf16(qg_buf.asSlice(u16).ptr, 16 * ATTN_QG_DIM, &rng, 1.0);
+        helper.fillBf16(k_bf16.asSlice(u16).ptr, ATTN_NKV * max_ctx * ATTN_HD, &rng, 1.0);
+        helper.fillBf16(v_bf16.asSlice(u16).ptr, ATTN_NKV * max_ctx * ATTN_HD, &rng, 1.0);
+        for (k_q8.slice()) |*byte| {
+            rng = rng *% 6364136223846793005 +% 1;
+            byte.* = @truncate(rng >> 24);
+        }
+        for (v_q8.slice()) |*byte| {
+            rng = rng *% 6364136223846793005 +% 1;
+            byte.* = @truncate(rng >> 24);
+        }
+        for (k_sc.asSlice(f32)) |*s| s.* = 0.008;
+        for (v_sc.asSlice(f32)) |*s| s.* = 0.008;
+
+        inline for (.{ @as(u32, 1), @as(u32, 2), @as(u32, 16) }) |S| {
+            const p_addr: u64 = if (S == 16) 0 else pos_buf.addr;
+            // BF16 ref vs g13d
+            var pc_bf = AttnSdpaPush{
+                .q_addr = q_buf.addr, .qg_addr = qg_buf.addr,
+                .k_cache_addr = k_bf16.addr, .v_cache_addr = v_bf16.addr,
+                .out_addr = out_ref.addr, .split_addr = split_buf.addr,
+                .pos0 = pos0, .kv_stride = max_ctx * ATTN_HD, .scale = sc,
+                .num_splits = num_splits, .phase = 1, ._pad = S, .pos_addr = p_addr,
+            };
+            try b.begin();
+            b.dispatch(pipes.attn_sdpa, &pc_bf, ATTN_NKV, S, num_splits);
+            b.barrier();
+            pc_bf.phase = 2;
+            b.dispatch(pipes.attn_sdpa, &pc_bf, ATTN_NH, S, 1);
+            try b.submitAndWait();
+
+            pc_bf.out_addr = out_g13d.addr;
+            pc_bf.phase = 1;
+            try b.begin();
+            b.dispatch(pipes.attn_sdpa_g13d.?, &pc_bf, ATTN_NKV, (S + 1) / 2, num_splits);
+            b.barrier();
+            pc_bf.phase = 2;
+            b.dispatch(pipes.attn_sdpa, &pc_bf, ATTN_NH, S, 1);
+            try b.submitAndWait();
+            const cmp_bf = helper.compareBf16(out_ref.asSlice(u16).ptr, out_g13d.asSlice(u16).ptr, S * ATTN_Q_DIM);
+
+            // Q8_0 ref vs g13d
+            var pc_q8 = AttnSdpaQ8Push{
+                .q_addr = q_buf.addr, .qg_addr = qg_buf.addr,
+                .k_cache_addr = k_q8.addr, .v_cache_addr = v_q8.addr,
+                .k_scale_addr = k_sc.addr, .v_scale_addr = v_sc.addr,
+                .out_addr = out_ref.addr, .split_addr = split_buf.addr,
+                .pos0 = pos0, .max_ctx = max_ctx, .scale = sc,
+                .num_splits = num_splits, .phase = 1, ._pad = S, .pos_addr = p_addr,
+            };
+            try b.begin();
+            b.dispatch(pipes.attn_sdpa_q8, &pc_q8, ATTN_NKV, S, num_splits);
+            b.barrier();
+            pc_q8.phase = 2;
+            b.dispatch(pipes.attn_sdpa_q8, &pc_q8, ATTN_NH, S, 1);
+            try b.submitAndWait();
+
+            pc_q8.out_addr = out_g13d.addr;
+            pc_q8.phase = 1;
+            try b.begin();
+            b.dispatch(pipes.attn_sdpa_q8_g13d.?, &pc_q8, ATTN_NKV, (S + 1) / 2, num_splits);
+            b.barrier();
+            pc_q8.phase = 2;
+            b.dispatch(pipes.attn_sdpa_q8, &pc_q8, ATTN_NH, S, 1);
+            try b.submitAndWait();
+            const cmp_q8 = helper.compareBf16(out_ref.asSlice(u16).ptr, out_g13d.asSlice(u16).ptr, S * ATTN_Q_DIM);
+
+            std.debug.print("  [Apple G13D SDPA S={d}, pos={d}, sp={d}] BF16 cos={d:.6} max_err={d:.5} | Q8 cos={d:.6} max_err={d:.5}\n", .{
+                S, pos0, num_splits, cmp_bf.cos, cmp_bf.max_err, cmp_q8.cos, cmp_q8.max_err,
+            });
+            if (cmp_bf.cos < 0.9999 or cmp_q8.cos < 0.9999) return error.XmxParityFailed;
+        }
+
+        // Exact 10-layer 40K ctx microbench (phase 1 only, num_splits=128)
+        {
+            const b_ctx: u32 = 40960;
+            const b_pos: u32 = 40000;
+            const b_sp: u32 = 128;
+            const bk_bf = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * ATTN_HD * 2);
+            defer ctx.freeBuf(bk_bf);
+            const bv_bf = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * ATTN_HD * 2);
+            defer ctx.freeBuf(bv_bf);
+            const bk_q8 = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * ATTN_HD);
+            defer ctx.freeBuf(bk_q8);
+            const bv_q8 = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * ATTN_HD);
+            defer ctx.freeBuf(bv_q8);
+            const bk_sc = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * 4);
+            defer ctx.freeBuf(bk_sc);
+            const bv_sc = try ctx.allocBuf(@as(u64, ATTN_NKV) * b_ctx * 4);
+            defer ctx.freeBuf(bv_sc);
+            const b_split = try ctx.allocBuf(@as(u64, 2) * ATTN_NH * b_sp * 260 * 4);
+            defer ctx.freeBuf(b_split);
+            @memset(bk_bf.slice(), 0);
+            @memset(bv_bf.slice(), 0);
+            @memset(bk_q8.slice(), 0);
+            @memset(bv_q8.slice(), 0);
+            @memset(bk_sc.slice(), 0);
+            @memset(bv_sc.slice(), 0);
+            inline for (.{ @as(u32, 1), @as(u32, 2) }) |S| {
+                const pc_bf = AttnSdpaPush{
+                    .q_addr = q_buf.addr, .qg_addr = qg_buf.addr,
+                    .k_cache_addr = bk_bf.addr, .v_cache_addr = bv_bf.addr,
+                    .out_addr = out_ref.addr, .split_addr = b_split.addr,
+                    .pos0 = b_pos, .kv_stride = b_ctx * ATTN_HD, .scale = sc,
+                    .num_splits = b_sp, .phase = 1, ._pad = S, .pos_addr = 0,
+                };
+                const pc_q8 = AttnSdpaQ8Push{
+                    .q_addr = q_buf.addr, .qg_addr = qg_buf.addr,
+                    .k_cache_addr = bk_q8.addr, .v_cache_addr = bv_q8.addr,
+                    .k_scale_addr = bk_sc.addr, .v_scale_addr = bv_sc.addr,
+                    .out_addr = out_ref.addr, .split_addr = b_split.addr,
+                    .pos0 = b_pos, .max_ctx = b_ctx, .scale = sc,
+                    .num_splits = b_sp, .phase = 1, ._pad = S, .pos_addr = 0,
+                };
+                const time10 = struct {
+                    fn run(cb: *vk_ctx.VkCtx.CmdBatch, pipe: vk_ctx.ComputePipeline, pc: anytype, gx: u32, gy: u32, gz: u32) !f64 {
+                        // Warmup
+                        try cb.begin();
+                        cb.dispatch(pipe, pc, gx, gy, gz);
+                        try cb.submitAndWait();
+                        var ts0: std.posix.timespec = undefined;
+                        var ts1: std.posix.timespec = undefined;
+                        _ = std.c.clock_gettime(.MONOTONIC, &ts0);
+                        try cb.begin();
+                        for (0..10) |_| {
+                            cb.dispatch(pipe, pc, gx, gy, gz);
+                            cb.barrier();
+                        }
+                        try cb.submitAndWait();
+                        _ = std.c.clock_gettime(.MONOTONIC, &ts1);
+                        const ns = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 + (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+                        return @as(f64, @floatFromInt(ns)) / 1e6;
+                    }
+                }.run;
+                const bf_sc_ms = try time10(&b, pipes.attn_sdpa, &pc_bf, ATTN_NKV, S, b_sp);
+                const bf_g1_ms = try time10(&b, pipes.attn_sdpa_g13d.?, &pc_bf, ATTN_NKV, (S + 1) / 2, b_sp);
+                const q8_sc_ms = try time10(&b, pipes.attn_sdpa_q8, &pc_q8, ATTN_NKV, S, b_sp);
+                const q8_g1_ms = try time10(&b, pipes.attn_sdpa_q8_g13d.?, &pc_q8, ATTN_NKV, (S + 1) / 2, b_sp);
+                std.debug.print("  [10x SDPA 40K S={d} sp=128] BF16: scalar={d:.2} ms vs g13d={d:.2} ms ({d:.2}x) | Q8: scalar={d:.2} ms vs g13d={d:.2} ms ({d:.2}x)\n", .{
+                    S, bf_sc_ms, bf_g1_ms, bf_sc_ms / bf_g1_ms, q8_sc_ms, q8_g1_ms, q8_sc_ms / q8_g1_ms,
+                });
+            }
+        }
+        return;
+    }
 
     // 1. qmm_affine8_gemm vs qmm_affine8_s8 (S=64, M=256, K=2048, g=64) + S=512 TFLOPS bench
     {
