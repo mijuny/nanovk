@@ -92,6 +92,25 @@ fn siluMulGuToDown(gu_f16: [*]const f16, down_in_f16: [*]f16) void {
     }
 }
 
+fn bf16GatedToF16Slice(x_bf16: [*]const u16, g_bf16: [*]const u16, dst_f16: [*]f16, count: usize) void {
+    const one: @Vector(8, f32) = @splat(1.0);
+    var i: usize = 0;
+    while (i + 8 <= count) : (i += 8) {
+        const xb: @Vector(8, u16) = x_bf16[i..][0..8].*;
+        const gb: @Vector(8, u16) = g_bf16[i..][0..8].*;
+        const xv: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), xb) << @splat(16));
+        const gv: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), gb) << @splat(16));
+        const y = xv / (one + fastExp8(-gv));
+        const yh: @Vector(8, f16) = @floatCast(y);
+        dst_f16[i..][0..8].* = yh;
+    }
+    while (i < count) : (i += 1) {
+        const xv: f32 = @bitCast(@as(u32, x_bf16[i]) << 16);
+        const gv: f32 = @bitCast(@as(u32, g_bf16[i]) << 16);
+        dst_f16[i] = @floatCast(xv / (1.0 + @exp(-gv)));
+    }
+}
+
 pub const AneSharedExpertBank = struct {
     gu: [NUM_LAYERS][2]ane_ctx.AneProg,
     down: [NUM_LAYERS][2]ane_ctx.AneProg,
@@ -101,12 +120,14 @@ pub const AneSharedExpertBank = struct {
     attn_q: [NUM_LAYERS]?[2]ane_ctx.AneProg, // legacy dual-die 50/50 split on interleaved q_proj (accel0 + accel1)
     attn_q_only: [NUM_LAYERS]?[2]ane_ctx.AneProg, // column-split Q-only [256, 2048] x [4096, 2048]^T across BOTH dies (20 handles)
     attn_gate: [NUM_LAYERS]?[2]ane_ctx.AneProg, // column-split attn_output_gate [256, 2048] x [4096, 2048]^T across BOTH dies (20 handles)
+    attn_o: [NUM_LAYERS]?[2]ane_ctx.AneProg, // FullAttn o_proj [128, 4096] x [2048, 4096]^T across BOTH dies (20 handles, 50/50 split with GPU)
     loaded_layers: usize,
     has_gdn_z: bool,
     has_gdn_out: bool,
     has_gdn_qkv: bool,
     has_attn_q: bool,
     has_attn_split: bool,
+    has_attn_o: bool,
 
     fn probeSingleDieBank(
         allocator: std.mem.Allocator,
@@ -202,6 +223,7 @@ pub const AneSharedExpertBank = struct {
         bank.has_gdn_qkv = false;
         bank.has_attn_q = false;
         bank.has_attn_split = false;
+        bank.has_attn_o = false;
         for (0..NUM_LAYERS) |l| {
             bank.gdn_z[l] = null;
             bank.gdn_out[l] = null;
@@ -209,6 +231,7 @@ pub const AneSharedExpertBank = struct {
             bank.attn_q[l] = null;
             bank.attn_q_only[l] = null;
             bank.attn_gate[l] = null;
+            bank.attn_o[l] = null;
         }
 
         errdefer {
@@ -224,6 +247,7 @@ pub const AneSharedExpertBank = struct {
             deinitOptionalBank(&bank.attn_q);
             deinitOptionalBank(&bank.attn_q_only);
             deinitOptionalBank(&bank.attn_gate);
+            deinitOptionalBank(&bank.attn_o);
         }
 
         var path_buf: [512]u8 = undefined;
@@ -269,6 +293,9 @@ pub const AneSharedExpertBank = struct {
                     bank.has_attn_q = probeBank(allocator, lib, parent, "attn_q_prefill_s128", "attn_q", true, 10, &bank.attn_q);
                 }
             }
+            if (!no_extra and std.c.getenv("NANOVK_ANE_NO_ATTNO") == null) {
+                bank.has_attn_o = probeBank(allocator, lib, parent, "attn_o_prefill_s128", "attn_o", true, 10, &bank.attn_o);
+            }
         }
         return bank;
     }
@@ -286,6 +313,36 @@ pub const AneSharedExpertBank = struct {
         deinitOptionalBank(&self.attn_q);
         deinitOptionalBank(&self.attn_q_only);
         deinitOptionalBank(&self.attn_gate);
+        deinitOptionalBank(&self.attn_o);
+    }
+
+    fn runGatedLinearDie(
+        prog: *const ane_ctx.AneProg,
+        x_bf16: [*]const u16,
+        g_bf16: [*]const u16,
+        y_bf16: [*]u16,
+        in_elems: usize,
+        out_elems: usize,
+        err_flag: *std.atomic.Value(u32),
+    ) void {
+        const in_bytes = prog.srcMappedSlice(0) catch {
+            err_flag.store(1, .release);
+            return;
+        };
+        const in_f16: [*]f16 = @ptrCast(@alignCast(in_bytes.ptr));
+        bf16GatedToF16Slice(x_bf16, g_bf16, in_f16, in_elems);
+
+        prog.exec() catch {
+            err_flag.store(2, .release);
+            return;
+        };
+
+        const out_bytes = prog.dstMappedSlice(0) catch {
+            err_flag.store(3, .release);
+            return;
+        };
+        const out_f16: [*]const f16 = @ptrCast(@alignCast(out_bytes.ptr));
+        f16ToBf16Slice(out_f16, y_bf16, out_elems);
     }
 
     fn runLinearDie(
@@ -456,9 +513,12 @@ pub const AneSharedExpertBank = struct {
                 } else if (self.kind == 5) {
                     const aq = &(self.bank.attn_q_only[l].?);
                     runLinearDie(&aq[1], self.x_ptr, self.y_ptr, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &self.err1);
-                } else {
+                } else if (self.kind == 6) {
                     const ag = &(self.bank.attn_gate[l].?);
                     runLinearDie(&ag[1], self.x_ptr, self.y_ptr, DIE_TOKENS * DIM, DIE_TOKENS * ATTN_Q_DIM, &self.err1);
+                } else {
+                    const ao = &(self.bank.attn_o[l].?);
+                    runGatedLinearDie(&ao[1], self.x_ptr, self.x2_ptr, self.y_ptr, S128_TOKENS * ATTN_Q_DIM, S128_TOKENS * DIM, &self.err1);
                 }
                 self.done_seq.store(cur, .release);
             }
@@ -624,6 +684,34 @@ pub const AneSharedExpertBank = struct {
                 std.atomic.spinLoopHint();
             }
             if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneAttnQFailed;
+        }
+
+        /// Runs 256 tokens of FullAttention o_proj with fused attn_out *= sigmoid(gate) across BOTH H13J ANEs!
+        ///   accel0 runs tokens 0..127 of the slice, accel1 runs tokens 128..255.
+        pub fn runAttnO256Gated(
+            self: *Session,
+            layer: usize,
+            attn_out_bf16: [*]const u16,
+            gate_bf16: [*]const u16,
+            block_out_bf16: [*]u16,
+        ) !void {
+            const ao = &(self.bank.attn_o[layer] orelse return error.AneAttnOMissing);
+            var err0 = std.atomic.Value(u32).init(0);
+            self.err1.store(0, .monotonic);
+            self.kind = 7;
+            self.layer = layer;
+            self.x_ptr = attn_out_bf16 + S128_TOKENS * ATTN_Q_DIM;
+            self.x2_ptr = gate_bf16 + S128_TOKENS * ATTN_Q_DIM;
+            self.y_ptr = block_out_bf16 + S128_TOKENS * DIM;
+            const next_seq = self.job_seq.load(.monotonic) + 1;
+            self.job_seq.store(next_seq, .release);
+
+            runGatedLinearDie(&ao[0], attn_out_bf16, gate_bf16, block_out_bf16, S128_TOKENS * ATTN_Q_DIM, S128_TOKENS * DIM, &err0);
+
+            while (self.done_seq.load(.acquire) < next_seq) {
+                std.atomic.spinLoopHint();
+            }
+            if (err0.load(.acquire) != 0 or self.err1.load(.acquire) != 0) return error.AneAttnOFailed;
         }
     };
 };

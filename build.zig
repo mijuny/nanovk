@@ -65,6 +65,8 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_gdn_delta_p", .src = "src/backend/shaders/qwen4_gdn_delta_p.comp" },
     .{ .name = "spv_qwen4_gdn_wy_prep_xmx", .src = "src/backend/shaders/qwen4_gdn_wy_prep_xmx.comp" },
     .{ .name = "spv_qwen4_gdn_chunk_xmx", .src = "src/backend/shaders/qwen4_gdn_chunk_xmx.comp" },
+    .{ .name = "spv_qwen4_gdn_wy_prep_g13d", .src = "src/backend/shaders/qwen4_gdn_wy_prep_g13d.comp" },
+    .{ .name = "spv_qwen4_gdn_chunk_g13d", .src = "src/backend/shaders/qwen4_gdn_chunk_g13d.comp" },
     .{ .name = "spv_qwen4_rmsnorm_gated", .src = "src/backend/shaders/qwen4_rmsnorm_gated.comp" },
     .{ .name = "spv_qwen4_attn_qk_rope", .src = "src/backend/shaders/qwen4_attn_qk_rope.comp" },
     .{ .name = "spv_qwen4_attn_qk_rope_q8", .src = "src/backend/shaders/qwen4_attn_qk_rope_q8.comp" },

@@ -81,6 +81,16 @@ BANKS = [
         "N": 4096,
         "q_split": 1,  # [16, 2, 256, 2048][:, 1, :, :] -> [4096, 2048]
     },
+    {
+        "label": "FullAttn o_proj",
+        "out_dir": os.path.join(WORK_ROOT, "attn_o_prefill_s128"),
+        "layers": [l for l in range(40) if (l + 1) % 4 == 0],
+        "key_fmt": "language_model.model.layers.{l}.self_attn.o_proj",
+        "name_fmt": "L{l:02d}_attn_o",
+        "S": 128,
+        "K": 4096,
+        "N": 2048,
+    },
 ]
 
 
