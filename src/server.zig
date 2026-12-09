@@ -903,9 +903,9 @@ fn prefillWithCache(
         if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
             target_end = sys_end;
         }
-        // On UMA, short remainders <= 64 use S=16 stepBatch (except Intel Xe3 XMX where prefillChunk wins above 24);
+        // On UMA, short remainders <= 64 use S=16 stepBatch (except Intel Xe3 XMX & Apple G13D where coopmat prefillChunk wins above 24);
         // on discrete PCIe GPUs, grouped Tensor Core MoE deduplication makes prefillChunk faster for all S > 16!
-        const uma_cutoff: usize = if (m.pipes.gdn_chunk_xmx != null) 24 else 64;
+        const uma_cutoff: usize = if (m.pipes.gdn_chunk_xmx != null or m.pipes.gdn_chunk_g13d != null) 24 else 64;
         if (!st.ctx.info.is_discrete and target_end - off <= uma_cutoff and target_end - off > qwen4.MAX_BATCH) {
             target_end = off + qwen4.MAX_BATCH;
         }
