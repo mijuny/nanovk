@@ -17,6 +17,7 @@ layout(push_constant) uniform Params {
     uint H;                // 1152
     uint K;                // 2304
     uint64_t cache_slot_addr; // optional u64[128] VRAM hot-expert BDA base (0 = RAM miss)
+    uint mode;             // 0 = NVFP4, 1 = MXFP8
 } p;
 
 float fp8_decode_scaled(uint bits) {
@@ -67,22 +68,133 @@ void main() {
     uint u = gl_WorkGroupID.y;
     if (u >= UintBufRO(p.count_addr).v[0]) return;
 
-    uvec4 tile = Uvec4BufRO(p.tiles_addr).v[u];
-    uint expert = tile.x;
-    uint cnt = tile.y;
-    uint pack = tile.z;
+    uvec4 t0 = Uvec4BufRO(p.tiles_addr).v[u * 2u + 0u];
+    uvec4 t1 = Uvec4BufRO(p.tiles_addr).v[u * 2u + 1u];
+    uint expert = t0.x;
+    uint cnt = t0.y;
 
-    uint sk0 = (pack >>  0u) & 0xFFu;
-    uint sk1 = (pack >>  8u) & 0xFFu;
-    uint sk2 = (pack >> 16u) & 0xFFu;
-    uint sk3 = (pack >> 24u) & 0xFFu;
+    uint sk0 = t0.z & 0xFFFFu;
+    uint sk1 = t0.z >> 16u;
+    uint sk2 = t0.w & 0xFFFFu;
+    uint sk3 = t0.w >> 16u;
+    uint sk4 = t1.x & 0xFFFFu;
+    uint sk5 = t1.x >> 16u;
+    uint sk6 = t1.y & 0xFFFFu;
+    uint sk7 = t1.y >> 16u;
 
     uint lid = gl_LocalInvocationID.x;
     uint sg_in_wg = lid >> 5u;
     uint lane = lid & 31u;
+    uint n = p.H * 2u;
+
+    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+    bool in_vram = (sb != 0ul);
+    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+    U16BufWO out_buf = U16BufWO(p.out_addr);
+
+    if (p.mode != 0u) {
+        // Batched expert-coalesced MXFP8 Gate+Up + SoftcappedSwiGLU (1..8 tokens per expert load)
+        uint j = gl_WorkGroupID.x * 8u + sg_in_wg;
+        if (j >= p.H) return;
+        uint row_g = in_vram ? (j * 2u) : (expert * n + (j * 2u));
+        uint row_u = row_g + 1u;
+
+        Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x000000ul) : p.w_addr);
+        U8BufRO s_buf = U8BufRO(in_vram ? (sb + 0x510000ul) : p.s_addr);
+
+        uint v2_per_row = p.K >> 3u;
+        uint gpr = p.K >> 5u;
+        uint wg_base = row_g * v2_per_row;
+        uint wu_base = row_u * v2_per_row;
+        uint sg_base = row_g * gpr;
+        uint su_base = row_u * gpr;
+
+        uint xb0 = (sk0 >> 3u) * v2_per_row;
+        uint xb1 = (sk1 >> 3u) * v2_per_row;
+        uint xb2 = (sk2 >> 3u) * v2_per_row;
+        uint xb3 = (sk3 >> 3u) * v2_per_row;
+        uint xb4 = (sk4 >> 3u) * v2_per_row;
+        uint xb5 = (sk5 >> 3u) * v2_per_row;
+        uint xb6 = (sk6 >> 3u) * v2_per_row;
+        uint xb7 = (sk7 >> 3u) * v2_per_row;
+
+        float ag0 = 0.0, au0 = 0.0;
+        float ag1 = 0.0, au1 = 0.0;
+        float ag2 = 0.0, au2 = 0.0;
+        float ag3 = 0.0, au3 = 0.0;
+        float ag4 = 0.0, au4 = 0.0;
+        float ag5 = 0.0, au5 = 0.0;
+        float ag6 = 0.0, au6 = 0.0;
+        float ag7 = 0.0, au7 = 0.0;
+
+        #define ACC_MXFP8_GU(XB, AG, AU) { \
+            uvec4 xv = x_v4.v[(XB) + wi]; \
+            UNPACK_BF16_8(xv, x0, x1, x2, x3, x4, x5, x6, x7) \
+            AG = fma((x0*g0 + x1*g1 + x2*g2 + x3*g3) + (x4*g4 + x5*g5 + x6*g6 + x7*g7), sc_g, AG); \
+            AU = fma((x0*u0 + x1*u1 + x2*u2 + x3*u3) + (x4*u4 + x5*u5 + x6*u6 + x7*u7), sc_u, AU); \
+        }
+
+        for (uint wi = lane; wi < v2_per_row; wi += 32u) {
+            uint g = wi >> 2u;
+            uvec2 pg = w_v2.v[wg_base + wi];
+            float sc_g = e8m0_to_f32(uint(s_buf.v[sg_base + g]));
+            float g0 = e4m3_to_f32((pg.x >>  0u) & 0xFFu);
+            float g1 = e4m3_to_f32((pg.x >>  8u) & 0xFFu);
+            float g2 = e4m3_to_f32((pg.x >> 16u) & 0xFFu);
+            float g3 = e4m3_to_f32((pg.x >> 24u) & 0xFFu);
+            float g4 = e4m3_to_f32((pg.y >>  0u) & 0xFFu);
+            float g5 = e4m3_to_f32((pg.y >>  8u) & 0xFFu);
+            float g6 = e4m3_to_f32((pg.y >> 16u) & 0xFFu);
+            float g7 = e4m3_to_f32((pg.y >> 24u) & 0xFFu);
+
+            uvec2 pu = w_v2.v[wu_base + wi];
+            float sc_u = e8m0_to_f32(uint(s_buf.v[su_base + g]));
+            float u0 = e4m3_to_f32((pu.x >>  0u) & 0xFFu);
+            float u1 = e4m3_to_f32((pu.x >>  8u) & 0xFFu);
+            float u2 = e4m3_to_f32((pu.x >> 16u) & 0xFFu);
+            float u3 = e4m3_to_f32((pu.x >> 24u) & 0xFFu);
+            float u4 = e4m3_to_f32((pu.y >>  0u) & 0xFFu);
+            float u5 = e4m3_to_f32((pu.y >>  8u) & 0xFFu);
+            float u6 = e4m3_to_f32((pu.y >> 16u) & 0xFFu);
+            float u7 = e4m3_to_f32((pu.y >> 24u) & 0xFFu);
+
+            ACC_MXFP8_GU(xb0, ag0, au0)
+            if (cnt > 1u) { ACC_MXFP8_GU(xb1, ag1, au1) }
+            if (cnt > 2u) { ACC_MXFP8_GU(xb2, ag2, au2) }
+            if (cnt > 3u) { ACC_MXFP8_GU(xb3, ag3, au3) }
+            if (cnt > 4u) { ACC_MXFP8_GU(xb4, ag4, au4) }
+            if (cnt > 5u) { ACC_MXFP8_GU(xb5, ag5, au5) }
+            if (cnt > 6u) { ACC_MXFP8_GU(xb6, ag6, au6) }
+            if (cnt > 7u) { ACC_MXFP8_GU(xb7, ag7, au7) }
+        }
+        #undef ACC_MXFP8_GU
+
+        #define FINISH_MXFP8(AG, AU, SK_SLOT) { \
+            float _g = subgroupAdd(AG); \
+            float _u = subgroupAdd(AU); \
+            if (lane == 0u) { \
+                float gate = bf16_to_f32(f32_to_bf16(_g)); \
+                float up   = bf16_to_f32(f32_to_bf16(_u)); \
+                float gate_c = tanh(gate * 0.25) * 4.0; \
+                float up_c   = tanh(up * 0.04) * 25.0; \
+                float sig_g  = 1.0 / (1.0 + exp(-gate)); \
+                out_buf.v[(SK_SLOT) * p.H + j] = f32_to_bf16(gate_c * sig_g * up_c); \
+            } \
+        }
+        FINISH_MXFP8(ag0, au0, sk0)
+        if (cnt > 1u) { FINISH_MXFP8(ag1, au1, sk1) }
+        if (cnt > 2u) { FINISH_MXFP8(ag2, au2, sk2) }
+        if (cnt > 3u) { FINISH_MXFP8(ag3, au3, sk3) }
+        if (cnt > 4u) { FINISH_MXFP8(ag4, au4, sk4) }
+        if (cnt > 5u) { FINISH_MXFP8(ag5, au5, sk5) }
+        if (cnt > 6u) { FINISH_MXFP8(ag6, au6, sk6) }
+        if (cnt > 7u) { FINISH_MXFP8(ag7, au7, sk7) }
+        #undef FINISH_MXFP8
+        return;
+    }
+
     uint row_in_sg = lane >> 3u;
     uint lane_r = lane & 7u;
-    uint n = p.H * 2u;
     uint col = gl_WorkGroupID.x * 32u + sg_in_wg * 4u + row_in_sg;
     uint c_r = min(col, n - 1u);
 
@@ -91,8 +203,6 @@ void main() {
     uint x_v4_stride = p.K >> 3u;
     uint s_shift = (lane_r & 3u) << 3u;
 
-    uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
-    bool in_vram = (sb != 0ul);
     uint row_id = in_vram ? c_r : (expert * n + c_r);
     uint wp = row_id * half_groups + lane_r;
     uint sw = row_id * s_words_per_row + (lane_r >> 2u);
@@ -101,12 +211,16 @@ void main() {
     uint xp1 = (sk1 >> 3u) * x_v4_stride + (lane_r << 1u);
     uint xp2 = (sk2 >> 3u) * x_v4_stride + (lane_r << 1u);
     uint xp3 = (sk3 >> 3u) * x_v4_stride + (lane_r << 1u);
+    uint xp4 = (sk4 >> 3u) * x_v4_stride + (lane_r << 1u);
+    uint xp5 = (sk5 >> 3u) * x_v4_stride + (lane_r << 1u);
+    uint xp6 = (sk6 >> 3u) * x_v4_stride + (lane_r << 1u);
+    uint xp7 = (sk7 >> 3u) * x_v4_stride + (lane_r << 1u);
 
-    Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
     Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x000000ul) : p.w_addr);
     UintBufRO s_u32 = UintBufRO(in_vram ? (sb + 0x288000ul) : p.s_addr);
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
 
     for (uint h = lane_r; h < half_groups; h += 8u) {
         uvec2 ww = w_v2.v[wp];
@@ -115,7 +229,7 @@ void main() {
         sw += 2u;
         float sc = fp8_decode_scaled((sw_val >> s_shift) & 0xFFu);
 
-        // Decode 16 FP4 weights ONCE and reuse across all cnt (1..4) tokens!
+        // Decode 16 FP4 weights ONCE and reuse across all cnt (1..8) tokens!
         uint wy = ww.y;
         vec2 y37 = unpackHalf2x16((wy & 0x80008000u) + ((wy & 0x70007000u) >> 3u));
         vec2 y26 = unpackHalf2x16(((wy & 0x08000800u) << 4u) + ((wy & 0x07000700u) << 1u));
@@ -128,37 +242,24 @@ void main() {
         vec2 x15 = unpackHalf2x16(((wx & 0x00800080u) << 8u) + ((wx & 0x00700070u) << 5u));
         vec2 x04 = unpackHalf2x16(((wx & 0x00080008u) << 12u) + ((wx & 0x00070007u) << 9u));
 
-        {
-            uvec4 xa = x_v4.v[xp0];
-            uvec4 xb = x_v4.v[xp0 + 1u];
-            xp0 += 16u;
-            DOT_PAIR16(xa, xb, acc0)
-        }
-        if (cnt > 1u) {
-            uvec4 xa = x_v4.v[xp1];
-            uvec4 xb = x_v4.v[xp1 + 1u];
-            xp1 += 16u;
-            DOT_PAIR16(xa, xb, acc1)
-        }
-        if (cnt > 2u) {
-            uvec4 xa = x_v4.v[xp2];
-            uvec4 xb = x_v4.v[xp2 + 1u];
-            xp2 += 16u;
-            DOT_PAIR16(xa, xb, acc2)
-        }
-        if (cnt > 3u) {
-            uvec4 xa = x_v4.v[xp3];
-            uvec4 xb = x_v4.v[xp3 + 1u];
-            xp3 += 16u;
-            DOT_PAIR16(xa, xb, acc3)
-        }
+        { uvec4 xa = x_v4.v[xp0]; uvec4 xb = x_v4.v[xp0 + 1u]; xp0 += 16u; DOT_PAIR16(xa, xb, acc0) }
+        if (cnt > 1u) { uvec4 xa = x_v4.v[xp1]; uvec4 xb = x_v4.v[xp1 + 1u]; xp1 += 16u; DOT_PAIR16(xa, xb, acc1) }
+        if (cnt > 2u) { uvec4 xa = x_v4.v[xp2]; uvec4 xb = x_v4.v[xp2 + 1u]; xp2 += 16u; DOT_PAIR16(xa, xb, acc2) }
+        if (cnt > 3u) { uvec4 xa = x_v4.v[xp3]; uvec4 xb = x_v4.v[xp3 + 1u]; xp3 += 16u; DOT_PAIR16(xa, xb, acc3) }
+        if (cnt > 4u) { uvec4 xa = x_v4.v[xp4]; uvec4 xb = x_v4.v[xp4 + 1u]; xp4 += 16u; DOT_PAIR16(xa, xb, acc4) }
+        if (cnt > 5u) { uvec4 xa = x_v4.v[xp5]; uvec4 xb = x_v4.v[xp5 + 1u]; xp5 += 16u; DOT_PAIR16(xa, xb, acc5) }
+        if (cnt > 6u) { uvec4 xa = x_v4.v[xp6]; uvec4 xb = x_v4.v[xp6 + 1u]; xp6 += 16u; DOT_PAIR16(xa, xb, acc6) }
+        if (cnt > 7u) { uvec4 xa = x_v4.v[xp7]; uvec4 xb = x_v4.v[xp7 + 1u]; xp7 += 16u; DOT_PAIR16(xa, xb, acc7) }
     }
 
     float gs = (p.gs_addr != 0ul) ? (F32BufRO(p.gs_addr).v[expert] * (1.0 / 2688.0)) : 1.0;
-    U16BufWO out_buf = U16BufWO(p.out_addr);
 
     FINISH_STORE(acc0, sk0)
     if (cnt > 1u) { FINISH_STORE(acc1, sk1) }
     if (cnt > 2u) { FINISH_STORE(acc2, sk2) }
     if (cnt > 3u) { FINISH_STORE(acc3, sk3) }
+    if (cnt > 4u) { FINISH_STORE(acc4, sk4) }
+    if (cnt > 5u) { FINISH_STORE(acc5, sk5) }
+    if (cnt > 6u) { FINISH_STORE(acc6, sk6) }
+    if (cnt > 7u) { FINISH_STORE(acc7, sk7) }
 }

@@ -132,42 +132,53 @@ void main() {
     } else {
         uint j = gl_WorkGroupID.x * 8u + sg_in_wg;
         if (j >= p.H) return;
-        uint row_g = expert * n + (j * 2u);
+        uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+        bool in_vram = (sb != 0ul);
+        uint row_g = in_vram ? (j * 2u) : (expert * n + (j * 2u));
         uint row_u = row_g + 1u;
-        U16BufRO x_buf = U16BufRO(p.x_addr);
-        UintBufRO w_buf = UintBufRO(p.w_addr);
-        U8BufRO s_buf = U8BufRO(p.s_addr);
-        uint x_base = s * p.K;
-        uint wpr = p.K >> 2u;
+
+        Uvec4BufRO x_v4 = Uvec4BufRO(p.x_addr);
+        Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x000000ul) : p.w_addr);
+        U8BufRO s_buf = U8BufRO(in_vram ? (sb + 0x510000ul) : p.s_addr);
+
+        uint x_v4_base = s * (p.K >> 3u);
+        uint v2_per_row = p.K >> 3u;
         uint gpr = p.K >> 5u;
-        uint wg_base = row_g * wpr;
-        uint wu_base = row_u * wpr;
+        uint wg_base = row_g * v2_per_row;
+        uint wu_base = row_u * v2_per_row;
         uint sg_base = row_g * gpr;
         uint su_base = row_u * gpr;
 
         float acc_g = 0.0;
         float acc_u = 0.0;
-        for (uint wi = lane; wi < wpr; wi += 32u) {
-            uint k0 = x_base + (wi << 2u);
-            float x0 = bf16_to_f32(x_buf.v[k0 + 0u]);
-            float x1 = bf16_to_f32(x_buf.v[k0 + 1u]);
-            float x2 = bf16_to_f32(x_buf.v[k0 + 2u]);
-            float x3 = bf16_to_f32(x_buf.v[k0 + 3u]);
+        for (uint wi = lane; wi < v2_per_row; wi += 32u) {
+            uvec4 xv = x_v4.v[x_v4_base + wi];
+            UNPACK_BF16_8(xv, x0, x1, x2, x3, x4, x5, x6, x7)
 
-            uint g = wi >> 3u;
-            uint pg = w_buf.v[wg_base + wi];
+            uint g = wi >> 2u;
+            uvec2 pg = w_v2.v[wg_base + wi];
             float sc_g = e8m0_to_f32(uint(s_buf.v[sg_base + g]));
-            acc_g += (x0 * e4m3_to_f32((pg >>  0u) & 0xFFu)
-                    + x1 * e4m3_to_f32((pg >>  8u) & 0xFFu)
-                    + x2 * e4m3_to_f32((pg >> 16u) & 0xFFu)
-                    + x3 * e4m3_to_f32((pg >> 24u) & 0xFFu)) * sc_g;
+            float dg = (x0 * e4m3_to_f32((pg.x >>  0u) & 0xFFu)
+                      + x1 * e4m3_to_f32((pg.x >>  8u) & 0xFFu)
+                      + x2 * e4m3_to_f32((pg.x >> 16u) & 0xFFu)
+                      + x3 * e4m3_to_f32((pg.x >> 24u) & 0xFFu))
+                     + (x4 * e4m3_to_f32((pg.y >>  0u) & 0xFFu)
+                      + x5 * e4m3_to_f32((pg.y >>  8u) & 0xFFu)
+                      + x6 * e4m3_to_f32((pg.y >> 16u) & 0xFFu)
+                      + x7 * e4m3_to_f32((pg.y >> 24u) & 0xFFu));
+            acc_g = fma(dg, sc_g, acc_g);
 
-            uint pu = w_buf.v[wu_base + wi];
+            uvec2 pu = w_v2.v[wu_base + wi];
             float sc_u = e8m0_to_f32(uint(s_buf.v[su_base + g]));
-            acc_u += (x0 * e4m3_to_f32((pu >>  0u) & 0xFFu)
-                    + x1 * e4m3_to_f32((pu >>  8u) & 0xFFu)
-                    + x2 * e4m3_to_f32((pu >> 16u) & 0xFFu)
-                    + x3 * e4m3_to_f32((pu >> 24u) & 0xFFu)) * sc_u;
+            float du = (x0 * e4m3_to_f32((pu.x >>  0u) & 0xFFu)
+                      + x1 * e4m3_to_f32((pu.x >>  8u) & 0xFFu)
+                      + x2 * e4m3_to_f32((pu.x >> 16u) & 0xFFu)
+                      + x3 * e4m3_to_f32((pu.x >> 24u) & 0xFFu))
+                     + (x4 * e4m3_to_f32((pu.y >>  0u) & 0xFFu)
+                      + x5 * e4m3_to_f32((pu.y >>  8u) & 0xFFu)
+                      + x6 * e4m3_to_f32((pu.y >> 16u) & 0xFFu)
+                      + x7 * e4m3_to_f32((pu.y >> 24u) & 0xFFu));
+            acc_u = fma(du, sc_u, acc_u);
         }
         acc_g = subgroupAdd(acc_g);
         acc_u = subgroupAdd(acc_u);

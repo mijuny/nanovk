@@ -712,25 +712,37 @@ fn handleGenerate(
     defer seen_counts.deinit(allocator);
     const seen_ptr: ?*const std.AutoHashMapUnmanaged(u32, u32) = if (s_cfg.hasPenalties()) &seen_counts else null;
 
-    // 1. Batched prefill (chunks of MAX_BATCH=8) with SSE keepalives
+    // 1. Batched prefill (chunks up to MAX_BATCH=30, final logits chunk <= MAX_LOGITS_BATCH=8) with SSE keepalives
     const t_pf_start = nowNs();
     var last_ka = t_pf_start;
     var first_tok: u32 = 0;
     var off: usize = cached_tokens;
     var pf_chunks: usize = 0;
+    const mtp_obs_start: usize = if (prompt_ids.len > inkling2_mtp.CTX_CAP) (prompt_ids.len - inkling2_mtp.CTX_CAP) else 0;
     while (off < prompt_ids.len) {
-        const n: usize = @min(inkling2.MAX_BATCH, prompt_ids.len - off);
+        const rem = prompt_ids.len - off;
+        const n: usize = if (rem <= inkling2.MAX_LOGITS_BATCH)
+            rem
+        else if (rem <= inkling2.MAX_BATCH)
+            rem - 1 // leave 1 final token for logits <= MAX_LOGITS_BATCH
+        else
+            inkling2.MAX_BATCH;
         const is_last = (off + n == prompt_ids.len);
+        const need_mtp_obs = use_mtp and (off + n > mtp_obs_start);
         const pos0: u32 = st.model.pos;
         const br = st.model.stepBatch(
             prompt_ids[off .. off + n],
             is_last,
             is_last and !greedy,
-            use_mtp,
+            need_mtp_obs,
             false,
         ) catch return;
         if (st.mtp) |m| {
-            m.observeAndStage(@intCast(n), @intCast(n), pos0) catch return;
+            if (need_mtp_obs) {
+                m.observeAndStage(@intCast(n), @intCast(n), pos0) catch return;
+            } else {
+                m.ctx_total = pos0 + @as(u32, @intCast(n));
+            }
         }
         if (st.cfg.enable_prefix_cache) {
             st.cached_ids.appendSlice(st.allocator, prompt_ids[off .. off + n]) catch {};
@@ -745,7 +757,11 @@ fn handleGenerate(
         }
         off += n;
         pf_chunks += 1;
-        if (pf_chunks % 16 == 0) _ = st.model.syncHotExperts();
+        if (st.model.hotCacheHasEmptySlots()) {
+            _ = st.model.syncHotExpertsCapped(96, 24);
+        } else if (pf_chunks % 4 == 0) {
+            _ = st.model.syncHotExpertsCapped(64, 16);
+        }
         if (stream and !is_ollama and !is_last) {
             const now = nowNs();
             if (now - last_ka >= 2_000_000_000) {
@@ -754,7 +770,7 @@ fn handleGenerate(
             }
         }
     }
-    _ = st.model.syncHotExperts();
+    _ = st.model.syncHotExpertsCapped(64, 24);
     const pf_ns = nowNs() - t_pf_start;
 
     // 2. Speculative decode loop (8-token Markov MTP + O(1) PromptLookupIndex)
@@ -888,9 +904,10 @@ fn handleGenerate(
     }
 
     var drafts: [inkling2_mtp.GAMMA]u32 = undefined;
-    var verify_buf: [inkling2.MAX_BATCH]u32 = undefined;
-    const default_gamma: u32 = 3;
+    var verify_buf: [inkling2.MAX_LOGITS_BATCH]u32 = undefined;
+    var cur_gamma: u32 = 3;
     var copy_streak: usize = 0;
+    var dec_rounds: usize = 0;
 
     while (!stopped and completion_tokens < max_tokens and st.model.pos + 8 < st.model.max_full_ctx) {
         const rem_budget: u32 = max_tokens - completion_tokens;
@@ -913,9 +930,9 @@ fn handleGenerate(
             }
         }
 
-        // Otherwise use Inkling 2's 8-token Markov MTP drafter
+        // Otherwise use Inkling 2's 8-token Markov MTP drafter (adaptive gamma 1..5)
         if (n_draft == 0 and use_mtp and rem_budget >= 2) {
-            const want_g: u32 = @min(default_gamma, rem_budget - 1);
+            const want_g: u32 = @min(cur_gamma, rem_budget - 1);
             st.mtp.?.draft(cur_tok, pos0, want_g, drafts[0..want_g]) catch break;
             for (0..want_g) |j| verify_buf[1 + j] = drafts[j];
             n_draft = want_g;
@@ -966,6 +983,15 @@ fn handleGenerate(
             copy_streak = if (n_acc >= 2) copy_streak + 1 else 0;
         } else {
             copy_streak = 0;
+            if (n_draft > 0) {
+                if (n_acc == n_draft) {
+                    cur_gamma = @min(cur_gamma + 1, 5);
+                } else if (n_acc == 0) {
+                    cur_gamma = if (cur_gamma > 1) cur_gamma - 1 else 1;
+                } else if (n_acc + 1 < n_draft) {
+                    cur_gamma = @max(n_acc + 1, 1);
+                }
+            }
         }
 
         const keep: u32 = 1 + n_acc;
@@ -978,7 +1004,12 @@ fn handleGenerate(
         }
         hist.appendSlice(allocator, verify_buf[0..keep]) catch {};
         st.lookup.indexUpTo(allocator, hist.items) catch {};
-        _ = st.model.syncHotExperts();
+        dec_rounds += 1;
+        if (st.model.hotCacheHasEmptySlots()) {
+            if (dec_rounds % 2 == 0) _ = st.model.syncHotExpertsCapped(48, 12);
+        } else if (dec_rounds % 6 == 0) {
+            _ = st.model.syncHotExpertsCapped(24, 6);
+        }
 
         // Emit accepted draft tokens
         for (0..n_acc) |j| {
@@ -1221,8 +1252,9 @@ fn handleGenerate(
     const gen_s = @as(f64, @floatFromInt(gen_ns)) / 1e9;
     const tok_s = if (gen_s > 0.0) @as(f64, @floatFromInt(completion_tokens)) / gen_s else 0.0;
     const acc_pct = if (total_drafted > 0) 100.0 * @as(f64, @floatFromInt(total_accepted)) / @as(f64, @floatFromInt(total_drafted)) else 0.0;
+    const hr = st.model.hotCacheHitRatePair();
     std.debug.print(
-        "[ink req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, spec={d:.1}% ng={d}/{d}, hot={d:.1}%) | finish={s}\n",
+        "[ink req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, spec={d:.1}% ng={d}/{d}, hot={d:.1}%/{d:.1}%) | finish={s}\n",
         .{
             req_id,
             prompt_ids.len,
@@ -1233,7 +1265,8 @@ fn handleGenerate(
             acc_pct,
             ng_accepted,
             ng_rounds,
-            st.model.hotCacheHitRatePct(),
+            hr.nvfp4,
+            hr.mxfp8,
             finish_reason,
         },
     );

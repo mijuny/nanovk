@@ -481,7 +481,13 @@ fn cmdInklingMtp(
     var anchor: u32 = 0;
     var off: usize = 0;
     while (off < prompt_ids.items.len) {
-        const n: usize = @min(inkling2.MAX_BATCH, prompt_ids.items.len - off);
+        const rem = prompt_ids.items.len - off;
+        const n: usize = if (rem <= inkling2.MAX_LOGITS_BATCH)
+            rem
+        else if (rem <= inkling2.MAX_BATCH)
+            rem - 1
+        else
+            inkling2.MAX_BATCH;
         const is_last = (off + n == prompt_ids.items.len);
         const pos0 = model.pos;
         const r = try model.stepBatch(prompt_ids.items[off .. off + n], is_last, false, true, false);
@@ -510,7 +516,7 @@ fn cmdInklingMtp(
     var obs_ns_sum: u64 = 0;
 
     var drafts: [inkling2_mtp.GAMMA]u32 = undefined;
-    var verify_buf: [inkling2.MAX_BATCH]u32 = undefined;
+    var verify_buf: [inkling2.MAX_LOGITS_BATCH]u32 = undefined;
 
     while (ntoks < max_tokens) {
         const num_draft: u32 = @min(max_tokens - ntoks, max_draft);

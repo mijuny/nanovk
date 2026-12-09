@@ -205,13 +205,14 @@ const MtpScratchLayout = struct {
             }
         }.next;
         var l: MtpScratchLayout = undefined;
+        const OB: u64 = inkling2.MAX_BATCH;
         l.x_bf16 = alloc(&off, BLOCK_SIZE * DIM * 2);
         l.normed_bf16 = alloc(&off, BLOCK_SIZE * DIM * 2);
-        l.ctx_bf16 = alloc(&off, BLOCK_SIZE * DIM * 2);
+        l.ctx_bf16 = alloc(&off, OB * DIM * 2);
         l.f_rnn_bf16 = alloc(&off, DIM * 2);
         l.q_bf16 = alloc(&off, BLOCK_SIZE * Q_DIM * 2);
-        l.k_bf16 = alloc(&off, BLOCK_SIZE * KV_DIM * 2);
-        l.v_bf16 = alloc(&off, BLOCK_SIZE * KV_DIM * 2);
+        l.k_bf16 = alloc(&off, OB * KV_DIM * 2);
+        l.v_bf16 = alloc(&off, OB * KV_DIM * 2);
         l.k_blk = alloc(&off, NUM_KV_HEADS * BLOCK_SIZE * HEAD_DIM * 2);
         l.v_blk = alloc(&off, NUM_KV_HEADS * BLOCK_SIZE * HEAD_DIM * 2);
         l.attn_out = alloc(&off, BLOCK_SIZE * Q_DIM * 2);

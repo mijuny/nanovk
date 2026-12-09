@@ -143,25 +143,34 @@ void main() {
     } else {
         uint m = gl_WorkGroupID.x * 8u + sg_in_wg;
         if (m >= p.M) return;
-        U16BufRO mid_buf = U16BufRO(p.mid_addr);
-        UintBufRO w_buf = UintBufRO(p.w_addr);
-        U8BufRO s_buf = U8BufRO(p.s_addr);
-        uint wpr = p.K >> 2u;
+        uint64_t sb = (p.cache_slot_addr != 0ul) ? U64BufRO(p.cache_slot_addr).v[expert] : 0ul;
+        bool in_vram = (sb != 0ul);
+        uint row = in_vram ? m : (expert * p.M + m);
+
+        Uvec4BufRO mid_v4 = Uvec4BufRO(p.mid_addr);
+        Uvec2BufRO w_v2 = Uvec2BufRO(in_vram ? (sb + 0x538800ul) : p.w_addr);
+        U8BufRO s_buf = U8BufRO(in_vram ? (sb + 0x7C0800ul) : p.s_addr);
+
+        uint v2_per_row = p.K >> 3u;
         uint gpr = p.K >> 5u;
-        uint row = expert * p.M + m;
-        uint x_base = sk * p.K;
-        uint w_base = row * wpr;
+        uint x_v4_base = sk * v2_per_row;
+        uint w_base = row * v2_per_row;
         uint s_base = row * gpr;
         float acc = 0.0;
-        for (uint wi = lane; wi < wpr; wi += 32u) {
-            uint packed = w_buf.v[w_base + wi];
-            float sc = e8m0_to_f32(uint(s_buf.v[s_base + (wi >> 3u)]));
-            uint k0 = x_base + (wi << 2u);
-            float d = bf16_to_f32(mid_buf.v[k0 + 0u]) * e4m3_to_f32((packed >>  0u) & 0xFFu)
-                    + bf16_to_f32(mid_buf.v[k0 + 1u]) * e4m3_to_f32((packed >>  8u) & 0xFFu)
-                    + bf16_to_f32(mid_buf.v[k0 + 2u]) * e4m3_to_f32((packed >> 16u) & 0xFFu)
-                    + bf16_to_f32(mid_buf.v[k0 + 3u]) * e4m3_to_f32((packed >> 24u) & 0xFFu);
-            acc += d * sc;
+        for (uint wi = lane; wi < v2_per_row; wi += 32u) {
+            uvec4 xv = mid_v4.v[x_v4_base + wi];
+            UNPACK_BF16_8(xv, x0, x1, x2, x3, x4, x5, x6, x7)
+            uvec2 pw = w_v2.v[w_base + wi];
+            float sc = e8m0_to_f32(uint(s_buf.v[s_base + (wi >> 2u)]));
+            float d = (x0 * e4m3_to_f32((pw.x >>  0u) & 0xFFu)
+                     + x1 * e4m3_to_f32((pw.x >>  8u) & 0xFFu)
+                     + x2 * e4m3_to_f32((pw.x >> 16u) & 0xFFu)
+                     + x3 * e4m3_to_f32((pw.x >> 24u) & 0xFFu))
+                    + (x4 * e4m3_to_f32((pw.y >>  0u) & 0xFFu)
+                     + x5 * e4m3_to_f32((pw.y >>  8u) & 0xFFu)
+                     + x6 * e4m3_to_f32((pw.y >> 16u) & 0xFFu)
+                     + x7 * e4m3_to_f32((pw.y >> 24u) & 0xFFu));
+            acc = fma(d, sc, acc);
         }
         float sum = subgroupAdd(acc);
         if (lane == 0u) {
