@@ -1778,6 +1778,22 @@ pub const Qwen4Model = struct {
             return 0;
         }
         if (p < 1024) return 0;
+        if (self.ctx.info.has_apple_frag_rc) {
+            if (S == 1) {
+                if (p >= 16384) return 4;
+                if (p >= 8192) return 3;
+                if (p >= 2048) return 2;
+                return 1;
+            }
+            if (S == 2) {
+                if (p >= 24576) return 4;
+                if (p >= 8192) return 3;
+                if (p >= 4096) return 2;
+                return 1;
+            }
+            if (p >= 2048) return 2;
+            return 1;
+        }
         if (S == 1) {
             if (p >= 8192) return 3;
             if (p >= 2048) return 2;
@@ -1796,6 +1812,15 @@ pub const Qwen4Model = struct {
         const cap: u32 = @min(@as(u32, 128), MAX_SPLIT_SLOTS / s_clamped);
         if (self.ctx.info.is_discrete) {
             const want: u32 = if (pos0 >= 32768) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else if (pos0 >= 768) 16 else 8;
+            return @min(want, cap);
+        }
+        if (self.ctx.info.has_apple_frag_rc) {
+            const want: u32 = if (S == 1)
+                (if (pos0 >= 16384) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else 16)
+            else if (S == 2)
+                (if (pos0 >= 24576) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 4096) 32 else 16)
+            else
+                (if (pos0 >= 2048) 32 else 16);
             return @min(want, cap);
         }
         const want: u32 = if (S == 1)
