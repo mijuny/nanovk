@@ -72,6 +72,7 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_attn_qk_rope_q8", .src = "src/backend/shaders/qwen4_attn_qk_rope_q8.comp" },
     .{ .name = "spv_qwen4_attn_sdpa", .src = "src/backend/shaders/qwen4_attn_sdpa.comp" },
     .{ .name = "spv_qwen4_attn_sdpa_q8", .src = "src/backend/shaders/qwen4_attn_sdpa_q8.comp" },
+    .{ .name = "spv_qwen4_attn_sdpa_q8_g13d", .src = "src/backend/shaders/qwen4_attn_sdpa_q8_g13d.comp" },
     .{ .name = "spv_qwen4_attn_flash", .src = "src/backend/shaders/qwen4_attn_flash.comp" },
     .{ .name = "spv_qwen4_attn_flash_q8", .src = "src/backend/shaders/qwen4_attn_flash_q8.comp" },
     .{ .name = "spv_qwen4_attn_flash_p", .src = "src/backend/shaders/qwen4_attn_flash_p.comp" },

@@ -59,6 +59,7 @@ const spv_attn_qk_rope align(4) = @embedFile("spv_qwen4_attn_qk_rope").*;
 const spv_attn_qk_rope_q8 align(4) = @embedFile("spv_qwen4_attn_qk_rope_q8").*;
 const spv_attn_sdpa align(4) = @embedFile("spv_qwen4_attn_sdpa").*;
 const spv_attn_sdpa_q8 align(4) = @embedFile("spv_qwen4_attn_sdpa_q8").*;
+const spv_attn_sdpa_q8_g13d align(4) = @embedFile("spv_qwen4_attn_sdpa_q8_g13d").*;
 const spv_attn_flash align(4) = @embedFile("spv_qwen4_attn_flash").*;
 const spv_attn_flash_q8 align(4) = @embedFile("spv_qwen4_attn_flash_q8").*;
 const spv_attn_flash_p align(4) = @embedFile("spv_qwen4_attn_flash_p").*;
@@ -1059,6 +1060,7 @@ pub const Pipelines = struct {
     attn_qk_rope_q8: vk_ctx.ComputePipeline,
     attn_sdpa: vk_ctx.ComputePipeline,
     attn_sdpa_q8: vk_ctx.ComputePipeline,
+    attn_sdpa_q8_g13d: ?vk_ctx.ComputePipeline,
     attn_flash: ?vk_ctx.ComputePipeline,
     attn_flash_q8: ?vk_ctx.ComputePipeline,
     moe_router: vk_ctx.ComputePipeline,
@@ -1174,6 +1176,10 @@ pub const Pipelines = struct {
             .attn_qk_rope_q8 = try ctx.createPipeline(&spv_attn_qk_rope_q8, @sizeOf(AttnQkRopeQ8Push)),
             .attn_sdpa = try ctx.createPipeline(&spv_attn_sdpa, @sizeOf(AttnSdpaPush)),
             .attn_sdpa_q8 = try ctx.createPipeline(&spv_attn_sdpa_q8, @sizeOf(AttnSdpaQ8Push)),
+            .attn_sdpa_q8_g13d = if (use_cm16 and ctx.info.has_apple_frag_rc and std.c.getenv("NANOVK_NO_SDPA_G13D") == null)
+                try ctx.createPipeline(&spv_attn_sdpa_q8_g13d, @sizeOf(AttnSdpaQ8Push))
+            else
+                null,
             .attn_flash = if (use_cm16) try ctx.createPipeline(
                 if (ctx.info.has_apple_frag_rc) &spv_attn_flash else &spv_attn_flash_p,
                 if (ctx.info.has_apple_frag_rc) @sizeOf(AttnFlashPush) else @sizeOf(AttnFlashQ8Push),
@@ -1277,6 +1283,7 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.attn_qk_rope_q8);
         ctx.destroyPipeline(self.attn_sdpa);
         ctx.destroyPipeline(self.attn_sdpa_q8);
+        if (self.attn_sdpa_q8_g13d) |p| ctx.destroyPipeline(p);
         if (self.attn_flash) |p| ctx.destroyPipeline(p);
         if (self.attn_flash_q8) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_router);
@@ -1781,14 +1788,14 @@ pub const Qwen4Model = struct {
         if (self.ctx.info.has_apple_frag_rc) {
             if (S == 1) {
                 if (p >= 16384) return 4;
-                if (p >= 8192) return 3;
+                if (p >= 4096) return 3;
                 if (p >= 2048) return 2;
                 return 1;
             }
             if (S == 2) {
-                if (p >= 24576) return 4;
-                if (p >= 8192) return 3;
-                if (p >= 4096) return 2;
+                if (p >= 16384) return 4;
+                if (p >= 4096) return 3;
+                if (p >= 2048) return 2;
                 return 1;
             }
             if (p >= 2048) return 2;
@@ -1815,10 +1822,8 @@ pub const Qwen4Model = struct {
             return @min(want, cap);
         }
         if (self.ctx.info.has_apple_frag_rc) {
-            const want: u32 = if (S == 1)
-                (if (pos0 >= 16384) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 2048) 32 else 16)
-            else if (S == 2)
-                (if (pos0 >= 24576) 128 else if (pos0 >= 8192) 64 else if (pos0 >= 4096) 32 else 16)
+            const want: u32 = if (S <= 2)
+                (if (pos0 >= 16384) 128 else if (pos0 >= 4096) 64 else if (pos0 >= 2048) 32 else 16)
             else
                 (if (pos0 >= 2048) 32 else 16);
             return @min(want, cap);
@@ -2902,7 +2907,16 @@ pub const Qwen4Model = struct {
                 .pos_addr = ctrl_addr,
             };
             if (use_split) {
-                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                if (self.pipes.attn_sdpa_q8_g13d) |pipe_g13d| {
+                    if (num_splits >= 32) {
+                        pc._pad = S;
+                        b.dispatch(pipe_g13d, &pc, ATTN_NKV, (S + 1) / 2, num_splits);
+                    } else {
+                        b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                    }
+                } else {
+                    b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                }
                 b.barrier();
                 pc.phase = 2;
                 b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NH, S, 1);
@@ -3217,7 +3231,16 @@ pub const Qwen4Model = struct {
                 .pos_addr = pos_addr,
             };
             if (use_split) {
-                b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                if (self.pipes.attn_sdpa_q8_g13d) |pipe_g13d| {
+                    if (num_splits >= 32) {
+                        pc._pad = S;
+                        b.dispatch(pipe_g13d, &pc, ATTN_NKV, (S + 1) / 2, num_splits);
+                    } else {
+                        b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                    }
+                } else {
+                    b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NKV, S, num_splits);
+                }
                 b.barrier();
                 pc.phase = 2;
                 b.dispatch(self.pipes.attn_sdpa_q8, &pc, ATTN_NH, S, 1);
