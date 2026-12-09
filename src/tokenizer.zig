@@ -193,22 +193,445 @@ pub fn nextPretokenEnd(text: []const u8, pos: usize) usize {
     return pos + ch0.len;
 }
 
+inline fn matchContractionEnd(text: []const u8, pos: usize) ?usize {
+    if (pos + 1 < text.len and text[pos] == '\'') {
+        const c1 = asciiLower(text[pos + 1]);
+        if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return pos + 2;
+        if (pos + 2 < text.len) {
+            const c2 = asciiLower(text[pos + 2]);
+            if ((c1 == 'r' and c2 == 'e') or
+                (c1 == 'v' and c2 == 'e') or
+                (c1 == 'l' and c2 == 'l'))
+            {
+                return pos + 3;
+            }
+        }
+    }
+    return null;
+}
+
+inline fn isO200kUpper(cp: u21) bool {
+    return utbl.isLetterOrMark(cp) and !utbl.isLower(cp);
+}
+
+inline fn isO200kLower(cp: u21) bool {
+    return utbl.isLetterOrMark(cp) and !utbl.isUpperOrTitle(cp);
+}
+
+fn matchO200kAlt1Core(text: []const u8, start: usize) ?usize {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    var p = start;
+    var last_b_in_a: ?usize = null;
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kUpper(ch.cp)) break;
+        if (isO200kLower(ch.cp)) last_b_in_a = p;
+        p += ch.len;
+    }
+    if (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (isO200kLower(ch.cp)) {
+            p += ch.len;
+            while (p < text.len) {
+                const c2 = decodeUtf8At(text, p);
+                if (!isO200kLower(c2.cp)) break;
+                p += c2.len;
+            }
+            return matchContractionEnd(text, p) orelse p;
+        }
+    }
+    if (last_b_in_a != null) {
+        return matchContractionEnd(text, p) orelse p;
+    }
+    return null;
+}
+
+fn matchO200kAlt2Core(text: []const u8, start: usize) ?usize {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    if (start >= text.len) return null;
+    const ch0 = decodeUtf8At(text, start);
+    if (!isO200kUpper(ch0.cp)) return null;
+    var p = start + ch0.len;
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kUpper(ch.cp)) break;
+        p += ch.len;
+    }
+    while (p < text.len) {
+        const ch = decodeUtf8At(text, p);
+        if (!isO200kLower(ch.cp)) break;
+        p += ch.len;
+    }
+    return matchContractionEnd(text, p) orelse p;
+}
+
+/// Exact pure-Zig scanner for Inkling-2-Mini / o200k_base pre-tokenizer regex:
+/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+/// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+/// |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+pub fn nextPretokenEndO200k(text: []const u8, pos: usize) usize {
+    if (pos >= text.len) return text.len;
+    const ch0 = decodeUtf8At(text, pos);
+    const can_prefix = (ch0.cp != '\r' and ch0.cp != '\n' and !utbl.isLetter(ch0.cp) and !utbl.isNumber(ch0.cp));
+
+    // Branch 1: optional non-\r\n\p{L}\p{N} prefix + A* B+ contraction?
+    if (can_prefix) {
+        if (matchO200kAlt1Core(text, pos + ch0.len)) |end| return end;
+    }
+    if (matchO200kAlt1Core(text, pos)) |end| return end;
+
+    // Branch 2: optional non-\r\n\p{L}\p{N} prefix + A+ B* contraction?
+    if (can_prefix) {
+        if (matchO200kAlt2Core(text, pos + ch0.len)) |end| return end;
+    }
+    if (matchO200kAlt2Core(text, pos)) |end| return end;
+
+    // Branch 3: \p{N}{1,3}
+    if (utbl.isNumber(ch0.cp)) {
+        var p = pos + ch0.len;
+        var cnt: usize = 1;
+        while (cnt < 3 and p < text.len) : (cnt += 1) {
+            const ch = decodeUtf8At(text, p);
+            if (!utbl.isNumber(ch.cp)) break;
+            p += ch.len;
+        }
+        return p;
+    }
+
+    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        var p = pos;
+        if (text[p] == ' ') p += 1;
+        if (p < text.len) {
+            const c_start = decodeUtf8At(text, p);
+            if (!utbl.isSpace(c_start.cp) and !utbl.isLetter(c_start.cp) and !utbl.isNumber(c_start.cp)) {
+                p += c_start.len;
+                while (p < text.len) {
+                    const ch = decodeUtf8At(text, p);
+                    if (utbl.isSpace(ch.cp) or utbl.isLetter(ch.cp) or utbl.isNumber(ch.cp)) break;
+                    p += ch.len;
+                }
+                while (p < text.len and (text[p] == '\r' or text[p] == '\n' or text[p] == '/')) : (p += 1) {}
+                return p;
+            }
+        }
+    }
+
+    // Branches 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+)
+    if (utbl.isSpace(ch0.cp)) {
+        var ws_end = pos;
+        var last_ws_start = pos;
+        var last_nl_end: ?usize = null;
+        while (ws_end < text.len) {
+            const ch = decodeUtf8At(text, ws_end);
+            if (!utbl.isSpace(ch.cp)) break;
+            last_ws_start = ws_end;
+            ws_end += ch.len;
+            if (ch.cp == '\r' or ch.cp == '\n') last_nl_end = ws_end;
+        }
+        if (last_nl_end) |nl_end| return nl_end;
+        if (ws_end == text.len) return ws_end;
+        if (last_ws_start > pos) return last_ws_start;
+        return ws_end;
+    }
+
+    return pos + ch0.len;
+}
+
+/// Build the inverse GPT-2 ByteLevel Unicode-to-byte table (codepoints 0..0x143 -> raw byte).
+fn buildByteLevelInvLut() [0x144]u8 {
+    var inv = [_]u8{0} ** 0x144;
+    var present = [_]bool{false} ** 256;
+    var b: usize = 33;
+    while (b <= 126) : (b += 1) {
+        inv[b] = @intCast(b);
+        present[b] = true;
+    }
+    b = 161;
+    while (b <= 172) : (b += 1) {
+        inv[b] = @intCast(b);
+        present[b] = true;
+    }
+    b = 174;
+    while (b <= 255) : (b += 1) {
+        inv[b] = @intCast(b);
+        present[b] = true;
+    }
+    var n: usize = 0;
+    for (0..256) |i| {
+        if (!present[i]) {
+            inv[256 + n] = @intCast(i);
+            n += 1;
+        }
+    }
+    return inv;
+}
+
+const BYTE_LEVEL_INV = buildByteLevelInvLut();
+
+fn decodeByteLevel(dst: []u8, utf8_tok: []const u8) ![]u8 {
+    var out_len: usize = 0;
+    var p: usize = 0;
+    while (p < utf8_tok.len) {
+        const ch = decodeUtf8At(utf8_tok, p);
+        p += ch.len;
+        if (ch.cp >= BYTE_LEVEL_INV.len) return error.InvalidByteLevelChar;
+        if (out_len >= dst.len) return error.BufferTooSmall;
+        dst[out_len] = BYTE_LEVEL_INV[ch.cp];
+        out_len += 1;
+    }
+    return dst[0..out_len];
+}
+
+pub const PreTokKind = enum {
+    qwen4,
+    o200k,
+};
+
 pub const Tokenizer = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    /// Raw byte slices for all 248,320 tokens (0..248043 BPE bytes, 248044..248319 special UTF-8)
+    /// Raw byte slices for all vocab tokens (base BPE bytes + special UTF-8)
     id_to_bytes: [][]const u8,
-    /// Base BPE byte sequence -> rank (0..248043)
+    /// Base BPE byte sequence -> token id (for tiktoken: also the merge rank)
     ranks: std.StringHashMapUnmanaged(u32),
-    /// Special token string -> id (248044..248319)
+    /// Optional HF BPE explicit merge pair ranks: (left_id << 32 | right_id) -> merge_rank
+    pair_ranks: ?std.AutoHashMapUnmanaged(u64, u32) = null,
+    /// Special token string -> id
     specials: std.StringHashMapUnmanaged(u32),
-    /// Single-byte direct LUT for bytes 0..255 -> rank
+    /// Single-byte direct LUT for bytes 0..255 -> token id
     byte_rank: [256]u32,
+    vocab_size: usize = VOCAB_SIZE,
+    base_vocab_size: usize = BASE_VOCAB_SIZE,
+    pretok: PreTokKind = .qwen4,
 
     pub fn initFromDir(allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
         var path_buf: [1024]u8 = undefined;
         const tik_path = try std.fmt.bufPrint(&path_buf, "{s}/tiktoken.model", .{model_dir});
-        return initFromTiktokenFile(allocator, tik_path);
+        return initFromTiktokenFile(allocator, tik_path) catch |err| {
+            if (err == error.FileOpenFailed) {
+                const hf_path = try std.fmt.bufPrint(&path_buf, "{s}/tokenizer.json", .{model_dir});
+                return initFromHfJsonFile(allocator, hf_path);
+            }
+            return err;
+        };
+    }
+
+    pub fn initFromHfJsonFile(allocator: std.mem.Allocator, json_path: []const u8) !Tokenizer {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        const raw = try readFileAll(allocator, json_path);
+        defer allocator.free(raw);
+
+        // Parse HuggingFace tokenizer.json (`added_tokens`, `model.vocab`, `model.merges`) via streaming Scanner.
+        var scanner = std.json.Scanner.initCompleteInput(allocator, raw);
+        defer scanner.deinit();
+
+        const ParsedSpecial = struct { id: u32, content: []u8 };
+        var added_list: std.ArrayList(ParsedSpecial) = .empty;
+        defer added_list.deinit(allocator);
+
+        var vocab_entries: std.ArrayList(struct { id: u32, bytes: []const u8 }) = .empty;
+        defer vocab_entries.deinit(allocator);
+        try vocab_entries.ensureTotalCapacity(allocator, 210_000);
+
+        var ranks: std.StringHashMapUnmanaged(u32) = .{};
+        try ranks.ensureTotalCapacity(aa, 210_000);
+
+        var pair_ranks: std.AutoHashMapUnmanaged(u64, u32) = .{};
+        try pair_ranks.ensureTotalCapacity(aa, 450_000);
+
+        var byte_rank: [256]u32 = [_]u32{0} ** 256;
+        var max_base_id: u32 = 0;
+        var max_id: u32 = 0;
+
+        // Contiguous arena slab for decoded token bytes (~2 MiB)
+        const slab = try aa.alloc(u8, 8 * 1024 * 1024);
+        var slab_pos: usize = 0;
+
+        const first_tok = try scanner.next();
+        if (first_tok != .object_begin) return error.InvalidTokenizerJson;
+
+        var dec_tmp: [4096]u8 = undefined;
+        while (true) {
+            const key_tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+            switch (key_tok) {
+                .object_end => break,
+                .string, .allocated_string => |key| {
+                    defer if (key_tok == .allocated_string) allocator.free(key);
+                    if (std.mem.eql(u8, key, "added_tokens")) {
+                        if ((try scanner.next()) != .array_begin) return error.InvalidTokenizerJson;
+                        while (true) {
+                            const elem = try scanner.next();
+                            if (elem == .array_end) break;
+                            if (elem != .object_begin) return error.InvalidTokenizerJson;
+                            var cur_id: ?u32 = null;
+                            var cur_content: ?[]u8 = null;
+                            while (true) {
+                                const fk = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                switch (fk) {
+                                    .object_end => break,
+                                    .string, .allocated_string => |fname| {
+                                        defer if (fk == .allocated_string) allocator.free(fname);
+                                        if (std.mem.eql(u8, fname, "id")) {
+                                            const vt = try scanner.next();
+                                            if (vt == .number) {
+                                                cur_id = try std.fmt.parseInt(u32, vt.number, 10);
+                                            }
+                                        } else if (std.mem.eql(u8, fname, "content")) {
+                                            const vt = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                            switch (vt) {
+                                                .string => |s| cur_content = try aa.dupe(u8, s),
+                                                .allocated_string => |s| {
+                                                    defer allocator.free(s);
+                                                    cur_content = try aa.dupe(u8, s);
+                                                },
+                                                else => {},
+                                            }
+                                        } else {
+                                            try scanner.skipValue();
+                                        }
+                                    },
+                                    else => return error.InvalidTokenizerJson,
+                                }
+                            }
+                            if (cur_id != null and cur_content != null) {
+                                if (cur_id.? > max_id) max_id = cur_id.?;
+                                try added_list.append(allocator, .{ .id = cur_id.?, .content = cur_content.? });
+                            }
+                        }
+                    } else if (std.mem.eql(u8, key, "model")) {
+                        if ((try scanner.next()) != .object_begin) return error.InvalidTokenizerJson;
+                        while (true) {
+                            const mk = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                            switch (mk) {
+                                .object_end => break,
+                                .string, .allocated_string => |mname| {
+                                    defer if (mk == .allocated_string) allocator.free(mname);
+                                    if (std.mem.eql(u8, mname, "vocab")) {
+                                        if ((try scanner.next()) != .object_begin) return error.InvalidTokenizerJson;
+                                        while (true) {
+                                            const vk = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                            switch (vk) {
+                                                .object_end => break,
+                                                .string, .allocated_string => |vstr| {
+                                                    defer if (vk == .allocated_string) allocator.free(vstr);
+                                                    const id_tok = try scanner.next();
+                                                    if (id_tok != .number) return error.InvalidTokenizerJson;
+                                                    const id = try std.fmt.parseInt(u32, id_tok.number, 10);
+                                                    const dec = try decodeByteLevel(&dec_tmp, vstr);
+                                                    if (slab_pos + dec.len > slab.len) return error.TokenizerSlabOverflow;
+                                                    const dst = slab[slab_pos .. slab_pos + dec.len];
+                                                    @memcpy(dst, dec);
+                                                    slab_pos += dec.len;
+                                                    try vocab_entries.append(allocator, .{ .id = id, .bytes = dst });
+                                                    try ranks.put(aa, dst, id);
+                                                    if (dec.len == 1) byte_rank[dec[0]] = id;
+                                                    if (id > max_base_id) max_base_id = id;
+                                                    if (id > max_id) max_id = id;
+                                                },
+                                                else => return error.InvalidTokenizerJson,
+                                            }
+                                        }
+                                    } else if (std.mem.eql(u8, mname, "merges")) {
+                                        if ((try scanner.next()) != .array_begin) return error.InvalidTokenizerJson;
+                                        var merge_rank: u32 = 0;
+                                        while (true) {
+                                            const mt = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                            switch (mt) {
+                                                .array_end => break,
+                                                .array_begin => {
+                                                    // ["left", "right"] format
+                                                    const t0 = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                                    defer if (t0 == .allocated_string) allocator.free(t0.allocated_string);
+                                                    const s0 = switch (t0) {
+                                                        .string => |s| s,
+                                                        .allocated_string => |s| s,
+                                                        else => return error.InvalidTokenizerJson,
+                                                    };
+                                                    const t1 = try scanner.nextAlloc(allocator, .alloc_if_needed);
+                                                    defer if (t1 == .allocated_string) allocator.free(t1.allocated_string);
+                                                    const s1 = switch (t1) {
+                                                        .string => |s| s,
+                                                        .allocated_string => |s| s,
+                                                        else => return error.InvalidTokenizerJson,
+                                                    };
+                                                    if ((try scanner.next()) != .array_end) return error.InvalidTokenizerJson;
+                                                    var d0_buf: [1024]u8 = undefined;
+                                                    var d1_buf: [1024]u8 = undefined;
+                                                    const d0 = try decodeByteLevel(&d0_buf, s0);
+                                                    const d1 = try decodeByteLevel(&d1_buf, s1);
+                                                    if (ranks.get(d0)) |l_id| {
+                                                        if (ranks.get(d1)) |r_id| {
+                                                            const pk: u64 = (@as(u64, l_id) << 32) | @as(u64, r_id);
+                                                            try pair_ranks.put(aa, pk, merge_rank);
+                                                        }
+                                                    }
+                                                    merge_rank += 1;
+                                                },
+                                                .string, .allocated_string => |s| {
+                                                    defer if (mt == .allocated_string) allocator.free(s);
+                                                    if (std.mem.indexOfScalar(u8, s, ' ')) |sp| {
+                                                        var d0_buf: [1024]u8 = undefined;
+                                                        var d1_buf: [1024]u8 = undefined;
+                                                        const d0 = try decodeByteLevel(&d0_buf, s[0..sp]);
+                                                        const d1 = try decodeByteLevel(&d1_buf, s[sp + 1 ..]);
+                                                        if (ranks.get(d0)) |l_id| {
+                                                            if (ranks.get(d1)) |r_id| {
+                                                                const pk: u64 = (@as(u64, l_id) << 32) | @as(u64, r_id);
+                                                                try pair_ranks.put(aa, pk, merge_rank);
+                                                            }
+                                                        }
+                                                    }
+                                                    merge_rank += 1;
+                                                },
+                                                else => return error.InvalidTokenizerJson,
+                                            }
+                                        }
+                                    } else {
+                                        try scanner.skipValue();
+                                    }
+                                },
+                                else => return error.InvalidTokenizerJson,
+                            }
+                        }
+                    } else {
+                        try scanner.skipValue();
+                    }
+                },
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+
+        const total_vocab: usize = @as(usize, max_id) + 1;
+        const base_vocab: usize = @as(usize, max_base_id) + 1;
+        const id_to_bytes = try aa.alloc([]const u8, total_vocab);
+        for (id_to_bytes) |*slot| slot.* = "";
+        for (vocab_entries.items) |ve| {
+            id_to_bytes[ve.id] = ve.bytes;
+        }
+
+        var specials: std.StringHashMapUnmanaged(u32) = .{};
+        try specials.ensureTotalCapacity(aa, @intCast(@max(added_list.items.len, 64)));
+        for (added_list.items) |sp| {
+            id_to_bytes[sp.id] = sp.content;
+            specials.putAssumeCapacity(sp.content, sp.id);
+        }
+
+        return Tokenizer{
+            .allocator = allocator,
+            .arena = arena,
+            .id_to_bytes = id_to_bytes,
+            .ranks = ranks,
+            .pair_ranks = pair_ranks,
+            .specials = specials,
+            .byte_rank = byte_rank,
+            .vocab_size = total_vocab,
+            .base_vocab_size = base_vocab,
+            .pretok = .o200k,
+        };
     }
 
     pub fn initFromTiktokenFile(allocator: std.mem.Allocator, tiktoken_path: []const u8) !Tokenizer {
@@ -291,8 +714,8 @@ pub const Tokenizer = struct {
     /// Look up special token at exact prefix `text[pos..]`. Only called when `text[pos] == '<'`.
     fn matchSpecialAt(self: *const Tokenizer, text: []const u8, pos: usize) ?struct { id: u32, len: usize } {
         if (text[pos] != '<') return null;
-        // All special tokens start with '<' and end with '>' with length <= 28 bytes.
-        const max_end = @min(text.len, pos + 32);
+        // All special tokens start with '<' and end with '>' with length <= 38 bytes.
+        const max_end = @min(text.len, pos + 40);
         const rel_gt = std.mem.indexOfScalar(u8, text[pos..max_end], '>') orelse return null;
         const cand = text[pos .. pos + rel_gt + 1];
         if (self.specials.get(cand)) |id| {
@@ -301,33 +724,80 @@ pub const Tokenizer = struct {
         return null;
     }
 
-    /// Encode a single pre-tokenized byte piece via tiktoken rank-ordered BPE.
+    /// Encode a single pre-tokenized byte piece via tiktoken rank-ordered BPE or HF explicit-pair BPE.
     fn encodePiece(self: *const Tokenizer, piece: []const u8, out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
         if (piece.len == 0) return;
         if (piece.len == 1) {
             try out.append(allocator, self.byte_rank[piece[0]]);
             return;
         }
-        if (self.ranks.get(piece)) |id| {
-            try out.append(allocator, id);
-            return;
+        if (self.pair_ranks == null) {
+            if (self.ranks.get(piece)) |id| {
+                try out.append(allocator, id);
+                return;
+            }
         }
 
-        // Rank-ordered BPE merge loop (stack buffer for typical pieces <= 256 bytes, heap fallback for long strings).
+        // BPE merge loop (stack buffer for typical pieces <= 256 bytes, heap fallback for long strings).
         const NO_RANK: u32 = std.math.maxInt(u32);
         var stack_pos: [260]usize = undefined;
         var stack_rank: [260]u32 = undefined;
+        var stack_ids: [260]u32 = undefined;
         const heap_alloc = piece.len + 1 > stack_pos.len;
         const pos_buf: []usize = if (heap_alloc) try allocator.alloc(usize, piece.len + 1) else stack_pos[0 .. piece.len + 1];
         defer if (heap_alloc) allocator.free(pos_buf);
         const rank_buf: []u32 = if (heap_alloc) try allocator.alloc(u32, piece.len + 1) else stack_rank[0 .. piece.len + 1];
         defer if (heap_alloc) allocator.free(rank_buf);
+        const id_buf: []u32 = if (heap_alloc) try allocator.alloc(u32, piece.len + 1) else stack_ids[0 .. piece.len + 1];
+        defer if (heap_alloc) allocator.free(id_buf);
 
         var n_parts: usize = piece.len + 1;
         for (0..n_parts) |i| {
             pos_buf[i] = i;
             rank_buf[i] = NO_RANK;
+            if (i < piece.len) id_buf[i] = self.byte_rank[piece[i]];
         }
+        if (self.pair_ranks) |pr| {
+            if (n_parts >= 3) {
+                for (0..n_parts - 2) |i| {
+                    const pk: u64 = (@as(u64, id_buf[i]) << 32) | @as(u64, id_buf[i + 1]);
+                    rank_buf[i] = pr.get(pk) orelse NO_RANK;
+                }
+            }
+            while (n_parts > 2) {
+                var min_rank: u32 = NO_RANK;
+                var min_idx: usize = 0;
+                for (0..n_parts - 2) |i| {
+                    const r = rank_buf[i];
+                    if (r < min_rank) {
+                        min_rank = r;
+                        min_idx = i;
+                    }
+                }
+                if (min_rank == NO_RANK) break;
+
+                const rem = min_idx + 1;
+                std.mem.copyForwards(usize, pos_buf[rem .. n_parts - 1], pos_buf[rem + 1 .. n_parts]);
+                std.mem.copyForwards(u32, rank_buf[rem .. n_parts - 1], rank_buf[rem + 1 .. n_parts]);
+                std.mem.copyForwards(u32, id_buf[rem .. n_parts - 1], id_buf[rem + 1 .. n_parts]);
+                n_parts -= 1;
+
+                id_buf[min_idx] = self.ranks.get(piece[pos_buf[min_idx]..pos_buf[min_idx + 1]]).?;
+                if (min_idx > 0) {
+                    const pk: u64 = (@as(u64, id_buf[min_idx - 1]) << 32) | @as(u64, id_buf[min_idx]);
+                    rank_buf[min_idx - 1] = pr.get(pk) orelse NO_RANK;
+                }
+                rank_buf[min_idx] = if (min_idx + 2 < n_parts) blk: {
+                    const pk: u64 = (@as(u64, id_buf[min_idx]) << 32) | @as(u64, id_buf[min_idx + 1]);
+                    break :blk pr.get(pk) orelse NO_RANK;
+                } else NO_RANK;
+            }
+            for (0..n_parts - 1) |i| {
+                try out.append(allocator, id_buf[i]);
+            }
+            return;
+        }
+
         if (n_parts >= 3) {
             for (0..n_parts - 2) |i| {
                 rank_buf[i] = self.ranks.get(piece[pos_buf[i]..pos_buf[i + 2]]) orelse NO_RANK;
@@ -375,7 +845,10 @@ pub const Tokenizer = struct {
     fn encodeOrdinary(self: *const Tokenizer, text: []const u8, out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextPretokenEnd(text, pos);
+            const end = switch (self.pretok) {
+                .qwen4 => nextPretokenEnd(text, pos),
+                .o200k => nextPretokenEndO200k(text, pos),
+            };
             try self.encodePiece(text[pos..end], out, allocator);
             pos = end;
         }
@@ -425,7 +898,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn tokenBytes(self: *const Tokenizer, id: u32) []const u8 {
-        if (id >= VOCAB_SIZE) return "";
+        if (id >= self.vocab_size) return "";
         return self.id_to_bytes[id];
     }
 
@@ -433,7 +906,7 @@ pub const Tokenizer = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         for (ids) |id| {
-            if (skip_special and id >= BASE_VOCAB_SIZE) continue;
+            if (skip_special and id >= self.base_vocab_size) continue;
             try out.appendSlice(allocator, self.tokenBytes(id));
         }
         return out.toOwnedSlice(allocator);

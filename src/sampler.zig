@@ -73,6 +73,129 @@ pub const FilteredDist = struct {
     }
 };
 
+/// Build the exact filtered probability distribution from softcapped F32 logits (e.g. Inkling-2-Mini).
+pub fn buildFilteredDistF32(
+    logits_f32: []const f32,
+    cfg: SampleConfig,
+    seen_counts: ?*const std.AutoHashMapUnmanaged(u32, u32),
+) FilteredDist {
+    var dist = FilteredDist{};
+    const vocab = logits_f32.len;
+    if (vocab == 0) return dist;
+
+    if (cfg.temperature <= 0.0) {
+        var best_id: u32 = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        const has_pen = cfg.hasPenalties() and seen_counts != null and seen_counts.?.count() > 0;
+        for (logits_f32, 0..) |v_in, i| {
+            var v = v_in;
+            if (has_pen) {
+                if (seen_counts.?.get(@intCast(i))) |cnt| v = applyPenalties(v, cnt, cfg);
+            }
+            if (v > best_val) {
+                best_val = v;
+                best_id = @intCast(i);
+            }
+        }
+        dist.cands[0] = .{ .id = best_id, .val = 1.0 };
+        dist.len = 1;
+        return dist;
+    }
+
+    const k_cap: usize = if (cfg.top_k > 0 and cfg.top_k < FilteredDist.MAX_CANDS)
+        @intCast(cfg.top_k)
+    else
+        FilteredDist.MAX_CANDS;
+
+    var count: usize = 0;
+    var min_val: f32 = std.math.inf(f32);
+    var min_idx: usize = 0;
+    const has_pen = cfg.hasPenalties() and seen_counts != null and seen_counts.?.count() > 0;
+
+    for (logits_f32, 0..) |v_in, i| {
+        var v = v_in;
+        if (std.math.isNan(v)) continue;
+        if (!has_pen) {
+            if (count == k_cap and v <= min_val) continue;
+        } else {
+            if (seen_counts.?.get(@intCast(i))) |cnt| v = applyPenalties(v, cnt, cfg);
+            if (count == k_cap and v <= min_val) continue;
+        }
+
+        if (count < k_cap) {
+            dist.cands[count] = .{ .id = @intCast(i), .val = v };
+            if (v < min_val) {
+                min_val = v;
+                min_idx = count;
+            }
+            count += 1;
+        } else {
+            dist.cands[min_idx] = .{ .id = @intCast(i), .val = v };
+            min_val = dist.cands[0].val;
+            min_idx = 0;
+            for (1..count) |j| {
+                if (dist.cands[j].val < min_val) {
+                    min_val = dist.cands[j].val;
+                    min_idx = j;
+                }
+            }
+        }
+    }
+
+    if (count == 0) {
+        dist.cands[0] = .{ .id = 0, .val = 1.0 };
+        dist.len = 1;
+        return dist;
+    }
+
+    std.mem.sort(Cand, dist.cands[0..count], {}, struct {
+        fn cmp(_: void, a: Cand, b: Cand) bool {
+            return a.val > b.val;
+        }
+    }.cmp);
+
+    const inv_t = 1.0 / cfg.temperature;
+    const max_l = dist.cands[0].val;
+    var sum_p: f32 = 0.0;
+    for (0..count) |i| {
+        const p = @exp((dist.cands[i].val - max_l) * inv_t);
+        dist.cands[i].val = p;
+        sum_p += p;
+    }
+    const inv_sum = 1.0 / sum_p;
+    for (0..count) |i| dist.cands[i].val *= inv_sum;
+
+    var kept = count;
+    if (cfg.min_p > 0.0 and kept > 1) {
+        const thresh = dist.cands[0].val * cfg.min_p;
+        var k: usize = 1;
+        while (k < kept and dist.cands[k].val >= thresh) : (k += 1) {}
+        kept = k;
+    }
+
+    if (cfg.top_p > 0.0 and cfg.top_p < 1.0 and kept > 1) {
+        var cum: f32 = 0.0;
+        var k: usize = 0;
+        while (k < kept) : (k += 1) {
+            cum += dist.cands[k].val;
+            if (cum >= cfg.top_p) {
+                k += 1;
+                break;
+            }
+        }
+        if (k < kept) kept = k;
+    }
+
+    var renorm: f32 = 0.0;
+    for (0..kept) |i| renorm += dist.cands[i].val;
+    if (renorm > 0.0) {
+        const inv_r = 1.0 / renorm;
+        for (0..kept) |i| dist.cands[i].val *= inv_r;
+    }
+    dist.len = kept;
+    return dist;
+}
+
 /// Build the exact filtered probability distribution (penalties -> top_k -> temperature softmax -> min_p -> top_p)
 /// from raw BF16 logits in O(V) single-pass partial selection (<0.2 ms for V=248,320 on M1 Ultra!).
 pub fn buildFilteredDist(

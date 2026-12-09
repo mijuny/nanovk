@@ -495,7 +495,7 @@ const ScratchLayout = struct {
         l.final_norm_bf16 = alloc(&off, B * DIM * 2);
         l.taps_bf16 = alloc(&off, 4 * B * DIM * 2);
         l.logits_bf16 = alloc(&off, B * VOCAB_PADDED * 2);
-        l.logits_f32 = alloc(&off, VOCAB_UNPADDED * 4);
+        l.logits_f32 = alloc(&off, B * VOCAB_UNPADDED * 4);
         l.out_tok = alloc(&off, B * 4);
         l.out_val = alloc(&off, B * 4);
         l.total_size = off;
@@ -1860,7 +1860,7 @@ pub const Inkling2Model = struct {
 
                 const arg_pc = ArgmaxSoftcapPush{
                     .logits_bf16 = self.sAddr(self.sl.logits_bf16),
-                    .logits_f32 = if (write_logits_f32 and S == 1) self.sAddr(self.sl.logits_f32) else 0,
+                    .logits_f32 = if (write_logits_f32) self.sAddr(self.sl.logits_f32) else 0,
                     .out_tok_addr = self.sAddr(self.sl.out_tok),
                     .out_val_addr = self.sAddr(self.sl.out_val),
                     .vocab_size = VOCAB_UNPADDED,
@@ -1871,8 +1871,8 @@ pub const Inkling2Model = struct {
                     b.barrierComputeToTransfer();
                     b.copyBuf(sbuf, self.sl.out_tok, self.scratch, self.sl.out_tok, @as(u64, S) * 4);
                     b.copyBuf(sbuf, self.sl.out_val, self.scratch, self.sl.out_val, @as(u64, S) * 4);
-                    if (write_logits_f32 and S == 1) {
-                        b.copyBuf(sbuf, self.sl.logits_f32, self.scratch, self.sl.logits_f32, @as(u64, VOCAB_UNPADDED) * 4);
+                    if (write_logits_f32) {
+                        b.copyBuf(sbuf, self.sl.logits_f32, self.scratch, self.sl.logits_f32, @as(u64, S) * @as(u64, VOCAB_UNPADDED) * 4);
                     }
                 }
             }
@@ -1912,8 +1912,24 @@ pub const Inkling2Model = struct {
     }
 
     pub fn logitsF32Slice(self: *const Inkling2Model) []const f32 {
+        return self.logitsF32Row(0);
+    }
+
+    pub fn logitsF32Row(self: *const Inkling2Model, row: usize) []const f32 {
         const ptr: [*]const f32 = @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.logits_f32))));
-        return ptr[0..VOCAB_UNPADDED];
+        const base = row * VOCAB_UNPADDED;
+        return ptr[base .. base + VOCAB_UNPADDED];
+    }
+
+    pub fn vramAllocatedBytes(self: *const Inkling2Model) u64 {
+        var total: u64 = self.store.vram_alloc_bytes;
+        if (self.vram_scratch) |vs| total += vs.size;
+        if (!self.kv_slab.is_host_visible) total += self.kv_slab.size;
+        if (!self.conv_slab.is_host_visible) total += self.conv_slab.size;
+        if (!self.conv_hist_slab.is_host_visible) total += self.conv_hist_slab.size;
+        if (!self.rel_proj_slab.is_host_visible) total += self.rel_proj_slab.size;
+        if (self.hot_cache) |*hc| total += hc.total_vram_bytes;
+        return total;
     }
 
     pub fn profileComponents(self: *Inkling2Model) !void {

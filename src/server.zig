@@ -5,6 +5,8 @@ const qwen4 = @import("models/qwen4.zig");
 const qwen4_ane = @import("models/qwen4_ane.zig");
 const tok_mod = @import("tokenizer.zig");
 const chat_mod = @import("chat_template.zig");
+const inkling_chat = @import("inkling_chat_template.zig");
+const inkling_server = @import("inkling_server.zig");
 const sampler = @import("sampler.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
 
@@ -3229,7 +3231,24 @@ fn runBatchedLoop(st: *ServerState, req_alloc: std.mem.Allocator, listen_fd: c_i
     }
 }
 
+fn isInklingModelDir(allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    var path_buf: [1024]u8 = undefined;
+    const cfg_path = std.fmt.bufPrint(&path_buf, "{s}/config.json", .{model_dir}) catch return false;
+    const path_z = allocator.dupeZ(u8, cfg_path) catch return false;
+    defer allocator.free(path_z);
+    const fd = c.open(path_z.ptr, c.O_RDONLY);
+    if (fd < 0) return false;
+    defer _ = c.close(fd);
+    var head: [4096]u8 = undefined;
+    const n = c.read(fd, &head, head.len);
+    if (n <= 0) return false;
+    return std.mem.indexOf(u8, head[0..@intCast(n)], "\"inkling2_loop\"") != null;
+}
+
 pub fn runServer(allocator: std.mem.Allocator, cfg_in: ServeConfig) !void {
+    if (isInklingModelDir(allocator, cfg_in.model_dir)) {
+        return inkling_server.runInklingServer(allocator, cfg_in);
+    }
     var cfg = cfg_in;
     if (cfg.max_batch_slots < 1) cfg.max_batch_slots = 1;
     if (cfg.max_batch_slots > qwen4.MAX_SLOTS) cfg.max_batch_slots = qwen4.MAX_SLOTS;
@@ -3395,6 +3414,10 @@ test "ZeroingAllocator wipes memory on free" {
     for (backing[0.."sensitive-patient-token".len]) |b| {
         try std.testing.expectEqual(@as(u8, 0), b);
     }
+}
+
+comptime {
+    _ = inkling_chat;
 }
 
 test "readHttpRequest preserves method and path across split-packet body realloc" {
