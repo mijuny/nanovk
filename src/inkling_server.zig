@@ -1785,7 +1785,11 @@ pub fn runInklingServer(allocator: std.mem.Allocator, cfg: server_mod.ServeConfi
     defer st.prefix_cache.deinit(&ctx);
     defer st.cached_ids.deinit(allocator);
 
-    _ = c.signal(c.SIGPIPE, c.SIG_IGN);
+    std.posix.sigaction(std.posix.SIG.PIPE, &.{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
 
     const listen_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
     if (listen_fd < 0) return error.SocketFailed;
