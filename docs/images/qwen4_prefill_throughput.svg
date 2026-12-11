@@ -12,7 +12,7 @@
   .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1038" height="493" rx="12" ry="12"/>
-<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux, v0.8.0)</text>
+<text class="title" x="76" y="38">Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux, v0.9.0)</text>
 <text class="subtitle" x="76" y="60">GPU VK_KHR_cooperative_matrix (128-bit MoE/FlashAttn + C=16 WY GDN -24.4%) + 370-Handle Dual-ANE Q/gate/o_proj Split</text>
 <rect x="76"  y="76" width="12" height="12" rx="3" fill="#6e7681"/>
 <text class="leg" x="94"  y="86.5">M2 S=16 baseline</text>
@@ -21,7 +21,7 @@
 <rect x="380" y="76" width="12" height="12" rx="3" fill="#a371f7"/>
 <text class="leg" x="398" y="86.5">GPU + Dual-ANE (S=512)</text>
 <rect x="576" y="76" width="12" height="12" rx="3" fill="#d2a8ff"/>
-<text class="leg" x="594" y="86.5">v0.8.0 (1,092.0 tok/s · 21K 701.4 tok/s)</text>
+<text class="leg" x="594" y="86.5">v0.9.0 (1,092.0 tok/s · 21K 701.4 tok/s)</text>
 
 <!-- Y axis: 0..1150, y=416..117 (0.26 px per tok/s) -->
 <line x1="76" y1="416.0" x2="1004" y2="416.0" stroke="#484f58" stroke-width="1"/>
@@ -98,7 +98,7 @@
 
 <rect x="926" y="132.1" width="48" height="283.9" rx="5" fill="#d2a8ff"/>
 <text class="val" x="950" y="124.1" text-anchor="middle">1,092.0</text>
-<text class="x1" x="950" y="438" text-anchor="middle">v0.8.0</text>
+<text class="x1" x="950" y="438" text-anchor="middle">v0.9.0</text>
 <text class="x2" x="950" y="454" text-anchor="middle">370-ANE+WY</text>
 
 <line x1="76" y1="112.0" x2="76" y2="416.0" stroke="#484f58" stroke-width="1.2"/>

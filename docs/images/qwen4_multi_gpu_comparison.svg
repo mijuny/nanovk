@@ -16,7 +16,7 @@
   .foot { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1078" height="583" rx="12" ry="12"/>
-<text class="title" x="28" y="34">nanovk v0.8.0+ — One Pure-Vulkan Binary Across All 4 GPU Vendors (5 GPUs)</text>
+<text class="title" x="28" y="34">nanovk v0.9.0 — One Pure-Vulkan Binary Across All 4 GPU Vendors (5 GPUs)</text>
 <text class="subtitle" x="28" y="54">Qwen4-35B-A3B (Q4 MoE + Q8_0 KV + Pre-Rec CBs + 1-Submit MTP + 128-Split SDPA + Micro-Batching) · 111 Embedded GLSL 460 Shaders</text>
 
 <!-- 5-GPU Legend (2 clean rows) -->

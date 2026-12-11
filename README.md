@@ -6,11 +6,11 @@
 
 ---
 
-## Multi-Vendor Cross-Platform Summary (`v0.8.0+`)
+## Multi-Vendor Cross-Platform Summary (`v0.9.0`)
 
 One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inkling-2-Mini** (NVFP4/MXFP8 MoE) across **all four GPU vendors** (5 architectures) on Linux:
 
-![nanovk v0.8.0 Multi-GPU Comparison](docs/images/qwen4_multi_gpu_comparison.svg)
+![nanovk v0.9.0 Multi-GPU Comparison](docs/images/qwen4_multi_gpu_comparison.svg)
 
 | Workload (`Qwen4-35B-A3B`) | NVIDIA RTX 5090 32 GB (Full VRAM) | Apple M1 Ultra 64 GB (UMA + Dual-ANE) | AMD RX 9060 XT 16 GB (Mesa RADV Wave32) | Intel Arc B390 23 GB (Xe3 / Mesa ANV) | NVIDIA RTX 3070 Ti 8 GB (VRAM + PCIe 4.0) |
 |---|---:|---:|---:|---:|---:|
@@ -31,7 +31,7 @@ One pure-Vulkan binary running **Qwen4-35B-A3B** (Q4 MoE + Q8_0 KV) and **Inklin
 
 All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Borealis Vulkan ICD, `AGX_HOIST_ADDR=1 AGX_SMART_WAITS=1`) with **100% bit-exact greedy parity** verified between plain decode (`S=1`) and speculative MTP / hybrid suffix-lookup decode (`GEN == MTP`) in both BF16 KV and Q8_0 KV modes.
 
-| Model & Workload | `nanovk` v0.8.0 | Baseline Comparison | Speedup | Parity / Accuracy |
+| Model & Workload | `nanovk` v0.9.0 | Baseline Comparison | Speedup | Parity / Accuracy |
 |---|---:|---|---:|---|
 | **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`/`0.6`, 96K Q8 KV) | **171.3 / 171.1 tok/s** (`5.84 ms/tok`) | `mlx-lm` Qwen4 MTP (`18.17 tok/s`) | **9.43x** | `100%` spec accept (`ng=378/35`), lossless rejection |
 | **Qwen4-35B-A3B** Live SSE Long-Distance File Edit (`8,329` ctx, Q8 KV) | **125.96 tok/s** (`7.94 ms/tok`) | `v0.3.0` 4K window (missed) | **~1.20x** | `98.4%` spec accept (`ng=369/35`, ~7.8K tokens back) |
@@ -75,7 +75,7 @@ Measured on Arch/Omarchy Linux (`valimo`: Threadripper PRO 3995WX, 62 GiB RAM, *
 
 Measured on Linux x86_64 with a single **NVIDIA GeForce RTX 5090 32 GB** (Blackwell SM 120, 170 SMs, 1,792 GB/s GDDR7, 96 MB L2). With `>= 20 GiB` free VRAM, `nanovk` automatically places all 40 trunk MoE layers, MTP, Q8_0 KV cache, and BF16 logits directly in `DEVICE_LOCAL` VRAM while keeping Layer-1 51B Per-Layer Embeddings zero-copy `mmap`-backed with background page warmup:
 
-| Model & Workload (`Qwen4-35B-A3B`, Full VRAM) | Initial Port (`v0.5.0`) | Unified `main` (`v0.8.0`) | Gain / Notes |
+| Model & Workload (`Qwen4-35B-A3B`, Full VRAM) | Initial Port (`v0.5.0`) | Unified `main` (`v0.9.0`) | Gain / Notes |
 |---|---:|---:|---|
 | **GPU-only `S=512` Prefill (`coopmat` Tensor Core)** | 2,188.7 tok/s (`NO_COOPMAT`) | **7,811.0 tok/s** (`65.55 ms`) | **3.57x**, `BK=64` 8-sg GEMM + 1,024-WG `gdn_delta_p`, `next_tok=271`, `cos=0.9709` |
 | **CLI Built-in MTP (`gamma=1`, 511 tok, pre-recorded CBs)** | 219.15 tok/s (`9.01 ms/rd`) | **361.92 tok/s** (`2.76 ms/tok`) | **+65.1%**, `verify=5.47 ms/rd`, `99.2%` accept, `255/255` exact parity |
@@ -146,9 +146,9 @@ Measured on Arch/Omarchy Linux (`tuli`: ASUS ExpertBook B9406CAA, Intel Core Ult
 
 ![Qwen4-35B-A3B 512-Token Prefill Progression on Apple M1 Ultra (Linux)](docs/images/qwen4_prefill_throughput.svg)
 
-### Live OpenAI/Ollama/SSE Server Progression on M1 Ultra (`v0.1.0` -> `v0.8.0+`, `--max-ctx 98304 --kv-q8`)
+### Live OpenAI/Ollama/SSE Server Progression on M1 Ultra (`v0.1.0` -> `v0.9.0`, `--max-ctx 98304 --kv-q8`)
 
-| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` (`32K` BF16) | `v0.3.0` (`32K` BF16) | `v0.4.0` (`96K` Q8_0) | `v0.5.0` (`96K` Q8_0) | `v0.8.0+` (370 Dual-ANE + C=16 WY GDN + G13D 128-Split `coopmat`) |
+| Live HTTP/SSE Workload (`:8098`) | `v0.1.0` (`32K` BF16) | `v0.3.0` (`32K` BF16) | `v0.4.0` (`96K` Q8_0) | `v0.5.0` (`96K` Q8_0) | `v0.9.0` (370 Dual-ANE + C=16 WY GDN + G13D 128-Split `coopmat`) |
 |---|---:|---:|---:|---:|---:|
 | Direct code / Ollama `/api/chat` (SSE/JSON) | 67.9 tok/s (`0.65 s`) | 106.73 tok/s (`0.287 s`) | 109.81 tok/s (`0.282 s`) | 109.8 tok/s | **112.1 tok/s** Ollama / **109.8** Code (`110.3` CLI MTP, `82.9` S=1) |
 | Tool call (`temp=0.6`, `prompt=175`, SSE) | 71.9 tok/s (`1.64 s`) | 107.61 tok/s | **109.19 tok/s** | **109.2 tok/s** | **109.2 tok/s** (OpenAI `/v1` + Ollama `/api`) |
@@ -269,7 +269,7 @@ sequenceDiagram
 ```text
 .
 ├── build.zig                    # Zig 0.16 build + automatic glslc SPIR-V compilation & embedding
-├── build.zig.zon                # v0.8.0
+├── build.zig.zon                # v0.9.0
 ├── LICENSE                      # MIT
 ├── docs/images/                 # Cross-platform & progression SVG benchmark charts
 ├── scripts/
@@ -466,7 +466,7 @@ curl -s http://127.0.0.1:8098/api/chat \
 | **M13 (`v0.7.0`)** | `5781520` | **All 4 GPU Vendors Unified — Intel Arc Xe3 (Panther Lake / Mesa ANV) + Cross-Vendor UMA/Slab Refinements (107 Shaders, 5 GPUs):** added 16 dedicated Intel Xe3 `8x16x16` BF16 XMX prefill & native `SIMD16` decode shaders (`*_xmx.comp` / `*_xmx16.comp`), chunkwise WY XMX GatedDeltaNet (`C=32`, 2.9x faster), `TILE_T=32` MoE grouping for `S=512` & `S>=8` verify/multi-batch, GQA-4 shared `Br=16` FlashAttention XMX (`-29%`), overlapped 512-tok NVMe PLE prefetch, variable `subgroupSizeControl` (`createPipelineSubgroup16()`), `nanovk xmx-test` (**1,021.5 tok/s** `S=512` prefill, **44.1 tok/s** MTP `gamma=2`, **48.6 tok/s** Ollama JSON, **33.6 → 80.7 agg tok/s** `B=1..8` = ~92% LPDDR5x roofline on Intel Arc B390), plus exact-sized `>= 64 MiB` + `128 MiB` UMA/host slabs and `HOST_CACHED` UMA preference benefiting all platforms (**7.99 s** cold server load, **106.4 tok/s** Q8 MTP & **112.1 tok/s** live Ollama `/api/chat` on M1 Ultra; **789.1 tok/s** prefill, **52.8 tok/s** MTP, **59.4 tok/s** Ollama JSON & **5.60 s** CLI load on RTX 3070 Ti) |
 | **M14 (`v0.8.0`)** | `f8ad9f9` | **Long-Context 128-Split Discrete SDPA + 8-Slot Rolling PrefixCache + Apple M1 Ultra Dual-ANE 370-Handle Split & `C=16` WY GDN (109 Shaders):** (1) Discrete long-context (`32K-128K`) overhaul: expanded `qwen4_attn_sdpa{_q8}.comp` `s_m`/`s_l` to 128 splits and overlapped K/V/scale loads before `subgroupAdd`/`exp`, expanded `attn_split` to 512 slots (`8.13 MiB`) and `step_cbs`/`multi_cbs` to 6 buckets scaling discrete GPUs to `32/64/128` splits at `2K/8K/32K+`, expanded `PrefixCache` from 3 to 8 live rolling checkpoints (`sys_end` + latest turn + 5 historical turns), and routed discrete `17..48`-tok incremental remainders at `>= 16K` ctx to GQA Split-KV `stepBatch` (**131.5-137.4 tok/s** at `112K-114K` ctx = **3.6x**, **204-253 tok/s** at `37K-51K`, **151-166 tok/s** at `84K`, and **296.2 ms** `84.5K` 1-turn rewind TTFT = **96.5x** on RTX 5090 32 GB); (2) Apple M1 Ultra Dual-ANE & G13D prefill overhaul: column-split `attn_q` + `attn_output_gate` run symmetrically across both level-5 ANEs and overlapped with FlashAttention, 50/50 GPU + Dual-ANE `o_proj` with NEON fused `sigmoid(gate)` packing (370 handles), 128-bit `uvec4` loads in MoE GEMMs & `qwen4_attn_flash_q8` (`-13%`), `<= 16 KiB` `C=16` Chunkwise WY GDN (`qwen4_gdn_wy_prep_g13d.comp` + `qwen4_gdn_chunk_g13d.comp`, `-24.4%` GDN), and `uma_cutoff=24` (**1,088-1,092 tok/s** `S=512` Dual-ANE prefill, **701.4 tok/s** / `30.09 s` live `21.1K` cold prefill = `+13.3%` vs `v0.7.0`, and `370 ms` 44-tok prefill at `17.7K` = `+14%`) |
 | **M15** | `295f4ac` | **Native Inkling-2-Mini OpenAI/Ollama Server + Hybrid Discrete Optimization (Rounds 1 & 2):** added HuggingFace ByteLevel `tokenizer.json` streaming loader + o200k Unicode pretokenizer (`Lu|Lt`/`Ll` tables), exact Inkling-2 chat template + streaming thinking/JSON tool-call parser (`src/inkling_chat_template.zig`), auto-dispatched native OpenAI `/v1` + Ollama `/api` server (`src/inkling_server.zig`), dual-pool `InklingHotExpertCache` (88% `L00..L19` NVFP4 + 12% `L20..L22` MXFP8), vectorized & CSR expert-persistent `S=256` L1-cached batched NVFP4/MXFP8 MoE (`SLIDING_RING=1280`, max `gy=128`), adaptive Markov MTP gamma (`1..5`), GPU top-K candidate compaction in `inkling_argmax_softcap.comp` (8 KiB vs 3.2 MiB PCIe), and a 6-slot rolling live `InklingPrefixCache` + 2-slot pinned-RAM `KvArchive` (`32 KiB/tok` for the 8 full-attention visits; **105.3 tok/s** cold `3.1K` prefill, **20.1-21.2 tok/s** live hybrid decode, **8.6-13.2 ms** save / **18.0-18.6 ms** restore, **535 ms** `2.46K` agent CLI TTFT = **48.1x** on RTX 5090 8.2 GiB hybrid VRAM + PCIe x8) |
-| **M16** | `184fe5a` | **Apple G13D `16×16×16` GQA-8 128-Split `coopmat` FlashDecoding (111 Shaders):** scaled Apple G13D `sdpaNumSplits()` to `64/128` splits at `8K/16K+` (`S=1`) and `24K+` (`S=2`) and added dedicated `<= 16 KiB` (`16,320 B`, 2 WGs/core) `simd_matrix_fmadd32` Split-KV shaders `qwen4_attn_sdpa_q8_g13d.comp` & BF16 twin `qwen4_attn_sdpa_g13d.comp` (strictly gated on `has_apple_frag_rc` with zero discrete/Xe3 diff, multi-slot-safe `dispatchAttnSdpaMulti`, and `nanovk xmx-test` parity + 40K microbench): **`10× FullAttn @ 40K` (`S=2` Q8_0) `16.49 → 6.12 ms` (`2.69x`)** and `S=1` `9.19 → 5.98 ms` (`1.54x`), lifting live Apple M1 Ultra `:8098` decode to **77.81 tok/s** @ `17.2K` (`+20.2%`), **88.29 tok/s** @ `20.5K` (3/3 needle recall), **64.3–73.6 tok/s** @ `40.6K` Q8_0 (**`+45.6%–60.0%`**), **76.15 tok/s** @ `25.6K` BF16 (3/3 recall), and **1,062 ms** `40K` 1-turn rewind (**71.5x**), with `cos=1.000000` isolated parity and `64/64` CLI bit-exactness |
+| **M16 (`v0.9.0`)** | `184fe5a` | **Apple G13D `16×16×16` GQA-8 128-Split `coopmat` FlashDecoding (111 Shaders):** scaled Apple G13D `sdpaNumSplits()` to `64/128` splits at `8K/16K+` (`S=1`) and `24K+` (`S=2`) and added dedicated `<= 16 KiB` (`16,320 B`, 2 WGs/core) `simd_matrix_fmadd32` Split-KV shaders `qwen4_attn_sdpa_q8_g13d.comp` & BF16 twin `qwen4_attn_sdpa_g13d.comp` (strictly gated on `has_apple_frag_rc` with zero discrete/Xe3 diff, multi-slot-safe `dispatchAttnSdpaMulti`, and `nanovk xmx-test` parity + 40K microbench): **`10× FullAttn @ 40K` (`S=2` Q8_0) `16.49 → 6.12 ms` (`2.69x`)** and `S=1` `9.19 → 5.98 ms` (`1.54x`), lifting live Apple M1 Ultra `:8098` decode to **77.81 tok/s** @ `17.2K` (`+20.2%`), **88.29 tok/s** @ `20.5K` (3/3 needle recall), **64.3–73.6 tok/s** @ `40.6K` Q8_0 (**`+45.6%–60.0%`**), **76.15 tok/s** @ `25.6K` BF16 (3/3 recall), and **1,062 ms** `40K` 1-turn rewind (**71.5x**), with `cos=1.000000` isolated parity and `64/64` CLI bit-exactness |
 
 ---
 
