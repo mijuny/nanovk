@@ -338,6 +338,7 @@ const VisitCache = struct {
 };
 
 pub const Pipelines = struct {
+    use_simd16: bool,
     rms_norm: vk_ctx.ComputePipeline,
     qmm_affine4: vk_ctx.ComputePipeline,
     qmm_affine4_s8: vk_ctx.ComputePipeline,
@@ -350,19 +351,37 @@ pub const Pipelines = struct {
     rel_attn: vk_ctx.ComputePipeline,
     moe_router: vk_ctx.ComputePipeline,
     moe_gate_up: vk_ctx.ComputePipeline,
+    moe_gate_up_nvfp4: ?vk_ctx.ComputePipeline,
     moe_down_combine: vk_ctx.ComputePipeline,
+    moe_down_combine_nvfp4: ?vk_ctx.ComputePipeline,
     moe_group: vk_ctx.ComputePipeline,
     moe_gate_up_batched: vk_ctx.ComputePipeline,
+    moe_gate_up_batched_nvfp4: ?vk_ctx.ComputePipeline,
     moe_down_batched: vk_ctx.ComputePipeline,
+    moe_down_batched_nvfp4: ?vk_ctx.ComputePipeline,
     argmax_softcap: vk_ctx.ComputePipeline,
 
     fn init(ctx: *const vk_ctx.VkCtx) !Pipelines {
+        const use_simd16 = !ctx.info.has_coop_mat_16x16 and !ctx.info.has_coop_mat_8x16 and
+            ctx.info.vendor_id == 0x8086 and !ctx.info.is_discrete and
+            ctx.info.min_subgroup_size <= 16 and ctx.info.max_subgroup_size >= 16 and
+            std.c.getenv("NANOVK_NO_SIMD16") == null;
         return .{
+            .use_simd16 = use_simd16,
             .rms_norm = try ctx.createPipeline(&spv_rms_norm, @sizeOf(RmsNormPush)),
-            .qmm_affine4 = try ctx.createPipeline(&spv_qmm_affine4, @sizeOf(QmmAffine4Push)),
-            .qmm_affine4_s8 = try ctx.createPipeline(&spv_qmm_affine4_s8, @sizeOf(QmmAffine4Push)),
+            .qmm_affine4 = if (use_simd16)
+                try ctx.createPipelineSubgroup16(&spv_qmm_affine4, @sizeOf(QmmAffine4Push))
+            else
+                try ctx.createPipeline(&spv_qmm_affine4, @sizeOf(QmmAffine4Push)),
+            .qmm_affine4_s8 = if (use_simd16)
+                try ctx.createPipelineSubgroup16(&spv_qmm_affine4_s8, @sizeOf(QmmAffine4Push))
+            else
+                try ctx.createPipeline(&spv_qmm_affine4_s8, @sizeOf(QmmAffine4Push)),
             .embed_affine4 = try ctx.createPipeline(&spv_embed_affine4, @sizeOf(EmbedAffine4Push)),
-            .depth_attn = try ctx.createPipeline(&spv_depth_attn, @sizeOf(DepthAttnPush)),
+            .depth_attn = if (use_simd16)
+                try ctx.createPipelineSubgroup16(&spv_depth_attn, @sizeOf(DepthAttnPush))
+            else
+                try ctx.createPipeline(&spv_depth_attn, @sizeOf(DepthAttnPush)),
             .msg_down = try ctx.createPipeline(&spv_msg_down, @sizeOf(MsgDownPush)),
             .msg_apply = try ctx.createPipeline(&spv_msg_apply, @sizeOf(MsgApplyPush)),
             .sconv = try ctx.createPipeline(&spv_sconv, @sizeOf(SconvPush)),
@@ -370,10 +389,14 @@ pub const Pipelines = struct {
             .rel_attn = try ctx.createPipeline(&spv_rel_attn, @sizeOf(RelAttnPush)),
             .moe_router = try ctx.createPipeline(&spv_moe_router, @sizeOf(MoeRouterPush)),
             .moe_gate_up = try ctx.createPipeline(&spv_moe_gate_up, @sizeOf(MoeGateUpPush)),
+            .moe_gate_up_nvfp4 = if (use_simd16) try ctx.createPipelineSubgroup16(&spv_moe_gate_up, @sizeOf(MoeGateUpPush)) else null,
             .moe_down_combine = try ctx.createPipeline(&spv_moe_down_combine, @sizeOf(MoeDownCombinePush)),
+            .moe_down_combine_nvfp4 = if (use_simd16) try ctx.createPipelineSubgroup16(&spv_moe_down_combine, @sizeOf(MoeDownCombinePush)) else null,
             .moe_group = try ctx.createPipeline(&spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeBatchedPush)),
+            .moe_gate_up_batched_nvfp4 = if (use_simd16) try ctx.createPipelineSubgroup16(&spv_moe_gate_up_batched, @sizeOf(MoeBatchedPush)) else null,
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeBatchedPush)),
+            .moe_down_batched_nvfp4 = if (use_simd16) try ctx.createPipelineSubgroup16(&spv_moe_down_batched, @sizeOf(MoeBatchedPush)) else null,
             .argmax_softcap = try ctx.createPipeline(&spv_argmax_softcap, @sizeOf(ArgmaxSoftcapPush)),
         };
     }
@@ -391,10 +414,14 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.rel_attn);
         ctx.destroyPipeline(self.moe_router);
         ctx.destroyPipeline(self.moe_gate_up);
+        if (self.moe_gate_up_nvfp4) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_down_combine);
+        if (self.moe_down_combine_nvfp4) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_group);
         ctx.destroyPipeline(self.moe_gate_up_batched);
+        if (self.moe_gate_up_batched_nvfp4) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.moe_down_batched);
+        if (self.moe_down_batched_nvfp4) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.argmax_softcap);
     }
 };
@@ -1848,18 +1875,19 @@ pub const Inkling2Model = struct {
         const g_pc = QmmAffine4Push{ .x_addr = q_x_addr, .w_addr = lw.gate_proj.w, .s_addr = lw.gate_proj.s, .b_addr = lw.gate_proj.b, .y_addr = self.sAddr(self.sl.gate_proj_out), .M = Q_DIM, .K = DIM, .group_size = 64, .S = S };
         const s_pc = QmmAffine4Push{ .x_addr = q_x_addr, .w_addr = lw.sink_proj.w, .s_addr = lw.sink_proj.s, .b_addr = lw.sink_proj.b, .y_addr = self.sAddr(self.sl.sink_proj_out), .M = NUM_HEADS, .K = DIM, .group_size = 64, .S = S };
         const qmm_pipe = if (S <= 1) self.pipes.qmm_affine4 else self.pipes.qmm_affine4_s8;
-        b.dispatch(qmm_pipe, &q_pc, (Q_DIM + 3) / 4, qmm_gy, 1);
-        b.dispatch(qmm_pipe, &k_pc, (KV_DIM + 3) / 4, qmm_gy, 1);
-        b.dispatch(qmm_pipe, &v_pc, (KV_DIM + 3) / 4, qmm_gy, 1);
-        b.dispatch(qmm_pipe, &r_pc, (R_DIM + 3) / 4, qmm_gy, 1);
-        b.dispatch(qmm_pipe, &g_pc, (Q_DIM + 3) / 4, qmm_gy, 1);
-        b.dispatch(qmm_pipe, &s_pc, (NUM_HEADS + 3) / 4, qmm_gy, 1);
+        const rpw: u32 = if (self.pipes.use_simd16) 8 else 4;
+        b.dispatch(qmm_pipe, &q_pc, (Q_DIM + rpw - 1) / rpw, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &k_pc, (KV_DIM + rpw - 1) / rpw, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &v_pc, (KV_DIM + rpw - 1) / rpw, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &r_pc, (R_DIM + rpw - 1) / rpw, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &g_pc, (Q_DIM + rpw - 1) / rpw, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &s_pc, (NUM_HEADS + rpw - 1) / rpw, qmm_gy, 1);
 
         if (lw.is_full) {
             const kd_pc = QmmAffine4Push{ .x_addr = k_x_addr, .w_addr = lw.k_sconv_proj.w, .s_addr = lw.k_sconv_proj.s, .b_addr = lw.k_sconv_proj.b, .y_addr = self.sAddr(self.sl.k_dyn_w), .M = 32, .K = DIM, .group_size = 64, .S = S };
             const vd_pc = QmmAffine4Push{ .x_addr = v_x_addr, .w_addr = lw.v_sconv_proj.w, .s_addr = lw.v_sconv_proj.s, .b_addr = lw.v_sconv_proj.b, .y_addr = self.sAddr(self.sl.v_dyn_w), .M = 32, .K = DIM, .group_size = 64, .S = S };
-            b.dispatch(qmm_pipe, &kd_pc, 8, qmm_gy, 1);
-            b.dispatch(qmm_pipe, &vd_pc, 8, qmm_gy, 1);
+            b.dispatch(qmm_pipe, &kd_pc, (32 + rpw - 1) / rpw, qmm_gy, 1);
+            b.dispatch(qmm_pipe, &vd_pc, (32 + rpw - 1) / rpw, qmm_gy, 1);
         }
         b.barrier();
 
@@ -1949,7 +1977,7 @@ pub const Inkling2Model = struct {
             .group_size = 64,
             .S = S,
         };
-        b.dispatch(qmm_pipe, &o_pc, (DIM + 3) / 4, qmm_gy, 1);
+        b.dispatch(qmm_pipe, &o_pc, (DIM + rpw - 1) / rpw, qmm_gy, 1);
         b.barrier();
 
         // 9. post_attention_convolution + block boundary / residual update
@@ -2065,7 +2093,7 @@ pub const Inkling2Model = struct {
 
         const moe_mode: u32 = if (lw.is_mxfp8) 1 else 0;
         if (S > 1) {
-            // CSR expert-persistent batched NVFP4 + MXFP8 MoE: loads each active expert's weights ONCE into L1/L2!
+            // MXFP8 reduces across 32 lanes. Only the NVFP4 path can use SIMD16.
             const grp_pc = MoeGroupPush{
                 .idx_addr = self.sAddr(self.sl.top8_idx),
                 .tiles_addr = self.sAddr(self.sl.moe_tiles),
@@ -2093,7 +2121,8 @@ pub const Inkling2Model = struct {
                 .mode = moe_mode,
             };
             const gu_gx: u32 = if (lw.is_mxfp8) (INTERMEDIATE + 7) / 8 else (2 * INTERMEDIATE + 31) / 32;
-            b.dispatch(self.pipes.moe_gate_up_batched, &gu_b, gu_gx, max_active, 1);
+            const gu_pipe = if (!lw.is_mxfp8) (self.pipes.moe_gate_up_batched_nvfp4 orelse self.pipes.moe_gate_up_batched) else self.pipes.moe_gate_up_batched;
+            b.dispatch(gu_pipe, &gu_b, gu_gx, max_active, 1);
             b.barrier();
 
             const dn_b = MoeBatchedPush{
@@ -2111,7 +2140,8 @@ pub const Inkling2Model = struct {
                 .mode = moe_mode,
             };
             const dn_gx: u32 = if (lw.is_mxfp8) (DIM + 7) / 8 else (DIM + 31) / 32;
-            b.dispatch(self.pipes.moe_down_batched, &dn_b, dn_gx, max_active, 1);
+            const dn_pipe = if (!lw.is_mxfp8) (self.pipes.moe_down_batched_nvfp4 orelse self.pipes.moe_down_batched) else self.pipes.moe_down_batched;
+            b.dispatch(dn_pipe, &dn_b, dn_gx, max_active, 1);
             b.barrier();
         } else {
             const gu_pc = MoeGateUpPush{
@@ -2128,7 +2158,8 @@ pub const Inkling2Model = struct {
                 .cache_slot_addr = c_slots,
             };
             const gu_gx: u32 = if (lw.is_mxfp8) (INTERMEDIATE + 7) / 8 else (2 * INTERMEDIATE + 31) / 32;
-            b.dispatch(self.pipes.moe_gate_up, &gu_pc, gu_gx, TOP_K, S);
+            const gu_pipe = if (!lw.is_mxfp8) (self.pipes.moe_gate_up_nvfp4 orelse self.pipes.moe_gate_up) else self.pipes.moe_gate_up;
+            b.dispatch(gu_pipe, &gu_pc, gu_gx, TOP_K, S);
             b.barrier();
 
             const dn_pc = MoeDownCombinePush{
@@ -2146,7 +2177,8 @@ pub const Inkling2Model = struct {
                 .cache_slot_addr = c_slots,
             };
             const dn_gx: u32 = if (lw.is_mxfp8) (DIM + 7) / 8 else (DIM + 31) / 32;
-            b.dispatch(self.pipes.moe_down_combine, &dn_pc, dn_gx, TOP_K, S);
+            const dn_pipe = if (!lw.is_mxfp8) (self.pipes.moe_down_combine_nvfp4 orelse self.pipes.moe_down_combine) else self.pipes.moe_down_combine;
+            b.dispatch(dn_pipe, &dn_pc, dn_gx, TOP_K, S);
             b.barrier();
         }
 
@@ -2349,7 +2381,8 @@ pub const Inkling2Model = struct {
                     .S = S,
                 };
                 const qmm_lm_pipe = if (S <= 1) self.pipes.qmm_affine4 else self.pipes.qmm_affine4_s8;
-                b.dispatch(qmm_lm_pipe, &lm_pc, (VOCAB_UNPADDED + 3) / 4, qmm_gy, 1);
+                const lm_rpw: u32 = if (self.pipes.use_simd16) 8 else 4;
+                b.dispatch(qmm_lm_pipe, &lm_pc, (VOCAB_UNPADDED + lm_rpw - 1) / lm_rpw, qmm_gy, 1);
                 b.barrier();
 
                 const use_cands = (cand_window > 0.0);
@@ -2490,6 +2523,7 @@ pub const Inkling2Model = struct {
         // Per-component breakdown for S=1 and S=8
         for ([_]u32{ 1, 8 }) |bs| {
             const qmm_pipe = if (bs <= 1) self.pipes.qmm_affine4 else self.pipes.qmm_affine4_s8;
+            const rpw: u32 = if (self.pipes.use_simd16) 8 else 4;
             const gy: u32 = (bs + 7) / 8;
             {
                 const t0 = nowNs();
@@ -2505,14 +2539,14 @@ pub const Inkling2Model = struct {
                         const g_pc = QmmAffine4Push{ .x_addr = self.sAddr(self.sl.q_in_bf16), .w_addr = lw.gate_proj.w, .s_addr = lw.gate_proj.s, .b_addr = lw.gate_proj.b, .y_addr = self.sAddr(self.sl.gate_proj_out), .M = Q_DIM, .K = DIM, .group_size = 64, .S = bs };
                         const s_pc = QmmAffine4Push{ .x_addr = self.sAddr(self.sl.q_in_bf16), .w_addr = lw.sink_proj.w, .s_addr = lw.sink_proj.s, .b_addr = lw.sink_proj.b, .y_addr = self.sAddr(self.sl.sink_proj_out), .M = NUM_HEADS, .K = DIM, .group_size = 64, .S = bs };
                         const o_pc = QmmAffine4Push{ .x_addr = self.sAddr(self.sl.attn_out), .w_addr = lw.o_proj.w, .s_addr = lw.o_proj.s, .b_addr = lw.o_proj.b, .y_addr = self.sAddr(self.sl.o_proj_out), .M = DIM, .K = Q_DIM, .group_size = 64, .S = bs };
-                        b.dispatch(qmm_pipe, &q_pc, (Q_DIM + 3) / 4, gy, 1);
-                        b.dispatch(qmm_pipe, &k_pc, (KV_DIM + 3) / 4, gy, 1);
-                        b.dispatch(qmm_pipe, &v_pc, (KV_DIM + 3) / 4, gy, 1);
-                        b.dispatch(qmm_pipe, &r_pc, (R_DIM + 3) / 4, gy, 1);
-                        b.dispatch(qmm_pipe, &g_pc, (Q_DIM + 3) / 4, gy, 1);
-                        b.dispatch(qmm_pipe, &s_pc, (NUM_HEADS + 3) / 4, gy, 1);
+                        b.dispatch(qmm_pipe, &q_pc, (Q_DIM + rpw - 1) / rpw, gy, 1);
+                        b.dispatch(qmm_pipe, &k_pc, (KV_DIM + rpw - 1) / rpw, gy, 1);
+                        b.dispatch(qmm_pipe, &v_pc, (KV_DIM + rpw - 1) / rpw, gy, 1);
+                        b.dispatch(qmm_pipe, &r_pc, (R_DIM + rpw - 1) / rpw, gy, 1);
+                        b.dispatch(qmm_pipe, &g_pc, (Q_DIM + rpw - 1) / rpw, gy, 1);
+                        b.dispatch(qmm_pipe, &s_pc, (NUM_HEADS + rpw - 1) / rpw, gy, 1);
                         b.barrier();
-                        b.dispatch(qmm_pipe, &o_pc, (DIM + 3) / 4, gy, 1);
+                        b.dispatch(qmm_pipe, &o_pc, (DIM + rpw - 1) / rpw, gy, 1);
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -2532,9 +2566,11 @@ pub const Inkling2Model = struct {
                         const dn_pc = MoeDownCombinePush{ .mid_addr = self.sAddr(self.sl.moe_mid), .w_addr = lw.down_w, .s_addr = lw.down_s, .gs_addr = lw.down_gs, .idx_addr = self.sAddr(self.sl.top8_idx), .rw_addr = self.sAddr(self.sl.top8_w), .out_addr = self.sAddr(self.sl.moe_down_tmp), .M = DIM, .K = INTERMEDIATE, .top_k = TOP_K, .mode = mode };
                         const gu_gx: u32 = if (lw.is_mxfp8) (INTERMEDIATE + 7) / 8 else (2 * INTERMEDIATE + 31) / 32;
                         const dn_gx: u32 = if (lw.is_mxfp8) (DIM + 7) / 8 else (DIM + 31) / 32;
-                        b.dispatch(self.pipes.moe_gate_up, &gu_pc, gu_gx, TOP_K, bs);
+                        const gu_p = if (!lw.is_mxfp8) (self.pipes.moe_gate_up_nvfp4 orelse self.pipes.moe_gate_up) else self.pipes.moe_gate_up;
+                        const dn_p = if (!lw.is_mxfp8) (self.pipes.moe_down_combine_nvfp4 orelse self.pipes.moe_down_combine) else self.pipes.moe_down_combine;
+                        b.dispatch(gu_p, &gu_pc, gu_gx, TOP_K, bs);
                         b.barrier();
-                        b.dispatch(self.pipes.moe_down_combine, &dn_pc, dn_gx, TOP_K, bs);
+                        b.dispatch(dn_p, &dn_pc, dn_gx, TOP_K, bs);
                         b.barrier();
                     }
                     try b.submitAndWait();
@@ -2549,7 +2585,7 @@ pub const Inkling2Model = struct {
                     try b.begin();
                     const lm_pc = QmmAffine4Push{ .x_addr = self.sAddr(self.sl.final_norm_bf16), .w_addr = self.lm_head.w, .s_addr = self.lm_head.s, .b_addr = self.lm_head.b, .y_addr = self.sAddr(self.sl.logits_bf16), .M = VOCAB_UNPADDED, .K = DIM, .group_size = 64, .S = bs };
                     const arg_pc = ArgmaxSoftcapPush{ .logits_bf16 = self.sAddr(self.sl.logits_bf16), .logits_f32 = 0, .out_tok_addr = self.sAddr(self.sl.out_tok), .out_val_addr = self.sAddr(self.sl.out_val), .vocab_size = VOCAB_UNPADDED, .softcap = 30.0 };
-                    b.dispatch(qmm_pipe, &lm_pc, (VOCAB_UNPADDED + 3) / 4, gy, 1);
+                    b.dispatch(qmm_pipe, &lm_pc, (VOCAB_UNPADDED + rpw - 1) / rpw, gy, 1);
                     b.barrier();
                     b.dispatch(self.pipes.argmax_softcap, &arg_pc, bs, 1, 1);
                     try b.submitAndWait();

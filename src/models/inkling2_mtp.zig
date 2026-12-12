@@ -794,7 +794,8 @@ pub const Inkling2Mtp = struct {
             .S = 1,
             .flags = 1, // write f32
         };
-        b.dispatch(lm_pipe, &lm_pc, (VOCAB + 3) / 4, gy_gam, 1);
+        const lm_rpw: u32 = if (self.target.pipes.use_simd16) 8 else 4;
+        b.dispatch(lm_pipe, &lm_pc, (VOCAB + lm_rpw - 1) / lm_rpw, gy_gam, 1);
         b.dispatch(self.pipes.bf16_gemm, &ft_pc, (3 * MARKOV_RANK + 3) / 4, 1, 1);
         b.barrier();
 

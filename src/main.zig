@@ -595,6 +595,43 @@ fn cmdInklingMtp(
     std.debug.print("\n", .{});
 }
 
+test "Qwen4 prefill chunk boundaries and backend defaults" {
+    const expect = std.testing.expectEqual;
+    for ([_]usize{ 1, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 511, 512, 513 }, [_]usize{ 1, 15, 16, 16, 16, 16, 32, 33, 63, 64, 65, 511, 512, 512 }) |remaining, n| {
+        try expect(n, qwen4.promptChunkLen(remaining, true, null));
+        try expect(n, qwen4.promptChunkLen(remaining, true, 64));
+    }
+    try expect(@as(usize, 16), qwen4.promptChunkLen(512, false, null));
+    try expect(@as(usize, 16), qwen4.promptChunkLen(64, false, 64));
+    try expect(@as(usize, 25), qwen4.promptChunkLen(25, false, 24));
+    try expect(@as(usize, 17), qwen4.promptChunkLen(17, false, 16));
+}
+
+const PromptResult = struct { token: u32, dispatches: u32, barriers: u32 };
+
+fn prefillQwen4Cli(model: *qwen4.Qwen4Model, ids: []const u32, export_logits: bool, observe: bool) !PromptResult {
+    // Preserve the single-token final projection when exporting reference logits.
+    const end = if (export_logits) ids.len - 1 else ids.len;
+    var off: usize = 0;
+    while (off < ids.len) {
+        const n = if (off == end) 1 else qwen4.promptChunkLen(end - off, model.pipes.use_alu_gemm, null);
+        const chunk = ids[off..][0..n];
+        const last = off + n == ids.len;
+        if (n > qwen4.MAX_BATCH) {
+            if (!last) model.ple_prefetch_next = ids[off + n .. @min(ids.len, off + n + 512)];
+            const r = try model.prefillChunk(chunk, last, false, null);
+            if (observe) try model.mtpObservePrefillChunk(chunk, off == 0);
+            if (last) return .{ .token = r.next_tok, .dispatches = r.dispatches, .barriers = r.barriers };
+        } else {
+            const r = try model.stepBatch(chunk, last, last and export_logits, false);
+            if (observe) try model.mtpObservePromptBatch(chunk, off == 0);
+            if (last) return .{ .token = r.next_toks[n - 1], .dispatches = r.dispatches, .barriers = r.barriers };
+        }
+        off += n;
+    }
+    return error.EmptyPrompt;
+}
+
 fn cmdQwen4Gen(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
@@ -622,23 +659,9 @@ fn cmdQwen4Gen(
     }
     if (prompt_ids.items.len == 0) return error.EmptyPrompt;
 
-    // Prefill prompt in chunks of MAX_BATCH (except last token if logits_out_path is set, so S=1 writes logits_f32!)
     const t_pre0 = nowNs();
-    var cur_tok: u32 = 0;
-    var last_res: qwen4.Qwen4Model.BatchResult = undefined;
-    const pre_end: usize = if (logits_out_path != null and prompt_ids.items.len > 1) prompt_ids.items.len - 1 else prompt_ids.items.len;
-    var off: usize = 0;
-    while (off < pre_end) {
-        const n: usize = @min(qwen4.MAX_BATCH, pre_end - off);
-        const is_final = (off + n == prompt_ids.items.len);
-        last_res = try model.stepBatch(prompt_ids.items[off .. off + n], is_final, is_final and logits_out_path != null, false);
-        if (is_final) cur_tok = last_res.next_toks[n - 1];
-        off += n;
-    }
-    if (pre_end < prompt_ids.items.len) {
-        last_res = try model.stepBatch(prompt_ids.items[pre_end..], true, true, false);
-        cur_tok = last_res.next_toks[0];
-    }
+    var last_res = try prefillQwen4Cli(&model, prompt_ids.items, logits_out_path != null, false);
+    var cur_tok = last_res.token;
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
     _ = model.syncHotExperts();
 
@@ -656,8 +679,9 @@ fn cmdQwen4Gen(
     var generated: u32 = 1;
     while (generated < max_tokens) : (generated += 1) {
         const one = [_]u32{cur_tok};
-        last_res = try model.stepBatch(&one, true, false, false);
-        cur_tok = last_res.next_toks[0];
+        const r = try model.stepBatch(&one, true, false, false);
+        cur_tok = r.next_toks[0];
+        last_res = .{ .token = cur_tok, .dispatches = r.dispatches, .barriers = r.barriers };
         try gen_ids.append(allocator, cur_tok);
         if ((generated & 31) == 0) _ = model.syncHotExperts();
     }
@@ -714,28 +738,9 @@ fn cmdQwen4Mtp(
     }
     if (prompt_ids.items.len == 0) return error.EmptyPrompt;
 
-    // 1. Batched prompt prefill + shifted MTP observe (draft pos i pairs token p[i+1] with trunk hidden h_i!)
     const t_pre0 = nowNs();
-    var anchor: u32 = 0;
-    var off: usize = 0;
-    while (off < prompt_ids.items.len) {
-        const n: usize = @min(qwen4.MAX_BATCH, prompt_ids.items.len - off);
-        const is_last = (off + n == prompt_ids.items.len);
-        const r = try model.stepBatch(prompt_ids.items[off .. off + n], is_last, false, false);
-        if (is_last) anchor = r.next_toks[n - 1];
-
-        if (off == 0) {
-            for (0..n - 1) |j| model.copyTrunkHyperToMtpIn(j, j);
-            model.saveTrunkTail(n - 1);
-            if (n > 1) try model.mtpObserveBatch(prompt_ids.items[1..n]);
-        } else {
-            model.copyTailToMtpIn(0);
-            for (0..n - 1) |j| model.copyTrunkHyperToMtpIn(j, j + 1);
-            model.saveTrunkTail(n - 1);
-            try model.mtpObserveBatch(prompt_ids.items[off .. off + n]);
-        }
-        off += n;
-    }
+    const prompt = try prefillQwen4Cli(&model, prompt_ids.items, false, true);
+    var anchor = prompt.token;
     const pre_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
     _ = model.syncHotExperts();
 
@@ -1893,6 +1898,26 @@ pub fn main(init: std.process.Init) !void {
             if (r.next_toks[0] == seq_out[i]) rw_matches += 1 else std.debug.print("  commitSpec mismatch[{d}]: s1={d} rw={d}\n", .{ i, seq_out[i], r.next_toks[0] });
         }
         std.debug.print("Qwen4 commitSpec(keep=3) parity vs S=1: {d}/13 exact matches\n", .{rw_matches});
+        if (model.pipes.use_alu_gemm) {
+            // Alternate full and partial accepts, including rollback from the
+            // second GDN bank. Compare both predictions on identical prefixes.
+            model.resetCache();
+            var pos: usize = 0;
+            var checked: usize = 0;
+            while (pos + 2 <= test_seq.len) {
+                const r = try model.stepBatch(test_seq[pos..][0..2], true, false, true);
+                if (!std.mem.eql(u32, r.next_toks[0..2], seq_out[pos..][0..2])) {
+                    std.debug.print("Qwen4 S=2 mismatch at position {d}\n", .{pos});
+                    return error.VerifyParityFailed;
+                }
+                const keep: u32 = if (pos % 3 == 0) 2 else 1;
+                try model.commitSpec(@intCast(pos), 2, keep);
+                pos += keep;
+                checked += 2;
+            }
+            std.debug.print("Qwen4 S=2 mixed commits matched all {d} predictions\n", .{checked});
+            if (matches != 16 or rw_matches != 13) return error.VerifyParityFailed;
+        }
         try model.profileVerify();
     } else if (std.mem.eql(u8, cmd, "ane-info")) {
         try cmdAneInfo();

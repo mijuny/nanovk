@@ -977,15 +977,14 @@ fn prefillWithCache(
         if (want_sys_ckpt and off < sys_end and target_end > sys_end) {
             target_end = sys_end;
         }
-        // On UMA, short remainders <= 64 use S=16 stepBatch (except Intel Xe3 XMX & Apple G13D where coopmat prefillChunk wins above 24);
-        // on discrete GPUs, grouped Tensor Core MoE makes prefillChunk faster for short ctx, EXCEPT at very long ctx (>= 16K)
-        // with tiny incremental remainders (<= 48 tok) where non-split FlashAttn launches only 16-32 WGs vs 512-1024 WGs in GQA Split-KV SDPA!
-        const uma_cutoff: usize = if (m.pipes.gdn_chunk_xmx != null or m.pipes.gdn_chunk_g13d != null) 24 else 64;
-        const rem_len = target_end - off;
-        const discrete_long_small = st.ctx.info.is_discrete and off >= 16384 and rem_len <= 48 and rem_len > qwen4.MAX_BATCH;
-        if ((!st.ctx.info.is_discrete and rem_len <= uma_cutoff and rem_len > qwen4.MAX_BATCH) or discrete_long_small) {
-            target_end = off + qwen4.MAX_BATCH;
-        }
+        // At long contexts, discrete GPUs benefit from split-KV attention for small tails.
+        const cutoff: usize = if (st.ctx.info.is_discrete)
+            (if (off >= 16384) @as(usize, 48) else qwen4.MAX_BATCH)
+        else if (m.pipes.gdn_chunk_xmx != null or m.pipes.gdn_chunk_g13d != null)
+            24
+        else
+            64;
+        target_end = off + qwen4.promptChunkLen(target_end - off, m.pipes.use_alu_gemm, cutoff);
         const chunk = prompt[off..target_end];
         const is_last = (target_end == total);
         last_chunk_len = chunk.len;
@@ -1011,17 +1010,7 @@ fn prefillWithCache(
             if (is_last) last_greedy = r.next_toks[chunk.len - 1];
 
             if (use_mtp and m.mtp != null) {
-                const n = chunk.len;
-                if (off == 0) {
-                    for (0..n - 1) |j| m.copyTrunkHyperToMtpIn(j, j);
-                    m.saveTrunkTail(n - 1);
-                    if (n > 1) try m.mtpObserveBatch(chunk[1..n]);
-                } else {
-                    m.copyTailToMtpIn(0);
-                    for (0..n - 1) |j| m.copyTrunkHyperToMtpIn(j, j + 1);
-                    m.saveTrunkTail(n - 1);
-                    try m.mtpObserveBatch(chunk);
-                }
+                try m.mtpObservePromptBatch(chunk, off == 0);
             }
         }
 

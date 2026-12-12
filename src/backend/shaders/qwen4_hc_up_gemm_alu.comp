@@ -1,0 +1,183 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#include "common_bda.glsl"
+
+// Pure-BDA Intel Xe-LPG Native SIMD16 Hybrid FP16-Inner / FP32-Outer HC Up-Proj + Sigmoid * Normed + Mean_4!
+// BM=64, BN=64, BK=32, 16 SIMD16 subgroups (local_size_x = 256, requiredSubgroupSize = 16).
+// - 16 FP32 mix + 16 FP32 acc + 16 FP16 partials = 80 GRFs -> 0:0 spills:fills!
+// - SLM: sW[64][9] (4.5 KiB) + sX[64][9] (4.5 KiB) = 9.0 KiB (100% 32-bank conflict-free)!
+// Dispatch: (ceil(dim / 64), ceil(S / 64), 1), local_size_x = 256, requiredSubgroupSize = 16.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint64_t down_act_addr; // bf16 [S, 256]
+    uint64_t up_w_addr;     // u32  [8192, 64] (affine8 g=64)
+    uint64_t up_s_addr;     // bf16 [8192, 4]
+    uint64_t up_b_addr;     // bf16 [8192, 4]
+    uint64_t normed_addr;   // bf16 [S, 8192]
+    uint64_t mixed_addr;    // bf16 [S, 2048]
+    uint dim;               // 2048
+    uint S;                 // 32..512
+    float eps;
+    uint _pad;
+} p;
+
+shared f16vec4 sW[64][9];
+shared f16vec4 sX[64][9];
+
+void main() {
+    uint d0 = gl_WorkGroupID.x * 64u;
+    uint s0 = gl_WorkGroupID.y * 64u;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;             // 0..15 (2 along D x 8 along N)
+    uint lane = gl_SubgroupInvocationID; // 0..15
+
+    uint sg_d = (sg & 1u) * 32u;
+    uint sg_n = (sg >> 1u) * 8u;
+
+    // Cooperative load: 256 threads = 64 rows x 4 chunks (8 elements = 2 f16vec4 -> BK=32!)
+    uint row_l = tid >> 2u;  // 0..63
+    uint h_k   = tid & 3u;   // 0..3
+    uint kv0   = h_k << 1u;  // 0, 2, 4, 6
+
+    uint gs_row = s0 + row_l;
+    bool valid_s = (gs_row < p.S);
+    uint gd_col = d0 + row_l;
+    bool valid_d = (gd_col < p.dim);
+
+    uint hc_dim = 4u * p.dim;
+    Uvec4BufRO da_v4 = Uvec4BufRO(p.down_act_addr);
+    Uvec2BufRO w_v2 = Uvec2BufRO(p.up_w_addr);
+    U16BufRO s_buf = U16BufRO(p.up_s_addr);
+    U16BufRO b_buf = U16BufRO(p.up_b_addr);
+    U16BufRO norm_buf = U16BufRO(p.normed_addr);
+
+    bool sg_active = (s0 + sg_n < p.S);
+    uint d_lane = sg_d + lane;
+    uint x_lane = sg_n + (lane & 7u);
+
+    vec2 m0 = vec2(0.0), m1 = vec2(0.0), m2 = vec2(0.0), m3 = vec2(0.0);
+    vec2 m4 = vec2(0.0), m5 = vec2(0.0), m6 = vec2(0.0), m7 = vec2(0.0);
+
+    [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+        uint w_row = c * p.dim + gd_col;
+        vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+        vec2 a4 = vec2(0.0), a5 = vec2(0.0), a6 = vec2(0.0), a7 = vec2(0.0);
+
+        [[dont_unroll]] for (uint kt = 0u; kt < 8u; ++kt) {
+            uint vi0 = kt * 4u;
+            if (valid_s) {
+                uvec4 xv = da_v4.v[gs_row * 32u + vi0 + h_k];
+                sX[row_l][kv0 + 0u] = f16vec4(
+                    float16_t(uintBitsToFloat((xv.x & 0xFFFFu) << 16u)),
+                    float16_t(uintBitsToFloat(xv.x & 0xFFFF0000u)),
+                    float16_t(uintBitsToFloat((xv.y & 0xFFFFu) << 16u)),
+                    float16_t(uintBitsToFloat(xv.y & 0xFFFF0000u))
+                );
+                sX[row_l][kv0 + 1u] = f16vec4(
+                    float16_t(uintBitsToFloat((xv.z & 0xFFFFu) << 16u)),
+                    float16_t(uintBitsToFloat(xv.z & 0xFFFF0000u)),
+                    float16_t(uintBitsToFloat((xv.w & 0xFFFFu) << 16u)),
+                    float16_t(uintBitsToFloat(xv.w & 0xFFFF0000u))
+                );
+            } else {
+                sX[row_l][kv0 + 0u] = f16vec4(0.0hf);
+                sX[row_l][kv0 + 1u] = f16vec4(0.0hf);
+            }
+
+            if (valid_d) {
+                uint g = kt >> 1u;
+                float sc = bf16_to_f32(s_buf.v[w_row * 4u + g]);
+                float bi = bf16_to_f32(b_buf.v[w_row * 4u + g]);
+                uvec2 ww = w_v2.v[w_row * 32u + vi0 + h_k];
+                sW[row_l][kv0 + 0u] = f16vec4(fma(vec4(
+                    float((ww.x >>  0u) & 0xFFu), float((ww.x >>  8u) & 0xFFu),
+                    float((ww.x >> 16u) & 0xFFu), float((ww.x >> 24u) & 0xFFu)), vec4(sc), vec4(bi)));
+                sW[row_l][kv0 + 1u] = f16vec4(fma(vec4(
+                    float((ww.y >>  0u) & 0xFFu), float((ww.y >>  8u) & 0xFFu),
+                    float((ww.y >> 16u) & 0xFFu), float((ww.y >> 24u) & 0xFFu)), vec4(sc), vec4(bi)));
+            } else {
+                sW[row_l][kv0 + 0u] = f16vec4(0.0hf);
+                sW[row_l][kv0 + 1u] = f16vec4(0.0hf);
+            }
+            barrier();
+
+            if (sg_active) {
+                f16vec2 p0 = f16vec2(0.0hf), p1 = f16vec2(0.0hf), p2 = f16vec2(0.0hf), p3 = f16vec2(0.0hf);
+                f16vec2 p4 = f16vec2(0.0hf), p5 = f16vec2(0.0hf), p6 = f16vec2(0.0hf), p7 = f16vec2(0.0hf);
+
+                [[dont_unroll]] for (uint kv = 0u; kv < 8u; ++kv) {
+                    f16vec4 xk = sX[x_lane][kv];
+                    f16vec4 w0 = sW[d_lane +  0u][kv];
+                    f16vec4 w1 = sW[d_lane + 16u][kv];
+
+#define FMA_HF(W, COMP, XVAL) { \
+                        float16_t _w = (W); \
+                        float16_t _x = (XVAL); \
+                        p0.COMP = fma(_w, subgroupBroadcast(_x, 0u), p0.COMP); \
+                        p1.COMP = fma(_w, subgroupBroadcast(_x, 1u), p1.COMP); \
+                        p2.COMP = fma(_w, subgroupBroadcast(_x, 2u), p2.COMP); \
+                        p3.COMP = fma(_w, subgroupBroadcast(_x, 3u), p3.COMP); \
+                        p4.COMP = fma(_w, subgroupBroadcast(_x, 4u), p4.COMP); \
+                        p5.COMP = fma(_w, subgroupBroadcast(_x, 5u), p5.COMP); \
+                        p6.COMP = fma(_w, subgroupBroadcast(_x, 6u), p6.COMP); \
+                        p7.COMP = fma(_w, subgroupBroadcast(_x, 7u), p7.COMP); \
+                    }
+                    FMA_HF(w0.x, x, xk.x) FMA_HF(w0.y, x, xk.y) FMA_HF(w0.z, x, xk.z) FMA_HF(w0.w, x, xk.w)
+                    FMA_HF(w1.x, y, xk.x) FMA_HF(w1.y, y, xk.y) FMA_HF(w1.z, y, xk.z) FMA_HF(w1.w, y, xk.w)
+#undef FMA_HF
+                }
+
+                a0 += vec2(p0); a1 += vec2(p1); a2 += vec2(p2); a3 += vec2(p3);
+                a4 += vec2(p4); a5 += vec2(p5); a6 += vec2(p6); a7 += vec2(p7);
+            }
+            barrier();
+        }
+
+        if (sg_active) {
+            uint c_off = c * p.dim;
+            uint rd0 = d0 + d_lane;
+            bool d0v = (rd0 +  0u < p.dim);
+            bool d1v = (rd0 + 16u < p.dim);
+#define ACC_ELEM(SI, DI, DV, AV, MV) { \
+                if (DV) { \
+                    float _ub = bf16_to_f32(f32_to_bf16((AV))); \
+                    float _sig = 1.0 / (1.0 + exp(-_ub)); \
+                    float _nv = bf16_to_f32(norm_buf.v[(SI) * hc_dim + c_off + (DI)]); \
+                    (MV) = fma(_sig, _nv, (MV)); \
+                } \
+            }
+#define ACC_COL(OFF, A, M) { \
+                uint _si = s0 + sg_n + (OFF); \
+                if (_si < p.S) { \
+                    ACC_ELEM(_si, rd0 +  0u, d0v, (A).x, (M).x) \
+                    ACC_ELEM(_si, rd0 + 16u, d1v, (A).y, (M).y) \
+                } \
+            }
+            ACC_COL(0u, a0, m0) ACC_COL(1u, a1, m1) ACC_COL(2u, a2, m2) ACC_COL(3u, a3, m3)
+            ACC_COL(4u, a4, m4) ACC_COL(5u, a5, m5) ACC_COL(6u, a6, m6) ACC_COL(7u, a7, m7)
+#undef ACC_COL
+#undef ACC_ELEM
+        }
+    }
+
+    if (!sg_active) return;
+
+    U16BufWO out_buf = U16BufWO(p.mixed_addr);
+    uint rd0 = d0 + d_lane;
+    bool d0v = (rd0 +  0u < p.dim);
+    bool d1v = (rd0 + 16u < p.dim);
+#define ST_COL(OFF, M) { \
+        uint _si = s0 + sg_n + (OFF); \
+        if (_si < p.S) { \
+            if (d0v) out_buf.v[_si * p.dim + rd0 +  0u] = f32_to_bf16((M).x * 0.25); \
+            if (d1v) out_buf.v[_si * p.dim + rd0 + 16u] = f32_to_bf16((M).y * 0.25); \
+        } \
+    }
+    ST_COL(0u, m0) ST_COL(1u, m1) ST_COL(2u, m2) ST_COL(3u, m3)
+    ST_COL(4u, m4) ST_COL(5u, m5) ST_COL(6u, m6) ST_COL(7u, m7)
+#undef ST_COL
+}

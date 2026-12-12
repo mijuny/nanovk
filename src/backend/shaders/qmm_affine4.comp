@@ -19,7 +19,7 @@ layout(push_constant) uniform Params {
 } p;
 
 void main() {
-    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     uint batch = gl_WorkGroupID.y;
     if (row >= p.M) return;
 
@@ -39,7 +39,7 @@ void main() {
     uint g_base = row * groups_per_row;
 
     float acc = 0.0;
-    for (uint wi = lane; wi < words_per_row; wi += 32u) {
+    for (uint wi = lane; wi < words_per_row; wi += gl_SubgroupSize) {
         uint packed = w_buf.v[w_base + wi];
         uint g = wi >> g_shift;
         float sc = bf16_to_f32(s_buf.v[g_base + g]);

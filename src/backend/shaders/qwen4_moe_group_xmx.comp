@@ -20,6 +20,12 @@ shared uint s_cnt[256];
 shared uint s_tile_base[256];
 shared uint s_cur[256];
 shared uint sg_tot[8];
+#ifdef ADAPTIVE_TILES
+// Prefix-sum three bins in one uint. At most 256 + 4096/32 tiles fit in
+// one batch, so no bin can overflow its ten bits. Keep the 32-slot stride.
+shared uint s_tail[256];
+shared uint tile_totals;
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..255
@@ -42,15 +48,49 @@ void main() {
     uint cnt = s_cnt[tid];
     uint my_tiles = (cnt + 31u) >> 5u;
 
-    uint sg_exc = subgroupExclusiveAdd(my_tiles);
-    uint sg_sum = subgroupAdd(my_tiles);
+#ifdef ADAPTIVE_TILES
+    uint tail = cnt & 31u;
+    bool small = tail > 0u && tail <= 16u;
+    uint bins = my_tiles - uint(small);
+    if (small) bins += tail <= 8u ? (1u << 20u) : (1u << 10u);
+#else
+    uint bins = my_tiles;
+#endif
+    uint sg_exc = subgroupExclusiveAdd(bins);
+    uint sg_sum = subgroupAdd(bins);
     if (subgroupElect()) sg_tot[gl_SubgroupID] = sg_sum;
     barrier();
 
     uint sg_off = 0u;
     for (uint s = 0u; s < gl_SubgroupID; ++s) sg_off += sg_tot[s];
     uint t_base = sg_off + sg_exc;
+#ifdef ADAPTIVE_TILES
+    if (tid == 255u) tile_totals = t_base + bins;
+    barrier();
+    uint n32 = tile_totals & 1023u;
+    uint n16 = (tile_totals >> 10u) & 1023u;
+    uint n8 = tile_totals >> 20u;
+    uint tail_id = tail <= 8u ? n32 + n16 + (t_base >> 20u)
+                             : n32 + ((t_base >> 10u) & 1023u);
+    t_base &= 1023u;
+    s_tail[tid] = small ? tail_id : t_base + (cnt >> 5u);
+    if (tid == 255u) {
+        // Three records of 8 words: start, gate dispatch, down dispatch, padding.
+        UintBufWO nt = UintBufWO(p.num_tiles_addr);
+        for (uint i = 0u; i < 3u; ++i) {
+            uint start = i == 0u ? 0u : (i == 1u ? n32 : n32 + n16);
+            uint size = i == 0u ? n32 : (i == 1u ? n16 : n8);
+            size = min(size, p.max_tiles - min(p.max_tiles, start));
+            uint j = i * 8u;
+            nt.v[j] = start;
+            nt.v[j + 1u] = 8u;  nt.v[j + 2u] = size; nt.v[j + 3u] = 1u;
+            nt.v[j + 4u] = 16u; nt.v[j + 5u] = size; nt.v[j + 6u] = 1u;
+        }
+    }
+#endif
     s_tile_base[tid] = t_base;
+
+#ifndef ADAPTIVE_TILES
 
     if (tid == 255u) {
         uint n_t = min(t_base + my_tiles, p.max_tiles);
@@ -66,10 +106,14 @@ void main() {
         nt.v[6] = 1u;
     }
 
+#endif
     UintBufWO te_b = UintBufWO(p.tile_expert_addr);
     UintBufWO tc_b = UintBufWO(p.tile_count_addr);
     for (uint t = 0u; t < my_tiles; ++t) {
         uint tidx = t_base + t;
+#ifdef ADAPTIVE_TILES
+        if (small && t + 1u == my_tiles) tidx = tail_id;
+#endif
         if (tidx < p.max_tiles) {
             te_b.v[tidx] = tid;
             tc_b.v[tidx] = min(32u, cnt - t * 32u);
@@ -84,6 +128,9 @@ void main() {
         if (e < 256u) {
             uint pos = atomicAdd(s_cur[e], 1u);
             uint t_id = s_tile_base[e] + (pos >> 5u);
+#ifdef ADAPTIVE_TILES
+            if ((pos >> 5u) == (s_cnt[e] >> 5u)) t_id = s_tail[e];
+#endif
             if (t_id < p.max_tiles) {
                 tsk_b.v[t_id * 32u + (pos & 31u)] = i;
             }
