@@ -134,6 +134,38 @@ Measured on Arch/Omarchy Linux (`tuli`: ASUS ExpertBook B9406CAA, Intel Core Ult
 
 Measured on Arch/Omarchy Linux (`liekki`: Framework Laptop 13 Intel Core Ultra Series 1, Intel Core Ultra 7 165H, **Intel Arc Graphics (MTL)** Meteor Lake Xe-LPG iGPU without XMX, 93 GiB DDR5 UMA, `70.29 GiB` ANV `DEVICE_LOCAL` heap / `63.26 GiB` available, plugged in `AC=1`).
 
+### Qwen4 prompt and verification updates
+
+On Xe-LPG with the SIMD16 ALU path active, the single-request server, `qwen4-gen` and `qwen4-mtp` process 32–512 prompt tokens in one prefill call. Longer prompts use successive chunks of up to 512 tokens. Short tails still use batches of up to 16. The CLI reserves the final token for a single-token projection when exporting logits.
+
+With Q8 KV, MTP enabled and prefix caching disabled, median local HTTP latency for a 64-token prompt fell from 780.5 ms to 357.7 ms. Each build served four requests to `/v1/completions` with `" hello"` repeated 64 times, `temperature=0` and `max_tokens=1`. The gain applies to prompts that now cross the prefill threshold. Both builds already used large chunks for long prompts.
+
+Verification now uses the single-token SIMD16 HyperConnection reduction order and FP32 affine8 projections through 16 tokens. Partial commits replay the same GatedDeltaNet kernel as verification. The results below compare ReleaseFast builds on the same laptop with BF16 KV and the built-in short sequence. These are individual runs, and power limits can affect the timings.
+
+| `qwen4-batch-test` | Previous (`3db6be9`) | Updated |
+|---|---:|---:|
+| Eight-token verification vs sequential | 14/16 | 16/16 |
+| Rollback keeping three tokens vs sequential | 9/13 | 13/13 |
+| Two-token verification including commit | 63.31 ms | 56.75 ms |
+| Eight-token verification including commit | 163.10 ms | 138.21 ms |
+| Sixteen-token verification including commit | 254.17 ms | 270.78 ms |
+
+The same parity checks passed with Q8 KV. Both formats also matched 20/20 predictions when alternating full and partial two-token commits. On a 23-token Q8 prompt, single-draft MTP matched all 128 generated IDs from plain decoding and measured 26.65 tok/s against 20.12 tok/s for plain decoding. These checks cover specific inputs. Larger prompt GEMMs still use FP16 partial sums and can change logits relative to sequential execution.
+
+With eight concurrent slots and Q8 KV, aggregate throughput rose from 48.1 to 54.2 tok/s. The benchmark matched 128/128 predictions against solo decoding, up from 101/128.
+
+**Experimental adaptive expert tiling.** Set `NANOVK_ADAPTIVE_MOE=1` to group expert work into 8-, 16- and 32-token tiles on the GPU. The fixed 32-token path remains the default. In alternating trials with 32, 64, 128 and 512 prompt tokens, both paths produced identical final logit hashes. Adaptive tiling showed no consistent throughput advantage. Check the tile coverage and time both paths on the target machine with the following commands.
+
+```bash
+./zig-out/bin/nanovk qwen4-batch-test "$MODEL_DIR"
+NANOVK_KV_Q8=1 ./zig-out/bin/nanovk qwen4-batch-test "$MODEL_DIR"
+NANOVK_ADAPTIVE_MOE=1 ./zig-out/bin/nanovk xmx-test
+./zig-out/bin/nanovk qwen4-prefill-bench "$MODEL_DIR"
+NANOVK_ADAPTIVE_MOE=1 ./zig-out/bin/nanovk qwen4-prefill-bench "$MODEL_DIR"
+```
+
+### Earlier Xe-LPG measurements (rounds 1–3)
+
 | Model & Workload (`intel-mtl`) | Baseline (`SIMD32`) | Optimized (`SIMD16` + ALU Prefill) | Gain / Notes |
 |---|---:|---:|---|
 | **Qwen4-35B-A3B** GPU-only `S=512` Prefill (no XMX) | 65.9 tok/s (`7,767.7 ms`) | **390.3 tok/s** (`1,311.9 ms`) | **5.92x (+492%)** via SIMD16 hybrid FP16/FP32 ALU GEMMs + FlashAttn/Router/GDN ALU (`next_tok=271`, `cos=0.965`) |
@@ -150,7 +182,7 @@ Measured on Arch/Omarchy Linux (`liekki`: Framework Laptop 13 Intel Core Ultra S
 | **Inkling-2-Mini** CLI Plain / Markov MTP (`gamma=1` / `gamma=4`, 256 tok) | 14.05 / 13.45 / 12.21 tok/s | **14.70 / 15.35 / 13.60 tok/s** | **+4.6% / +14.1% / +11.4%** (**256/256 bit-exact** `GEN == MTP`, `gamma=1` now beats plain at `77.8%` acc / `1.77 tok/rd`) |
 | **UMA Sustained Bandwidth** (`512 MiB x 20` BDA) | — | **66.9 GB/s peak** (`65.5 GB/s` mean) | `DEVICE_LOCAL \| HOST_VISIBLE \| HOST_COHERENT` (`WC`), `subgroupSize=32 (range 8..32, force32=true)` |
 
-### Key Intel Xe-LPG / Meteor Lake Engineering Notes (`intel-mtl`)
+### Intel Xe-LPG engineering notes from rounds 1–3
 
 1. **Decoupling Native Intel `SIMD16` from Xe3 `XMX` (`use_simd16`) & Zero-Spill `S=1..16` Decode/Verify:** Meteor Lake Xe-LPG (`vendor 0x8086`, `minSubgroupSize=8..maxSubgroupSize=32`) lacks `VK_KHR_cooperative_matrix` (`cm16=false, xmx8x16=false, bf16=false`) and has 256-bit GRFs (half Xe3's 512-bit GRFs). Separating `use_simd16` from `use_xmx` in `qwen4.zig` and replacing Xe-LPG-spilling decode/verify shaders with zero-spill `SIMD16` variants (`qmm_affine6_alu` eliminating `149:626` LM-head spills `79.2 -> 10.6 ms` at `S=8`, SLM-dedup `qwen4_moe_gate_up_s2_alu` eliminating `243:400` spills for `S=2..8`, and fused-norm/multi-slot `qwen4_gdn_delta_alu` replacing `123:236`-spilling `SIMD32` `gdn_delta`) lifts plain `S=1` decode to **20.44 tok/s** (~94% of DDR5 UMA bandwidth), `MTP gamma=1` to **25.47 tok/s**, `S=8` verify to **176.1 ms** (`-31.0%`, `14/16` parity), `S=16` to **249.5 ms** (`-45.6%`), and live SSE PromptLookup file edits to **44.67 tok/s** (`NANOVK_NO_SIMD16=1` disables).
 2. **SIMD16 Hybrid FP16-Inner / FP32-Outer ALU Prefill (`use_alu_gemm`):** Without XMX hardware, Xe-LPG's 256-bit GRFs hold 16× FP16 lanes in **1 GRF** (vs 2 GRFs for FP32 in SIMD16) and execute 16-wide `mad(16):hf` at **2x FP32 rate** (9.4 TFLOPS FP16 peak vs 4.7 TFLOPS FP32). Nine native-SIMD16 ALU shaders auto-select when `!use_cm16 && !use_xmx && use_simd16 && has_fp16` (`NANOVK_NO_ALU_GEMM=1` disables), leaving Apple, AMD, NVIDIA, and Intel Xe3 paths untouched:

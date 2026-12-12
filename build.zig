@@ -3,6 +3,7 @@ const std = @import("std");
 const shaders = [_]struct {
     name: []const u8,
     src: []const u8,
+    define: ?[]const u8 = null,
 }{
     .{ .name = "spv_membw", .src = "src/backend/shaders/membw.comp" },
     .{ .name = "spv_rms_norm", .src = "src/backend/shaders/rms_norm.comp" },
@@ -97,6 +98,7 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_sh_gate_up_s3", .src = "src/backend/shaders/qwen4_sh_gate_up_s3.comp" },
     .{ .name = "spv_qwen4_moe_group", .src = "src/backend/shaders/qwen4_moe_group.comp" },
     .{ .name = "spv_qwen4_moe_group_xmx", .src = "src/backend/shaders/qwen4_moe_group_xmx.comp" },
+    .{ .name = "spv_qwen4_moe_group_xmx_adaptive", .src = "src/backend/shaders/qwen4_moe_group_xmx.comp", .define = "-DADAPTIVE_TILES" },
     .{ .name = "spv_qwen4_moe_gate_up_batched", .src = "src/backend/shaders/qwen4_moe_gate_up_batched.comp" },
     .{ .name = "spv_qwen4_moe_down_batched", .src = "src/backend/shaders/qwen4_moe_down_batched.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_gemm", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm.comp" },
@@ -106,7 +108,11 @@ const shaders = [_]struct {
     .{ .name = "spv_qwen4_moe_gate_up_gemm_xmx", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm_xmx.comp" },
     .{ .name = "spv_qwen4_moe_down_gemm_xmx", .src = "src/backend/shaders/qwen4_moe_down_gemm_xmx.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_gemm_alu", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm_alu.comp" },
+    .{ .name = "spv_qwen4_moe_gate_up_gemm_alu_8", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm_alu.comp", .define = "-DTILE_T=8" },
+    .{ .name = "spv_qwen4_moe_gate_up_gemm_alu_16", .src = "src/backend/shaders/qwen4_moe_gate_up_gemm_alu.comp", .define = "-DTILE_T=16" },
     .{ .name = "spv_qwen4_moe_down_gemm_alu", .src = "src/backend/shaders/qwen4_moe_down_gemm_alu.comp" },
+    .{ .name = "spv_qwen4_moe_down_gemm_alu_8", .src = "src/backend/shaders/qwen4_moe_down_gemm_alu.comp", .define = "-DTILE_T=8" },
+    .{ .name = "spv_qwen4_moe_down_gemm_alu_16", .src = "src/backend/shaders/qwen4_moe_down_gemm_alu.comp", .define = "-DTILE_T=16" },
     .{ .name = "spv_qwen4_moe_down_fused_xmx16", .src = "src/backend/shaders/qwen4_moe_down_fused_xmx16.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_xmx16", .src = "src/backend/shaders/qwen4_moe_gate_up_xmx16.comp" },
     .{ .name = "spv_qwen4_moe_gate_up_s2_xmx16", .src = "src/backend/shaders/qwen4_moe_gate_up_s2_xmx16.comp" },
@@ -145,6 +151,7 @@ pub fn build(b: *std.Build) void {
             "-I",
             "src/backend/shaders",
         });
+        if (sh.define) |arg| glslc.addArg(arg);
         glslc.addFileArg(b.path(sh.src));
         glslc.addArg("-o");
         const spv_out = glslc.addOutputFileArg(b.fmt("{s}.spv", .{sh.name}));

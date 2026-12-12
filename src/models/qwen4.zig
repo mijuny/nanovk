@@ -87,6 +87,11 @@ const spv_sh_gate_up align(4) = @embedFile("spv_qwen4_sh_gate_up").*;
 const spv_sh_gate_up_s2 align(4) = @embedFile("spv_qwen4_sh_gate_up_s2").*;
 const spv_sh_gate_up_s3 align(4) = @embedFile("spv_qwen4_sh_gate_up_s3").*;
 const spv_moe_group align(4) = @embedFile("spv_qwen4_moe_group").*;
+const spv_moe_group_xmx_adaptive align(4) = @embedFile("spv_qwen4_moe_group_xmx_adaptive").*;
+const spv_moe_gate_up_gemm_alu_16 align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_alu_16").*;
+const spv_moe_gate_up_gemm_alu_8 align(4) = @embedFile("spv_qwen4_moe_gate_up_gemm_alu_8").*;
+const spv_moe_down_gemm_alu_16 align(4) = @embedFile("spv_qwen4_moe_down_gemm_alu_16").*;
+const spv_moe_down_gemm_alu_8 align(4) = @embedFile("spv_qwen4_moe_down_gemm_alu_8").*;
 const spv_moe_group_xmx align(4) = @embedFile("spv_qwen4_moe_group_xmx").*;
 const spv_moe_gate_up_batched align(4) = @embedFile("spv_qwen4_moe_gate_up_batched").*;
 const spv_moe_down_batched align(4) = @embedFile("spv_qwen4_moe_down_batched").*;
@@ -134,6 +139,13 @@ pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 pub const MAX_BATCH: u32 = 16;
 pub const MAX_SLOTS: u32 = 8;
+
+/// The Xe-LPG prefill router and HC projections switch to GEMMs at 32.
+/// Other backends retain their server cutoff or CLI decode batches.
+pub fn promptChunkLen(remaining: usize, alu_gemm: bool, server_cutoff: ?usize) usize {
+    const cutoff = if (alu_gemm) 31 else server_cutoff orelse return @min(MAX_BATCH, remaining);
+    return @min(remaining, if (remaining <= cutoff) @as(usize, MAX_BATCH) else 512);
+}
 
 pub const PLE_SHARDS: usize = 128;
 pub const PLE_ROWS_PER_SHARD: u64 = 1250028;
@@ -1084,6 +1096,8 @@ pub const Pipelines = struct {
     moe_group: vk_ctx.ComputePipeline,
     moe_gate_up_batched: vk_ctx.ComputePipeline,
     moe_down_batched: vk_ctx.ComputePipeline,
+    // 16- and 8-token expert tails, in indirect record order.
+    moe_tails: ?[2]struct { gate: vk_ctx.ComputePipeline, down: vk_ctx.ComputePipeline },
     moe_gate_up_gemm: ?vk_ctx.ComputePipeline,
     moe_down_gemm: ?vk_ctx.ComputePipeline,
     mtp_prep: vk_ctx.ComputePipeline,
@@ -1097,6 +1111,8 @@ pub const Pipelines = struct {
             std.c.getenv("NANOVK_NO_SIMD16") == null);
         const use_alu_gemm = !use_cm16 and !use_xmx and use_simd16 and
             ctx.info.has_fp16 and (std.c.getenv("NANOVK_NO_ALU_GEMM") == null);
+        // Fixed tiles remain faster for some expert distributions on Xe-LPG.
+        const adaptive = use_alu_gemm and std.c.getenv("NANOVK_ADAPTIVE_MOE") != null;
         const qmm_s8_simd16 = use_simd16 and !use_xmx;
         return .{
             .use_simd16 = use_simd16,
@@ -1252,7 +1268,17 @@ pub const Pipelines = struct {
             .sh_gate_up = try ctx.createPipeline(&spv_sh_gate_up, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s2 = try ctx.createPipeline(&spv_sh_gate_up_s2, @sizeOf(ShGateUpPush)),
             .sh_gate_up_s3 = try ctx.createPipeline(&spv_sh_gate_up_s3, @sizeOf(ShGateUpPush)),
-            .moe_group = try ctx.createPipeline(if (use_xmx or use_alu_gemm) &spv_moe_group_xmx else &spv_moe_group, @sizeOf(MoeGroupPush)),
+            .moe_tails = if (adaptive) .{
+                .{
+                    .gate = try ctx.createPipelineSubgroup16(&spv_moe_gate_up_gemm_alu_16, @sizeOf(MoeGateUpBatchedPush)),
+                    .down = try ctx.createPipelineSubgroup16(&spv_moe_down_gemm_alu_16, @sizeOf(MoeDownBatchedPush)),
+                },
+                .{
+                    .gate = try ctx.createPipelineSubgroup16(&spv_moe_gate_up_gemm_alu_8, @sizeOf(MoeGateUpBatchedPush)),
+                    .down = try ctx.createPipelineSubgroup16(&spv_moe_down_gemm_alu_8, @sizeOf(MoeDownBatchedPush)),
+                },
+            } else null,
+            .moe_group = try ctx.createPipeline(if (adaptive) &spv_moe_group_xmx_adaptive else if (use_xmx or use_alu_gemm) &spv_moe_group_xmx else &spv_moe_group, @sizeOf(MoeGroupPush)),
             .moe_gate_up_batched = try ctx.createPipeline(&spv_moe_gate_up_batched, @sizeOf(MoeGateUpBatchedPush)),
             .moe_down_batched = try ctx.createPipeline(&spv_moe_down_batched, @sizeOf(MoeDownBatchedPush)),
             .moe_gate_up_gemm = if (use_cm16) try ctx.createPipeline(
@@ -1276,6 +1302,18 @@ pub const Pipelines = struct {
             .mtp_prep = try ctx.createPipeline(&spv_mtp_prep, @sizeOf(MtpPrepPush)),
             .dflash_tap = try ctx.createPipeline(&spv_dflash_tap, @sizeOf(DflashTapPush)),
         };
+    }
+
+    // Each indirect record is eight u32s. The bins write disjoint token/expert
+    // pairs within each phase, so they can run without intervening barriers.
+    fn dispatchExperts(self: *const Pipelines, b: *vk_ctx.VkCtx.CmdBatch, comptime gate: bool, pc: *const anyopaque, buf: vk_ctx.GpuBuf, offset: u64) void {
+        const first = offset + (if (gate) @as(u64, 4) else 16);
+        b.dispatchIndirect(if (gate) self.moe_gate_up_gemm.? else self.moe_down_gemm.?, pc, buf, first);
+        if (self.moe_tails) |tails| {
+            for (tails, 1..) |tail, i| {
+                b.dispatchIndirect(if (gate) tail.gate else tail.down, pc, buf, first + i * 32);
+            }
+        }
     }
 
     fn deinit(self: *const Pipelines, ctx: *const vk_ctx.VkCtx) void {
@@ -1328,6 +1366,12 @@ pub const Pipelines = struct {
         ctx.destroyPipeline(self.moe_group);
         ctx.destroyPipeline(self.moe_gate_up_batched);
         ctx.destroyPipeline(self.moe_down_batched);
+        if (self.moe_tails) |tails| {
+            for (tails) |tail| {
+                ctx.destroyPipeline(tail.gate);
+                ctx.destroyPipeline(tail.down);
+            }
+        }
         if (self.moe_gate_up_gemm) |p| ctx.destroyPipeline(p);
         if (self.moe_down_gemm) |p| ctx.destroyPipeline(p);
         ctx.destroyPipeline(self.mtp_prep);
@@ -1378,7 +1422,7 @@ const ScratchLayout = struct {
     moe_tile_expert: u64, // u32 [384]
     moe_tile_count: u64, // u32 [384]
     moe_tile_sk: u64, // u32 [384 * 32]
-    moe_num_tiles: u64, // u32 [7]: [0]=n_tiles, [1..3]=gu_indirect, [4..6]=dn_indirect
+    moe_num_tiles: u64, // up to three 8-word indirect records (32, 16, 8 tokens)
     moe_mid: u64, // bf16 [MAX_BATCH, 8, 512]
     moe_down_tmp: u64, // bf16 [MAX_BATCH, 8, 2048]
     sh_gate_out: u64, // bf16 [MAX_BATCH, 512]
@@ -1460,7 +1504,7 @@ const ScratchLayout = struct {
         l.moe_tile_expert = alloc(&off, 512 * 4);
         l.moe_tile_count = alloc(&off, 512 * 4);
         l.moe_tile_sk = alloc(&off, 512 * 32 * 4);
-        l.moe_num_tiles = alloc(&off, 64);
+        l.moe_num_tiles = alloc(&off, 3 * 32);
         l.moe_mid = alloc(&off, B * TOP_K * MOE_INTER * 2);
         l.moe_down_tmp = alloc(&off, B * TOP_K * DIM * 2);
         l.sh_gate_out = alloc(&off, B * SHARED_INTER * 2);
@@ -2779,7 +2823,7 @@ pub const Qwen4Model = struct {
             if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
                 b.dispatch(self.pipes.moe_gate_up_s2, &gu_pc, MOE_INTER / 4, S * TOP_K, 1);
             } else {
-                b.dispatch(self.pipes.moe_gate_up, &gu_pc, MOE_INTER / 4, TOP_K, S);
+                b.dispatch(self.pipes.moe_gate_up, &gu_pc, if (self.pipes.use_simd16) MOE_INTER / 8 else MOE_INTER / 4, TOP_K, S);
             }
             b.barrier();
 
@@ -2803,7 +2847,7 @@ pub const Qwen4Model = struct {
             if (self.ctx.info.is_discrete and S >= 2 and S <= 8) {
                 b.dispatch(self.pipes.moe_down_fused_s2, &dnf, DIM / 4, 1, 1);
             } else {
-                b.dispatch(self.pipes.moe_down_fused, &dnf, DIM / 4, S, 1);
+                b.dispatch(self.pipes.moe_down_fused, &dnf, if (self.pipes.use_simd16) DIM / 8 else DIM / 4, S, 1);
             }
             b.barrier();
         }
@@ -2930,7 +2974,8 @@ pub const Qwen4Model = struct {
             .S = S,
             .out_mode = out_mode,
         };
-        const fast_s8 = (self.pipes.gdn_chunk_xmx != null or self.pipes.use_alu_gemm);
+        // Keep the SIMD16 FP32 decode reduction order throughout verification.
+        const gemm_min: u32 = if (self.pipes.use_alu_gemm) MAX_BATCH + 1 else if (self.pipes.gdn_chunk_xmx != null) 8 else 32;
         const rpw: u32 = if (self.pipes.use_simd16) 8 else 4;
         const rpw_s8: u32 = if (self.pipes.qmm_affine8_s8_simd16) 8 else 4;
         if (S <= 1) {
@@ -2939,7 +2984,7 @@ pub const Qwen4Model = struct {
             b.dispatch(self.pipes.qmm_affine8_s2, &pc, (M + rpw - 1) / rpw, 1, 1);
         } else if (S == 3) {
             b.dispatch(self.pipes.qmm_affine8_s3, &pc, (M + rpw - 1) / rpw, 1, 1);
-        } else if (((fast_s8 and S >= 8) or S >= 32) and M >= 256 and self.pipes.qmm_affine8_gemm != null) {
+        } else if (S >= gemm_min and M >= 256 and self.pipes.qmm_affine8_gemm != null) {
             b.dispatch(self.pipes.qmm_affine8_gemm.?, &pc, (M + 63) / 64, (S + 63) / 64, 1);
         } else {
             b.dispatch(self.pipes.qmm_affine8_s8, &pc, (M + rpw_s8 - 1) / rpw_s8, (S + 7) / 8, 1);
@@ -3336,7 +3381,7 @@ pub const Qwen4Model = struct {
                 .cache_slot_addr = c_slot,
                 .cache_pool_addr = c_pool,
             };
-            b.dispatchIndirect(self.pipes.moe_gate_up_gemm.?, &gu_b, ps, pl.moe_num_tiles + 4);
+            self.pipes.dispatchExperts(b, true, &gu_b, ps, pl.moe_num_tiles);
             b.barrier();
 
             const dn_b = MoeDownBatchedPush{
@@ -3354,7 +3399,7 @@ pub const Qwen4Model = struct {
                 .cache_slot_addr = c_slot,
                 .cache_pool_addr = c_pool,
             };
-            b.dispatchIndirect(self.pipes.moe_down_gemm.?, &dn_b, ps, pl.moe_num_tiles + 16);
+            self.pipes.dispatchExperts(b, false, &dn_b, ps, pl.moe_num_tiles);
         } else {
             const gu_pc = MoeGateUpPush{
                 .x_addr = base + pl.mixed,
@@ -3402,7 +3447,11 @@ pub const Qwen4Model = struct {
 
     fn recordHcMixFrom(self: *const Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, hc: HcWeights, hyper_addr: u64, S: u32) void {
         const has_inj = (hc.inject.w != 0);
-        if (S == 3) {
+        // Keep both HC reductions identical to single-token SIMD16 on Xe-LPG.
+        // Paired norm/down uses SIMD32, and paired up groups the dot products
+        // differently. Either change can flip an expert after BF16 rounding.
+        const triple = S == 3 and !self.pipes.use_alu_gemm;
+        if (triple) {
             // S=3 weight-sharing path: eliminates 3x down_w DRAM reads (486 -> 162 MiB) & 24 KB smem stall!
             const norm_pc = HcFusePush{
                 .a_addr = hyper_addr,
@@ -3461,7 +3510,7 @@ pub const Qwen4Model = struct {
                 } else {
                     b.dispatch(self.pipes.hc_norm_down, &nd_pc, if (has_inj) 260 else 256, S, 1);
                 }
-            } else if (((S >= 4) or (S == 2 and self.pipes.use_simd16)) and (S & 1) == 0) {
+            } else if (!self.pipes.use_alu_gemm and ((S >= 4) or (S == 2 and self.pipes.use_simd16)) and (S & 1) == 0) {
                 b.dispatch(self.pipes.hc_norm_down_s2, &nd_pc, if (has_inj) 33 else 32, S / 2, 1);
             } else if (self.pipes.hc_up_xmx16 != null) {
                 b.dispatch(self.pipes.hc_norm_down, &nd_pc, if (has_inj) 33 else 32, S, 1);
@@ -3472,7 +3521,7 @@ pub const Qwen4Model = struct {
         }
 
         // 2. Fused up_proj + sigmoid * normed + mean_4 -> mixed[S, 2048]
-        const pair_up = (S >= 2 and (S & 1) == 0);
+        const pair_up = (!self.pipes.use_alu_gemm and S >= 2 and (S & 1) == 0);
         const up_pc = HcFusePush{
             .a_addr = self.dAddr(self.sl.hc_down_act),
             .b_addr = hc.up.w,
@@ -3486,7 +3535,7 @@ pub const Qwen4Model = struct {
             .mode = if (pair_up) 4 else 1,
         };
         const up_rpw: u32 = if (self.pipes.hc_up_xmx16 != null) 8 else 4;
-        if (S == 3) {
+        if (triple) {
             b.dispatch(self.pipes.hc_up_s3, &up_pc, (DIM + up_rpw - 1) / up_rpw, 1, 1);
         } else if (pair_up) {
             b.dispatch(self.pipes.hc_up_s2, &up_pc, (DIM + up_rpw - 1) / up_rpw, S / 2, 1);
@@ -4585,7 +4634,7 @@ pub const Qwen4Model = struct {
 
             //    Phase 2 & 3: Routed MoE Gate+Up + Down + Combine + Shared + HC Inject!
             //    On Xe3 UMA at S>=8 (PromptLookup / DFlash2 / S=16), expert-coalesced TILE_T=32 XMX MoE cuts MoE cost ~2x!
-            if (((self.pipes.gdn_chunk_xmx != null and S >= 8) or (self.pipes.use_alu_gemm and S >= 16)) and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
+            if (self.pipes.gdn_chunk_xmx != null and S >= 8 and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
                 const d_buf = self.vram_scratch orelse self.scratch;
                 self.recordRoutedMoe(b, l, lw, d_buf, self.sl, S, false);
                 b.barrier();
@@ -4797,7 +4846,7 @@ pub const Qwen4Model = struct {
             }
         }
 
-        // 2. Advance all 30 active GDN states in-place by exact `keep` tokens (cur half is untouched!)
+        // Advance the original bank with the same GDN recurrence used by verification.
         for (0..NUM_LAYERS) |l| {
             const lw = self.layers[l];
             if (lw.is_full_attn) continue;
@@ -4815,7 +4864,7 @@ pub const Qwen4Model = struct {
                 .S = keep,
                 .flags = 2, // write_state ONLY!
             };
-            b.dispatch(if (self.pipes.use_alu_gemm) self.pipes.gdn_delta_p else self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
+            b.dispatch(self.pipes.gdn_delta_alu orelse self.pipes.gdn_delta, &dl_pc, GDN_DV / 16, GDN_NV, 1);
         }
     }
 
@@ -4951,7 +5000,21 @@ pub const Qwen4Model = struct {
         return ptr[0 .. S * HC_DIM];
     }
 
+    /// Observe shifted (hidden, next token) pairs after a stepBatch prompt chunk.
+    pub fn mtpObservePromptBatch(self: *Qwen4Model, chunk: []const u32, first: bool) !void {
+        const n = chunk.len;
+        std.debug.assert(n > 0 and n <= MAX_BATCH);
+        if (!first) self.copyTailToMtpIn(0);
+        const shift: usize = @intFromBool(!first);
+        for (0..n - 1) |j| self.copyTrunkHyperToMtpIn(j, j + shift);
+        self.saveTrunkTail(n - 1);
+        const tokens = if (first) chunk[1..] else chunk;
+        if (tokens.len > 0) try self.mtpObserveBatch(tokens);
+    }
+
     pub const PrefillResult = struct {
+        dispatches: u32,
+        barriers: u32,
         next_tok: u32,
         ple_ms: f64,
         gpu_attn_ms: f64,
@@ -5626,6 +5689,8 @@ pub const Qwen4Model = struct {
         else
             @ptrCast(@alignCast(self.scratch.mapped + @as(usize, @intCast(self.sl.out_tok))));
         return PrefillResult{
+            .dispatches = b.dispatches,
+            .barriers = b.barriers,
             .next_tok = if (compute_last_logits) tok_out[0] else 0,
             .ple_ms = ple_ms,
             .gpu_attn_ms = @as(f64, @floatFromInt(gpu_attn_ns)) / 1e6,
@@ -5890,12 +5955,12 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                if (self.pipes.moe_gate_up_gemm) |gu_gemm| {
+                if (self.pipes.moe_gate_up_gemm != null) {
                     const grp_pc = MoeGroupPush{ .idx_addr = base + pl.top8_idx, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .total_pairs = total_pairs, .max_tiles = max_tiles };
                     b.dispatch(self.pipes.moe_group, &grp_pc, 1, 1, 1);
                     b.barrierIndirect();
                     const gu_b = MoeGateUpBatchedPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
-                    b.dispatchIndirect(gu_gemm, &gu_b, ps, pl.moe_num_tiles + 4);
+                    self.pipes.dispatchExperts(&b, true, &gu_b, ps, pl.moe_num_tiles);
                 } else {
                     const gu_pc = MoeGateUpPush{ .x_addr = base + pl.mixed, .gw_addr = lw.sw_gate.w, .gs_addr = lw.sw_gate.s, .gb_addr = lw.sw_gate.b, .uw_addr = lw.sw_up.w, .us_addr = lw.sw_up.s, .ub_addr = lw.sw_up.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_mid, .H = MOE_INTER, .K = DIM, .top_k = TOP_K, .group_size = 64, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
                     b.dispatch(self.pipes.moe_gate_up, &gu_pc, if (self.pipes.use_simd16) (MOE_INTER / 8) else (MOE_INTER / 4), TOP_K, S);
@@ -5909,9 +5974,9 @@ pub const Qwen4Model = struct {
             try b.begin();
             for (0..NUM_LAYERS) |l| {
                 const lw = self.layers[l];
-                if (self.pipes.moe_down_gemm) |dn_gemm| {
+                if (self.pipes.moe_down_gemm != null) {
                     const dn_b = MoeDownBatchedPush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .tile_expert_addr = base + pl.moe_tile_expert, .tile_count_addr = base + pl.moe_tile_count, .tile_sk_addr = base + pl.moe_tile_sk, .num_tiles_addr = base + pl.moe_num_tiles, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .cache_slot_addr = self.expSlotAddr(l), .cache_pool_addr = self.expPoolAddr(l) };
-                    b.dispatchIndirect(dn_gemm, &dn_b, ps, pl.moe_num_tiles + 16);
+                    self.pipes.dispatchExperts(&b, false, &dn_b, ps, pl.moe_num_tiles);
                 } else {
                     const dn0 = MoeDownCombinePush{ .mid_addr = base + pl.moe_mid, .w_addr = lw.sw_down.w, .s_addr = lw.sw_down.s, .b_addr = lw.sw_down.b, .idx_addr = base + pl.top8_idx, .out_addr = base + pl.moe_down_tmp, .M = DIM, .K = MOE_INTER, .top_k = TOP_K, .group_size = 64, .phase = 0 };
                     b.dispatch(self.pipes.moe_down_combine, &dn0, DIM / 4, TOP_K, S);
@@ -6098,7 +6163,7 @@ pub const Qwen4Model = struct {
                         b.dispatch(self.pipes.moe_router, &rp1, (S + 3) / 4, 1, 1);
                         self.dispatchQmm8(&b, lw.sh_down, self.dAddr(self.sl.sh_mid), self.dAddr(self.sl.sh_out), DIM, SHARED_INTER, 128, S, 0);
                         b.barrier();
-                        if (((self.pipes.gdn_chunk_xmx != null and S >= 8) or (self.pipes.use_alu_gemm and S >= 16)) and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
+                        if (self.pipes.gdn_chunk_xmx != null and S >= 8 and self.pipes.moe_gate_up_gemm != null and self.pipes.moe_down_gemm != null) {
                             const d_buf = self.vram_scratch orelse self.scratch;
                             self.recordRoutedMoe(&b, l, lw, d_buf, self.sl, S, false);
                             b.barrier();
@@ -6183,12 +6248,12 @@ fn readAllFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return buf;
 }
 
-/// Self-contained live-GPU verification of all 47 Qwen4 pipelines (including Intel Xe3 8x16x16 BF16 XMX
+/// Self-contained live-GPU verification of Qwen4 pipelines (including Intel Xe3 8x16x16 BF16 XMX
 /// prefill shaders) against their scalar reference kernels — requires no model weights on disk.
 pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
     const pipes = try Pipelines.init(ctx);
     defer pipes.deinit(ctx);
-    std.debug.print("All 47 Qwen4 pipelines compiled OK on {s} (cm16={}, xmx8x16={}, bf16={}, simd16={}, alu_gemm={})\n", .{
+    std.debug.print("Qwen4 pipelines compiled OK on {s} (cm16={}, xmx8x16={}, bf16={}, simd16={}, alu_gemm={})\n", .{
         ctx.info.nameSlice(),
         ctx.info.has_coop_mat_16x16,
         ctx.info.has_coop_mat_8x16,
@@ -6384,7 +6449,7 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         defer ctx.freeBuf(tile_c);
         const tile_sk = try ctx.allocBuf(512 * 32 * 4);
         defer ctx.freeBuf(tile_sk);
-        const num_tiles = try ctx.allocBuf(64);
+        const num_tiles = try ctx.allocBuf(3 * 32);
         defer ctx.freeBuf(num_tiles);
         const mid_ref = try ctx.allocBuf(@as(u64, S) * TOP_K * MOE_INTER * 2);
         defer ctx.freeBuf(mid_ref);
@@ -6409,7 +6474,8 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         const idx_s = idx_buf.asSlice(u32);
         for (0..S) |s| {
             for (0..TOP_K) |k| {
-                idx_s[s * TOP_K + k] = @intCast((s + k) % E_ALLOC);
+                // Exercise full tiles, both tail sizes and experts spanning tiles.
+                idx_s[s * TOP_K + k] = @intCast(if (pipes.moe_tails != null and s >= 12) (s + k) % 12 else (s + k) % E_ALLOC);
             }
         }
 
@@ -6423,12 +6489,33 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
         b.dispatch(pipes.moe_group, &grp_pc, 1, 1, 1);
         b.barrierIndirect();
         b.dispatch(pipes.moe_gate_up, &gu_ref, if (pipes.use_simd16) (MOE_INTER / 8) else (MOE_INTER / 4), TOP_K, S);
-        b.dispatchIndirect(pipes.moe_gate_up_gemm.?, &gu_xmx, num_tiles, 4);
+        pipes.dispatchExperts(&b, true, &gu_xmx, num_tiles, 0);
         b.barrier();
         b.dispatch(pipes.moe_down_combine, &dn_ref, DIM / 4, TOP_K, S);
-        b.dispatchIndirect(pipes.moe_down_gemm.?, &dn_xmx, num_tiles, 16);
+        pipes.dispatchExperts(&b, false, &dn_xmx, num_tiles, 0);
         try b.submitAndWait();
 
+        if (pipes.moe_tails != null) {
+            // Validate every routed slot exactly once, including tail reordering.
+            const records = num_tiles.asSlice(u32);
+            var seen = [_]bool{false} ** (S * TOP_K);
+            var base: usize = 0;
+            for ([_]u32{ 32, 16, 8 }, 0..) |width, bin| {
+                const record = records[bin * 8 ..][0..8];
+                const count = record[2];
+                if (record[0] != base or count == 0 or count != record[5] or base + count > grp_pc.max_tiles) return error.InvalidExpertTiles;
+                for (base..base + count) |tile| {
+                    const len = tile_c.asSlice(u32)[tile];
+                    if (len == 0 or len > width or (width > 8 and len <= width / 2)) return error.InvalidExpertTiles;
+                    for (tile_sk.asSlice(u32)[tile * 32 ..][0..len]) |slot| {
+                        if (slot >= seen.len or seen[slot] or idx_s[slot] != tile_e.asSlice(u32)[tile]) return error.InvalidExpertTiles;
+                        seen[slot] = true;
+                    }
+                }
+                base += count;
+            }
+            if (std.mem.indexOfScalar(bool, &seen, false) != null) return error.InvalidExpertTiles;
+        }
         const cmp_gu = helper.compareBf16(mid_ref.asSlice(u16).ptr, mid_xmx.asSlice(u16).ptr, S * TOP_K * MOE_INTER);
         const cmp_dn = helper.compareBf16(out_ref.asSlice(u16).ptr, out_xmx.asSlice(u16).ptr, S * TOP_K * DIM);
         std.debug.print("  [4/6] qwen4_moe_gate_up_gemm (S=64, top8):     cos={d:.6} max_err={d:.5}\n", .{ cmp_gu.cos, cmp_gu.max_err });
