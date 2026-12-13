@@ -179,17 +179,17 @@ All throughput numbers were measured end-to-end on Linux (`linux-asahi`, Mesa Bo
 
 Measured on Arch/Omarchy Linux (`valimo`: Threadripper PRO 3995WX, 62 GiB RAM, **AMD Radeon RX 9060 XT 16 GB** Navi 44 / `RADV GFX1200`, ~10.6 GiB free VRAM with desktop running, ReBAR enabled).
 
-| Model & Workload | Prior `amd-rdna4` | Unified `main` `v0.7.0` | Gain | Notes |
+| Model & Workload | Prior `amd-rdna4` | Unified `main` (`v0.7.0` / `v0.11.1`) | Gain | Notes |
 |---|---:|---:|---:|---|
-| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`TILE_T=16`/`BM=128` WMMA) | 1,511.8 tok/s (`338.7 ms`) | **1,616.2–1,641.5 tok/s** (`311.9 ms`) | **+8.6%** | `next_tok=271`, 5,566 hot slots (`9.17 GiB`) |
-| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`, 1,600 tok, 64K Q8 KV) | 121.45 tok/s | **129.39 tok/s** | **+6.5%** | `spec=98.4%`, `ng=1424/133`, `hot=97.5%`, KV archive 41 MiB in `6.0 ms` |
-| **Qwen4-35B-A3B** Live SSE Hot Codegen (`temp=0.6`, 384 tok, 64K Q8 KV) | 91.83 tok/s | **98.38 tok/s** | **+7.1%** | 1-submit fused MTP, `spec=85.3%`, `hot=99.5%`, 5,091 slots (`8.39 GiB` / 3 slabs) |
-| **Qwen4-35B-A3B** Live `pi` CLI Tool Call + Thinking (`--thinking low`) | 63.4 / 61.4 tok/s (`8.60 s`) | **80.11 / 57.66 tok/s** (`6.77 s`) | **1.27x** | `2,240/4,313` prefix cached, exact values |
-| **Qwen4-35B-A3B** Live `opencode` CLI Tool Call (`11.3K` ctx) | 60.4 / 54.7 tok/s | **75.89 / 58.47 tok/s** | **+25.6%** | `8,692/11,339` cached (`3.19 s` pf), KV archive 126.9 MiB in `22.0 ms` |
+| **Qwen4-35B-A3B** GPU-only `S=512` Prefill (`TILE_T=16`/`BM=128` WMMA) | 1,511.8 tok/s (`338.7 ms`) | **1,715.3 tok/s** (`298.5 ms`, `v0.11.1`) | **+13.5%** | `next_tok=271`, `cos=0.9551`, elastic 34 slabs (`8.51 GiB`, `v0.7.0`: `1,641.5 tok/s`) |
+| **Qwen4-35B-A3B** Live SSE File Edit (`temp=0.0`, 1,600 tok, 64K Q8 KV) | 121.45 tok/s | **129.39 tok/s** | **+6.5%** | `spec=98.4%`, `ng=1424/133`, `hot=97.5%`, KV archive 41 MiB in `6.0 ms` (`v0.11.1` elastic 30 slabs: `116.4 tok/s` / 2,200 tok) |
+| **Qwen4-35B-A3B** Live SSE Hot Codegen (`temp=0.6`, 384 tok, 64K Q8 KV) | 91.83 tok/s | **98.38 tok/s** | **+7.1%** | 1-submit fused MTP, `spec=85.3%`, `hot=99.5%`, 5,091 slots (`8.39 GiB`; `v0.11.1` elastic 30 slabs + 1 GiB reserve: `84.0–88.5 tok/s`) |
+| **Qwen4-35B-A3B** Live `pi` CLI Tool Call + Thinking (`--thinking low`) | 63.4 / 61.4 tok/s (`8.60 s`) | **80.11 / 57.66 tok/s** (`6.77 s`) | **1.27x** | `2,240/4,313` prefix cached, exact values (`v0.11.1`: `74.5 / 65.5 tok/s`) |
+| **Qwen4-35B-A3B** Live `opencode` CLI Tool Call (`11.3K` ctx) | 60.4 / 54.7 tok/s | **75.89 / 58.47 tok/s** | **+25.6%** | `8,692/11,339` cached (`3.19 s` pf), KV archive 126.9 MiB in `22.0 ms` (`v0.11.1`: `74.5 / 59.8 tok/s`) |
 | **Qwen4-35B-A3B** Live SSE XML Tool Call (`read_file`) | 67.76 tok/s | **67.07 tok/s** (`1.38 s`) | — | Exact `finish=tool_calls` JSON args |
-| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`) / Plain `S=1` (pre-rec CB) | 72.04 / 57.47 tok/s | **78.68 / 62.93 tok/s** | **+9.2% / +7.9%** | `hot=96.6–96.8%` across 3 slabs (`4,562–4,820` slots) |
-| **Inkling-2-Mini** Markov MTP (`gamma=1` / `gamma=4`, 256 tok) | 36.46 / 30.37 tok/s | **42.11 / 39.07 tok/s** | **+15.5% / +28.6%** | **256/256 exact** `GEN == MTP`, `hot=98.0–98.9%` (`9.26 GiB`) |
-| **Inkling-2-Mini** Plain `S=1` Decode (256 tok) | 34.60 tok/s | **36.64 tok/s** | **+5.9%** | `hot=98.0%+` (multi-slab NVFP4 `HotExpertCache`) |
+| **Qwen4-35B-A3B** CLI Built-in MTP (`gamma=1`) / Plain `S=1` (pre-rec CB) | 72.04 / 57.47 tok/s | **78.68 / 62.93 tok/s** | **+9.2% / +7.9%** | `hot=96.6–96.8%` across 3 slabs (`4,562–4,820` slots; `v0.11.1` elastic 30 slabs: `72.9 tok/s` MTP) |
+| **Inkling-2-Mini** Markov MTP (`gamma=4`, 256 tok) | 30.37 tok/s | **53.50 tok/s** (`v0.11.1`) | **+76.2%** | **256/256 exact** `GEN == MTP`, dual-pool NVFP4+MXFP8 (`8.22 GiB`, `v0.7.0`: `39.07 tok/s`) |
+| **Inkling-2-Mini** Plain `S=1` Decode (256 tok) | 34.60 tok/s | **44.28 tok/s** (`v0.11.1`) | **+28.0%** | Dual-pool NVFP4+MXFP8 `HotExpertCache` (`v0.7.0`: `36.64 tok/s`) |
 | **VRAM Sustained Bandwidth** (`512 MiB x 20` BDA) | — | **316.3 GB/s** | — | 98.8% of 320 GB/s GDDR6 bus |
 
 ## NVIDIA RTX 5090
