@@ -63,7 +63,15 @@ For comparisons, set `NANOVK_NO_ALU_GEMM=1` to disable the Qwen4 ALU path or `NA
 
 ### Discrete GPUs
 
-No special driver env vars needed: `nanovk` automatically detects `discreteGpu`, selects full-VRAM mode on `>= 20 GiB` free VRAM (or multi-slab `HotExpertCache` via `VK_EXT_memory_budget` on 8-16 GB cards), enables `Q8_0` KV cache, and enforces Wave32 on AMD RDNA:
+No special driver env vars needed: `nanovk` automatically detects `discreteGpu`, selects full-VRAM mode on `>= 20 GiB` free VRAM (or multi-slab `HotExpertCache` via `VK_EXT_memory_budget` on 8-16 GB cards), enables `Q8_0` KV cache, and enforces Wave32 on AMD RDNA.
+
+On desktop GPUs (active `WAYLAND_DISPLAY`/`DISPLAY`, or any discrete GPU `<= 12 GiB`), `nanovk` automatically reserves **1 GiB** of compositor headroom and enables **elastic `HotExpertCache`** (`256 MiB` slabs): it polls `VK_EXT_memory_budget` once per second while idle (and between requests), immediately shedding slabs in `< 2 ms` if free VRAM drops below the low watermark (default `768 MiB` Vulkan budget ≈ `~1.25 GiB` `nvidia-smi` free) and smoothly reclaiming slabs after a 10 s cooldown when VRAM frees up.
+
+| Env Var | Default | Purpose |
+|---|---|---|
+| `NANOVK_VRAM_RESERVE_MB` | `1024` (desktop / `<= 12 GiB`), `0` (headless `> 12 GiB`) | Compositor VRAM headroom (MiB). Set `0` on dedicated headless boxes for maximum cache size. |
+| `NANOVK_VRAM_MB` | unset (auto) | Optional hard upper cap (MiB) on weights + `HotExpertCache` (clamped to safe available VRAM). |
+| `NANOVK_ELASTIC_CACHE` | auto (`1` when reserve > 0) | Set `0` to disable live `256 MiB` slab shrink/grow, or `1` to force it on. |
 
 ```bash
 # Example: 32K ctx on 8 GB VRAM (or --max-ctx 65536 on 16-32 GB VRAM)

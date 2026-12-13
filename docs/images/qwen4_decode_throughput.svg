@@ -12,7 +12,7 @@
   .leg { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
 </style></defs>
 <rect class="bg" x="1" y="1" width="1038" height="493" rx="12" ry="12"/>
-<text class="title" x="76" y="38">Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (Linux, v0.9.0)</text>
+<text class="title" x="76" y="38">Qwen4-35B-A3B Decode Throughput on Apple M1 Ultra (Linux, v0.11.0)</text>
 <text class="subtitle" x="76" y="60">64-core G13D GPU · Pre-Rec CBs · 128-Split 16×16×16 GQA-8 coopmat FlashDecoding (2.69× @ 40K) · 96K Q8_0 KV (512/512 exact)</text>
 <rect x="76" y="76" width="12" height="12" rx="3" fill="#6e7681"/>
 <text class="leg" x="94" y="86.5">mlx-lm baseline</text>

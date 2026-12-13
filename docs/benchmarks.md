@@ -135,9 +135,9 @@ INK_IDS="200001,200008,12800,315,279,1938,374,264,1546,315,279,4340,13,200007,20
 
 ## Cross-platform summary
 
-This v0.9.0 snapshot predates Meteor Lake support. The following tables preserve the results from the original hardware runs.
+Overview across all six tested GPUs (see the individual platform sections below for exact versions and test conditions):
 
-![nanovk v0.9.0 Multi-GPU Comparison](images/qwen4_multi_gpu_comparison.svg)
+![nanovk v0.11.0 Multi-GPU Comparison](images/qwen4_multi_gpu_comparison.svg)
 
 | Workload (`Qwen4-35B-A3B`) | NVIDIA RTX 5090 32 GB (Full VRAM) | Apple M1 Ultra 64 GB (UMA + Dual-ANE) | AMD RX 9060 XT 16 GB (Mesa RADV Wave32) | Intel Arc B390 23 GB (Xe3 / Mesa ANV) | NVIDIA RTX 3070 Ti 8 GB (VRAM + PCIe 4.0) |
 |---|---:|---:|---:|---:|---:|
