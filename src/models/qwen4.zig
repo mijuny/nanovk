@@ -573,8 +573,13 @@ const ArgmaxPush = extern struct {
     logits_f32: u64,
     out_tok_addr: u64,
     out_val_addr: u64,
+    cand_ids_addr: u64 = 0,
+    cand_vals_addr: u64 = 0,
+    cand_cnt_addr: u64 = 0,
     vocab_size: u32,
     softcap: f32,
+    cand_window: f32 = 0.0,
+    cand_cap: u32 = 0,
 };
 
 const MtpPrepPush = extern struct {
@@ -7458,4 +7463,33 @@ test "elastic hot cache hysteresis shrinks immediately and respects grow cooldow
         HotExpertCache.ElasticAction.none,
         HotExpertCache.decideElasticAction(2000 * MiB, low, high, 3, 456, 3 * slab, 3 * slab + 64 * MiB, slab, 30 * std.time.ns_per_s, 0, cd),
     );
+}
+
+test "ArgmaxPush matches inkling_argmax_softcap.comp 72-byte ABI" {
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(ArgmaxPush));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ArgmaxPush, "logits_bf16"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ArgmaxPush, "logits_f32"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ArgmaxPush, "out_tok_addr"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ArgmaxPush, "out_val_addr"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(ArgmaxPush, "cand_ids_addr"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(ArgmaxPush, "cand_vals_addr"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(ArgmaxPush, "cand_cnt_addr"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(ArgmaxPush, "vocab_size"));
+    try std.testing.expectEqual(@as(usize, 60), @offsetOf(ArgmaxPush, "softcap"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(ArgmaxPush, "cand_window"));
+    try std.testing.expectEqual(@as(usize, 68), @offsetOf(ArgmaxPush, "cand_cap"));
+
+    const pc: ArgmaxPush = .{
+        .logits_bf16 = 0x1000,
+        .logits_f32 = 0x2000,
+        .out_tok_addr = 0x3000,
+        .out_val_addr = 0x4000,
+        .vocab_size = 248320,
+        .softcap = 0.0,
+    };
+    try std.testing.expectEqual(@as(u64, 0), pc.cand_ids_addr);
+    try std.testing.expectEqual(@as(u64, 0), pc.cand_vals_addr);
+    try std.testing.expectEqual(@as(u64, 0), pc.cand_cnt_addr);
+    try std.testing.expectEqual(@as(f32, 0.0), pc.cand_window);
+    try std.testing.expectEqual(@as(u32, 0), pc.cand_cap);
 }
