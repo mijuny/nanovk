@@ -32,6 +32,8 @@ pub const WeightStore = struct {
     vram_cur_offset: u64,
     vram_slab_size: u64,
     vram_budget_bytes: u64,
+    compositor_reserve_bytes: u64,
+    explicit_vram_cap_bytes: ?u64,
     vram_alloc_bytes: u64,
     vram_bytes: u64,
     keep_trunk_moe_in_ram: bool,
@@ -40,19 +42,38 @@ pub const WeightStore = struct {
     map: std.StringHashMap(TensorGpu),
     owned_keys: std.ArrayList([]u8),
 
-    fn defaultVramBudget(ctx: *const vk_ctx.VkCtx, reserve: u64) u64 {
-        if (!ctx.info.is_discrete) return 0;
-        if (std.c.getenv("NANOVK_VRAM_MB")) |val_z| {
-            const val = std.mem.sliceTo(val_z, 0);
-            if (std.fmt.parseInt(u64, val, 10)) |mb| {
-                return mb * 1024 * 1024;
-            } else |_| {}
+    fn parseEnvU64(name: [*:0]const u8) ?u64 {
+        const val_z = std.c.getenv(name) orelse return null;
+        const val = std.mem.sliceTo(val_z, 0);
+        return std.fmt.parseInt(u64, val, 10) catch null;
+    }
+
+    pub fn defaultCompositorReserve(has_display: bool, device_local_bytes: u64, explicit_reserve_mb: ?u64) u64 {
+        if (explicit_reserve_mb) |mb| {
+            return mb * 1024 * 1024;
         }
-        const avail = ctx.info.device_local_avail_bytes;
-        if (avail > reserve) {
-            return avail - reserve;
+        // Keep 1 GiB headroom for Wayland/X11 compositor & 4K lock/swapchain allocations
+        // when a display session is active or on <=12 GiB desktop-class discrete GPUs.
+        // Set NANOVK_VRAM_RESERVE_MB=0 on dedicated headless hosts for maximum cache size.
+        if (has_display or device_local_bytes <= 12 * 1024 * 1024 * 1024) {
+            return 1024 * 1024 * 1024;
         }
-        return avail / 2;
+        return 0;
+    }
+
+    pub fn computeVramBudget(avail: u64, reserve: u64, compositor_reserve: u64, explicit_vram_mb: ?u64) u64 {
+        const total_reserve = reserve +| compositor_reserve;
+        const auto_budget: u64 = if (avail > total_reserve)
+            avail - total_reserve
+        else if (avail > reserve)
+            (avail - reserve) / 2
+        else
+            0;
+        if (explicit_vram_mb) |mb| {
+            const cap = mb * 1024 * 1024;
+            return @min(cap, auto_budget);
+        }
+        return auto_budget;
     }
 
     pub fn init(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx) WeightStore {
@@ -60,6 +81,16 @@ pub const WeightStore = struct {
     }
 
     pub fn initWithReserve(allocator: std.mem.Allocator, ctx: *const vk_ctx.VkCtx, vram_reserve_bytes: u64) WeightStore {
+        const has_display = (std.c.getenv("WAYLAND_DISPLAY") != null) or (std.c.getenv("DISPLAY") != null);
+        const compositor_reserve = if (ctx.info.is_discrete)
+            defaultCompositorReserve(has_display, ctx.info.device_local_bytes, parseEnvU64("NANOVK_VRAM_RESERVE_MB"))
+        else
+            0;
+        const explicit_vram_mb = parseEnvU64("NANOVK_VRAM_MB");
+        const budget = if (ctx.info.is_discrete)
+            computeVramBudget(ctx.info.device_local_avail_bytes, vram_reserve_bytes, compositor_reserve, explicit_vram_mb)
+        else
+            0;
         return .{
             .allocator = allocator,
             .ctx = ctx,
@@ -71,7 +102,9 @@ pub const WeightStore = struct {
             .vram_pack_slab = null,
             .vram_cur_offset = 0,
             .vram_slab_size = 128 * 1024 * 1024, // 128 MiB pack slabs for small/medium tensors
-            .vram_budget_bytes = defaultVramBudget(ctx, vram_reserve_bytes),
+            .vram_budget_bytes = budget,
+            .compositor_reserve_bytes = compositor_reserve,
+            .explicit_vram_cap_bytes = if (explicit_vram_mb) |mb| mb * 1024 * 1024 else null,
             .vram_alloc_bytes = 0,
             .vram_bytes = 0,
             .keep_trunk_moe_in_ram = false,
@@ -489,4 +522,29 @@ fn readAllFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         off += @intCast(n);
     }
     return buf;
+}
+
+test "vram budget reserves compositor headroom and honors caps" {
+    const MiB: u64 = 1024 * 1024;
+    const GiB: u64 = 1024 * MiB;
+
+    // 8 GiB desktop GPU with display: defaults to 1 GiB compositor reserve
+    try std.testing.expectEqual(1 * GiB, WeightStore.defaultCompositorReserve(true, 8 * GiB, null));
+    // 8 GiB GPU over SSH/TTY (no DISPLAY): still reserves 1 GiB on <=12 GiB cards
+    try std.testing.expectEqual(1 * GiB, WeightStore.defaultCompositorReserve(false, 8 * GiB, null));
+    // 32 GiB headless GPU: 0 compositor reserve by default
+    try std.testing.expectEqual(@as(u64, 0), WeightStore.defaultCompositorReserve(false, 32 * GiB, null));
+    // 32 GiB desktop GPU with display: 1 GiB compositor reserve
+    try std.testing.expectEqual(1 * GiB, WeightStore.defaultCompositorReserve(true, 32 * GiB, null));
+    // Explicit override to 0 disables compositor reserve
+    try std.testing.expectEqual(@as(u64, 0), WeightStore.defaultCompositorReserve(true, 8 * GiB, 0));
+
+    // Boot-time scenario: 7000 MiB free, 900 MiB model reserve, 1024 MiB compositor reserve, 3072 MiB cap
+    try std.testing.expectEqual(3072 * MiB, WeightStore.computeVramBudget(7000 * MiB, 900 * MiB, 1024 * MiB, 3072));
+    // Mid-session scenario: 4800 MiB free -> auto = 2876 MiB < 3072 MiB cap
+    try std.testing.expectEqual(2876 * MiB, WeightStore.computeVramBudget(4800 * MiB, 900 * MiB, 1024 * MiB, 3072));
+    // Tight VRAM: avail between reserve and total_reserve -> half of remaining above model reserve
+    try std.testing.expectEqual(300 * MiB, WeightStore.computeVramBudget(1500 * MiB, 900 * MiB, 1024 * MiB, null));
+    // Exhausted VRAM: avail <= model reserve -> 0 (spill weights to host RAM)
+    try std.testing.expectEqual(@as(u64, 0), WeightStore.computeVramBudget(800 * MiB, 900 * MiB, 1024 * MiB, 3072));
 }

@@ -1002,6 +1002,7 @@ fn prefillWithCache(
             }
             // Mid-prefill HotExpertCache warmup after first >=256-tok chunk so remaining chunks of long prompts run hot!
             if (off == 0 and chunk.len >= 256 and target_end < total) {
+                _ = m.rebalanceHotExperts(nowNs());
                 _ = m.syncHotExperts();
             }
         } else {
@@ -1303,7 +1304,10 @@ fn handleChatCompletions(st: *ServerState, req_alloc: std.mem.Allocator, fd: c_i
     };
     const prefill_ns = nowNs() - t_pre0;
     const prefill_ms = @as(f64, @floatFromInt(prefill_ns)) / 1e6;
-    if (st.req_counter == 1) _ = st.model.syncHotExperts();
+    if (st.req_counter == 1) {
+        _ = st.model.rebalanceHotExperts(nowNs());
+        _ = st.model.syncHotExperts();
+    }
 
     // Track seen token counts (for optional repetition/presence/frequency penalties)
     var seen_counts: std.AutoHashMapUnmanaged(u32, u32) = .{};
@@ -1977,6 +1981,7 @@ fn handleChatCompletions(st: *ServerState, req_alloc: std.mem.Allocator, fd: c_i
             st.prefix_cache.saveSlot(2, &st.model, all_tokens.items);
         }
     }
+    _ = st.model.rebalanceHotExperts(nowNs());
     _ = st.model.syncHotExperts();
 
     std.debug.print("[req #{d}] prompt={d} (cached={d}) prefill={d:.1}ms | gen={d} tok ({d:.2} tok/s, spec={d:.1}% ng={d}/{d}, hot={d:.1}%) | finish={s}\n", .{
@@ -2711,7 +2716,10 @@ fn finishBatchJob(st: *ServerState, req_alloc: std.mem.Allocator, job: *BatchJob
 
     _ = c.close(job.fd);
     st.model.scrubSlot(job.slot);
-    if (job.req_id == 1) _ = st.model.syncHotExperts();
+    if (job.req_id == 1) {
+        _ = st.model.rebalanceHotExperts(nowNs());
+        _ = st.model.syncHotExperts();
+    }
     job.deinit(req_alloc);
     req_alloc.destroy(job);
 }
@@ -3114,15 +3122,22 @@ fn runBatchedLoop(st: *ServerState, req_alloc: std.mem.Allocator, listen_fd: c_i
     var num_active: usize = 0;
 
     while (true) {
-        // 1. Accept arriving connections (block at 0% CPU when idle; non-blocking drain while slots are free)
+        // 1. Accept arriving connections (block at 0% CPU when idle, or 1s poll for elastic VRAM rebalance)
         while (num_active < max_slots) {
             var pfd = c.struct_pollfd{
                 .fd = listen_fd,
                 .events = c.POLLIN,
                 .revents = 0,
             };
-            const timeout_ms: c_int = if (num_active == 0) -1 else 0;
+            const timeout_ms: c_int = if (num_active == 0)
+                (if (st.model.hasElasticHotCache()) 1000 else -1)
+            else
+                0;
             const pr = c.poll(&pfd, 1, timeout_ms);
+            if (pr == 0 and num_active == 0) {
+                _ = st.model.rebalanceHotExperts(nowNs());
+                continue;
+            }
             if (pr <= 0) break;
             if ((pfd.revents & c.POLLIN) == 0) break;
 
@@ -3342,6 +3357,20 @@ pub fn runServer(allocator: std.mem.Allocator, cfg_in: ServeConfig) !void {
     }
 
     while (true) {
+        if (state.model.hasElasticHotCache()) {
+            var pfd = c.struct_pollfd{
+                .fd = listen_fd,
+                .events = c.POLLIN,
+                .revents = 0,
+            };
+            const pr = c.poll(&pfd, 1, 1000);
+            if (pr == 0) {
+                _ = state.model.rebalanceHotExperts(nowNs());
+                continue;
+            }
+            if (pr < 0 or (pfd.revents & c.POLLIN) == 0) continue;
+        }
+
         var cli_addr: c.struct_sockaddr_in = undefined;
         var cli_len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
         const client_fd = c.accept(listen_fd, @ptrCast(&cli_addr), &cli_len);

@@ -66,6 +66,8 @@ pub const DeviceInfo = struct {
     heap0_bytes: u64,
     device_local_bytes: u64,
     device_local_avail_bytes: u64,
+    device_local_heap_idx: u32,
+    has_mem_budget: bool,
     host_visible_bytes: u64,
     is_discrete: bool,
     has_bda: bool,
@@ -617,12 +619,14 @@ pub const VkCtx = struct {
 
         var device_local_bytes: u64 = 0;
         var device_local_avail_bytes: u64 = 0;
+        var device_local_heap_idx: u32 = 0;
         var host_visible_bytes: u64 = 0;
         for (0..mem_props.memoryHeapCount) |hi| {
             const h = mem_props.memoryHeaps[hi];
             if ((h.flags & vk.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
                 if (h.size > device_local_bytes) {
                     device_local_bytes = h.size;
+                    device_local_heap_idx = @intCast(hi);
                     device_local_avail_bytes = if (has_mem_budget_ext and mem_budget.heapBudget[hi] > mem_budget.heapUsage[hi])
                         mem_budget.heapBudget[hi] - mem_budget.heapUsage[hi]
                     else
@@ -662,6 +666,8 @@ pub const VkCtx = struct {
             .heap0_bytes = if (mem_props.memoryHeapCount > 0) mem_props.memoryHeaps[0].size else 0,
             .device_local_bytes = device_local_bytes,
             .device_local_avail_bytes = device_local_avail_bytes,
+            .device_local_heap_idx = device_local_heap_idx,
+            .has_mem_budget = has_mem_budget_ext,
             .host_visible_bytes = host_visible_bytes,
             .is_discrete = is_discrete,
             .has_bda = f12.bufferDeviceAddress == vk.VK_TRUE,
@@ -705,6 +711,27 @@ pub const VkCtx = struct {
             .mem_props = mem_props,
             .info = info,
         };
+    }
+
+    pub fn waitQueueIdle(self: *const VkCtx) void {
+        _ = vk.vkQueueWaitIdle(self.queue);
+    }
+
+    /// Queries live free device-local VRAM via VK_EXT_memory_budget (< 50 us).
+    /// Returns null if VK_EXT_memory_budget is unavailable or on non-discrete GPUs.
+    pub fn queryDeviceLocalAvail(self: *const VkCtx) ?u64 {
+        if (!self.info.is_discrete or !self.info.has_mem_budget) return null;
+        if (self.info.device_local_heap_idx >= self.mem_props.memoryHeapCount) return null;
+        var mem_budget = std.mem.zeroes(vk.VkPhysicalDeviceMemoryBudgetPropertiesEXT);
+        mem_budget.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        var mem_props2 = std.mem.zeroes(vk.VkPhysicalDeviceMemoryProperties2);
+        mem_props2.sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        mem_props2.pNext = &mem_budget;
+        vk.vkGetPhysicalDeviceMemoryProperties2(self.phys, &mem_props2);
+        const hi = self.info.device_local_heap_idx;
+        const budget = mem_budget.heapBudget[hi];
+        const usage = mem_budget.heapUsage[hi];
+        return if (budget > usage) budget - usage else 0;
     }
 
     pub fn deinit(self: *VkCtx) void {

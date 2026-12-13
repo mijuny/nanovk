@@ -1591,8 +1591,11 @@ const AttnCacheEntry = struct {
 /// into GDDR6X VRAM via ONE vkCmdCopyBuffer batch with 2x hysteresis + exponential aging.
 const HotExpertCache = struct {
     const SLOT_BYTES: u64 = 0x1B0000; // 1,769,472 bytes (1.6875 MiB)
-    const MAX_POOLS: usize = 8;
+    const MAX_POOLS: usize = 64;
     const MAX_SLOTS_PER_POOL: usize = 2048; // 3.38 GiB/slab (< 4 GiB RADV maxBufferSize!)
+    const ELASTIC_SLAB_SLOTS: usize = 152; // 256.5 MiB/slab for live VRAM shrink/grow on desktop GPUs
+    const ELASTIC_SLAB_BYTES: u64 = ELASTIC_SLAB_SLOTS * SLOT_BYTES;
+    const GROW_COOLDOWN_NS: u64 = 10 * std.time.ns_per_s;
     const MAX_TOTAL_SLOTS: usize = NUM_LAYERS * NUM_EXPERTS; // 10,240 (100% of all 40x256 experts!)
     const SLOTS_BYTES: u64 = NUM_LAYERS * NUM_EXPERTS * 8; // u64 direct BDA address (0 = RAM miss)
     const HITS_BYTES: u64 = NUM_LAYERS * NUM_EXPERTS * 4;
@@ -1607,6 +1610,7 @@ const HotExpertCache = struct {
     const SrcSlice = struct { buf: vk_ctx.GpuBuf, off: u64 };
     const Resident = struct { l: u8, e: u16 }; // l == 0xFF -> free slot
     const PoolLoc = struct { pool_idx: u8, off: u64, addr: u64 };
+    const ElasticAction = enum { none, shrink, grow };
 
     pools: [MAX_POOLS]vk_ctx.GpuBuf,
     pool_slot_counts: [MAX_POOLS]u32,
@@ -1614,6 +1618,11 @@ const HotExpertCache = struct {
     total_vram_bytes: u64,
     meta_buf: vk_ctx.GpuBuf, // [0..SLOTS_BYTES): u64 slot_addrs (0=miss); [SLOTS_BYTES..): u32 hits
     total_slots: u32,
+    elastic: bool,
+    low_water_bytes: u64,
+    high_water_bytes: u64,
+    max_vram_bytes: ?u64,
+    last_change_ns: u64,
     resident: [MAX_TOTAL_SLOTS]Resident,
     layer_src: [NUM_LAYERS][9]SrcSlice,
 
@@ -1630,11 +1639,43 @@ const HotExpertCache = struct {
         unreachable;
     }
 
+    pub fn decideElasticAction(
+        avail: u64,
+        low_water: u64,
+        high_water: u64,
+        num_pools: usize,
+        total_slots: u32,
+        total_vram_bytes: u64,
+        max_vram_bytes: ?u64,
+        slab_bytes: u64,
+        now_ns: u64,
+        last_change_ns: u64,
+        grow_cooldown_ns: u64,
+    ) ElasticAction {
+        if (avail < low_water and num_pools > 0) return .shrink;
+        if (avail >= high_water and num_pools < MAX_POOLS and total_slots < MAX_TOTAL_SLOTS) {
+            if (max_vram_bytes) |cap| {
+                if (total_vram_bytes +| slab_bytes > cap) return .none;
+            }
+            if (last_change_ns == 0 or now_ns >= last_change_ns +| grow_cooldown_ns) {
+                return .grow;
+            }
+        }
+        return .none;
+    }
+
     fn init(ctx: *const vk_ctx.VkCtx, store: *const weights.WeightStore) !?HotExpertCache {
         if (!ctx.info.is_discrete) return null;
+        const elastic_env: ?bool = if (std.c.getenv("NANOVK_ELASTIC_CACHE")) |v| blk: {
+            const s = std.mem.sliceTo(v, 0);
+            break :blk !std.mem.eql(u8, s, "0");
+        } else null;
+        const elastic = ctx.info.has_mem_budget and (elastic_env orelse (store.compositor_reserve_bytes > 0));
+        const slab_slots: usize = if (elastic) ELASTIC_SLAB_SLOTS else MAX_SLOTS_PER_POOL;
+
         const avail = store.remainingVramBudget();
         var want_slots: usize = @intCast(@min(avail / SLOT_BYTES, MAX_TOTAL_SLOTS));
-        if (want_slots == 0) return null;
+        if (!elastic and want_slots == 0) return null;
 
         var pools: [MAX_POOLS]vk_ctx.GpuBuf = undefined;
         var pool_slot_counts: [MAX_POOLS]u32 = [_]u32{0} ** MAX_POOLS;
@@ -1644,7 +1685,7 @@ const HotExpertCache = struct {
         errdefer for (0..num_pools) |pi| ctx.freeBuf(pools[pi]);
 
         while (want_slots > 0 and num_pools < MAX_POOLS) {
-            var chunk: usize = @min(want_slots, MAX_SLOTS_PER_POOL);
+            var chunk: usize = @min(want_slots, slab_slots);
             var got: ?vk_ctx.GpuBuf = null;
             while (chunk > 0) : (chunk -|= 16) {
                 if (ctx.allocDeviceBuf(@as(u64, chunk) * SLOT_BYTES)) |buf| {
@@ -1659,9 +1700,9 @@ const HotExpertCache = struct {
             total_slots += chunk;
             total_vram_bytes += buf.size;
             want_slots -= chunk;
-            if (chunk < MAX_SLOTS_PER_POOL and want_slots > 0) break; // hit VRAM limit on partial slab
+            if (chunk < slab_slots and want_slots > 0) break; // hit VRAM limit on partial slab
         }
-        if (total_slots == 0) return null;
+        if (!elastic and total_slots == 0) return null;
 
         const meta_sz: u64 = SLOTS_BYTES + HITS_BYTES; // 120 KiB
         const meta_buf = try ctx.allocBuf(meta_sz);
@@ -1671,6 +1712,17 @@ const HotExpertCache = struct {
         const hits_ptr: [*]u32 = @ptrCast(@alignCast(meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
         for (0..NUM_LAYERS * NUM_EXPERTS) |i| hits_ptr[i] = 0;
 
+        const base_reserve: u64 = if (store.compositor_reserve_bytes > 0)
+            store.compositor_reserve_bytes
+        else
+            1024 * 1024 * 1024;
+        const low_water: u64 = @max(256 * 1024 * 1024, (base_reserve * 3) / 4);
+        const high_water: u64 = low_water + ELASTIC_SLAB_BYTES + 256 * 1024 * 1024;
+        const max_vram: ?u64 = if (store.explicit_vram_cap_bytes) |cap|
+            (if (cap > store.vram_alloc_bytes) cap - store.vram_alloc_bytes else 0)
+        else
+            null;
+
         var hc = HotExpertCache{
             .pools = pools,
             .pool_slot_counts = pool_slot_counts,
@@ -1678,6 +1730,11 @@ const HotExpertCache = struct {
             .total_vram_bytes = total_vram_bytes,
             .meta_buf = meta_buf,
             .total_slots = @intCast(total_slots),
+            .elastic = elastic,
+            .low_water_bytes = low_water,
+            .high_water_bytes = high_water,
+            .max_vram_bytes = max_vram,
+            .last_change_ns = 0,
             .resident = [_]Resident{.{ .l = 0xFF, .e = 0 }} ** MAX_TOTAL_SLOTS,
             .layer_src = undefined,
         };
@@ -1698,6 +1755,116 @@ const HotExpertCache = struct {
         for (0..self.num_pools) |pi| ctx.freeBuf(self.pools[pi]);
     }
 
+    fn shrinkOneSlab(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx) bool {
+        if (self.num_pools == 0) return false;
+        ctx.waitQueueIdle();
+        const pi = self.num_pools - 1;
+        const cnt = self.pool_slot_counts[pi];
+        const start_slot: usize = @intCast(self.total_slots - cnt);
+        const end_slot: usize = @intCast(self.total_slots);
+        const slots_all: [*]u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
+        for (start_slot..end_slot) |s| {
+            const r = self.resident[s];
+            if (r.l != 0xFF) {
+                slots_all[@as(usize, r.l) * NUM_EXPERTS + r.e] = 0;
+                self.resident[s] = .{ .l = 0xFF, .e = 0 };
+            }
+        }
+        const freed_bytes = self.pools[pi].size;
+        ctx.freeBuf(self.pools[pi]);
+        self.total_vram_bytes -= freed_bytes;
+        self.total_slots -= cnt;
+        self.pool_slot_counts[pi] = 0;
+        self.num_pools -= 1;
+        return true;
+    }
+
+    fn growOneSlab(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx) bool {
+        if (self.num_pools >= MAX_POOLS or self.total_slots >= MAX_TOTAL_SLOTS) return false;
+        const rem_slots: usize = MAX_TOTAL_SLOTS - @as(usize, self.total_slots);
+        var chunk: usize = @min(ELASTIC_SLAB_SLOTS, rem_slots);
+        if (self.max_vram_bytes) |cap| {
+            if (cap <= self.total_vram_bytes) return false;
+            const cap_slots: usize = @intCast((cap - self.total_vram_bytes) / SLOT_BYTES);
+            chunk = @min(chunk, cap_slots);
+        }
+        if (chunk == 0) return false;
+        const buf = ctx.allocDeviceBuf(@as(u64, chunk) * SLOT_BYTES) catch return false;
+        const old_total: usize = @intCast(self.total_slots);
+        self.pools[self.num_pools] = buf;
+        self.pool_slot_counts[self.num_pools] = @intCast(chunk);
+        self.num_pools += 1;
+        self.total_slots += @intCast(chunk);
+        self.total_vram_bytes += buf.size;
+        for (old_total..@as(usize, self.total_slots)) |s| {
+            self.resident[s] = .{ .l = 0xFF, .e = 0 };
+        }
+        return true;
+    }
+
+    /// Dynamically shrinks or grows HotExpertCache slabs based on live VK_EXT_memory_budget VRAM pressure.
+    /// Must only be called when no GPU command buffer is in flight (idle poll loop or between requests).
+    /// Returns slab count delta (<0 shrunk, >0 grown, 0 unchanged).
+    fn rebalance(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx, now_ns: u64) i32 {
+        if (!self.elastic) return 0;
+        var avail = ctx.queryDeviceLocalAvail() orelse return 0;
+        const action = decideElasticAction(
+            avail,
+            self.low_water_bytes,
+            self.high_water_bytes,
+            self.num_pools,
+            self.total_slots,
+            self.total_vram_bytes,
+            self.max_vram_bytes,
+            ELASTIC_SLAB_BYTES,
+            now_ns,
+            self.last_change_ns,
+            GROW_COOLDOWN_NS,
+        );
+        switch (action) {
+            .none => return 0,
+            .shrink => {
+                const before_slots = self.total_slots;
+                const before_bytes = self.total_vram_bytes;
+                var shrunk: i32 = 0;
+                while (shrunk < 4 and avail < self.low_water_bytes and self.num_pools > 0) {
+                    if (!self.shrinkOneSlab(ctx)) break;
+                    shrunk += 1;
+                    avail = ctx.queryDeviceLocalAvail() orelse break;
+                }
+                if (shrunk > 0) {
+                    self.last_change_ns = now_ns;
+                    const freed_mib = @as(f64, @floatFromInt(before_bytes - self.total_vram_bytes)) / (1024.0 * 1024.0);
+                    std.debug.print("[vram-elastic] shrink -{d} slab(s) (-{d:.0} MiB): {d} -> {d} hot slots ({d:.2} GiB VRAM, avail={d} MiB)\n", .{
+                        shrunk,
+                        freed_mib,
+                        before_slots,
+                        self.total_slots,
+                        @as(f64, @floatFromInt(self.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        avail / (1024 * 1024),
+                    });
+                }
+                return -shrunk;
+            },
+            .grow => {
+                const before_slots = self.total_slots;
+                const before_bytes = self.total_vram_bytes;
+                self.last_change_ns = now_ns; // back off cooldown even if alloc fails
+                if (!self.growOneSlab(ctx)) return 0;
+                avail = ctx.queryDeviceLocalAvail() orelse avail;
+                const added_mib = @as(f64, @floatFromInt(self.total_vram_bytes - before_bytes)) / (1024.0 * 1024.0);
+                std.debug.print("[vram-elastic] grow +1 slab (+{d:.0} MiB): {d} -> {d} hot slots ({d:.2} GiB VRAM, avail={d} MiB)\n", .{
+                    added_mib,
+                    before_slots,
+                    self.total_slots,
+                    @as(f64, @floatFromInt(self.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    avail / (1024 * 1024),
+                });
+                return 1;
+            },
+        }
+    }
+
     fn slotsAddr(self: *const HotExpertCache, l: usize) u64 {
         return self.meta_buf.addr + @as(u64, l) * NUM_EXPERTS * 8;
     }
@@ -1713,6 +1880,7 @@ const HotExpertCache = struct {
     /// Promotes the hottest global (layer, expert) pairs into VRAM in ONE batched GPU transfer (2x hysteresis + aging).
     fn sync(self: *HotExpertCache, ctx: *const vk_ctx.VkCtx) !u32 {
         const n_slots: usize = self.total_slots;
+        if (n_slots == 0) return 0;
         const slots_all: [*]u64 = @ptrCast(@alignCast(self.meta_buf.mapped));
         const hits_all: [*]u32 = @ptrCast(@alignCast(self.meta_buf.mapped + @as(usize, @intCast(SLOTS_BYTES))));
 
@@ -2248,11 +2416,21 @@ pub const Qwen4Model = struct {
         const hot_cache = if (store.keep_trunk_moe_in_ram) try HotExpertCache.init(ctx, &store) else null;
         errdefer if (hot_cache) |*hc| hc.deinit(ctx);
         if (hot_cache) |hc| {
-            std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM across {d} slabs)\n", .{
-                hc.total_slots,
-                @as(f64, @floatFromInt(hc.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
-                hc.num_pools,
-            });
+            if (hc.elastic) {
+                std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM across {d} slabs, elastic {d}..{d} MiB avail)\n", .{
+                    hc.total_slots,
+                    @as(f64, @floatFromInt(hc.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    hc.num_pools,
+                    hc.low_water_bytes / (1024 * 1024),
+                    hc.high_water_bytes / (1024 * 1024),
+                });
+            } else {
+                std.debug.print("  HotExpertCache: {d} global slots ({d:.2} GiB VRAM across {d} slabs)\n", .{
+                    hc.total_slots,
+                    @as(f64, @floatFromInt(hc.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    hc.num_pools,
+                });
+            }
         }
 
         return Qwen4Model{
@@ -3194,6 +3372,17 @@ pub const Qwen4Model = struct {
 
     fn expPoolAddr(self: *const Qwen4Model, l: usize) u64 {
         return if (self.hot_cache) |hc| hc.poolAddr(l) else 0;
+    }
+
+    pub fn hasElasticHotCache(self: *const Qwen4Model) bool {
+        return if (self.hot_cache) |hc| hc.elastic else false;
+    }
+
+    pub fn rebalanceHotExperts(self: *Qwen4Model, now_ns: u64) i32 {
+        if (self.hot_cache) |*hc| {
+            return hc.rebalance(self.ctx, now_ns);
+        }
+        return 0;
     }
 
     pub fn syncHotExperts(self: *Qwen4Model) u32 {
@@ -7225,4 +7414,48 @@ pub fn runXmxSelfTest(ctx: *const vk_ctx.VkCtx) !void {
             s8_ms / xmx_ms,
         });
     }
+}
+
+test "elastic hot cache hysteresis shrinks immediately and respects grow cooldown and caps" {
+    const MiB: u64 = 1024 * 1024;
+    const low: u64 = 768 * MiB;
+    const high: u64 = 1280 * MiB;
+    const slab: u64 = HotExpertCache.ELASTIC_SLAB_BYTES;
+    const cd: u64 = HotExpertCache.GROW_COOLDOWN_NS;
+
+    // Below low watermark with slabs -> shrink immediately even inside cooldown
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.shrink,
+        HotExpertCache.decideElasticAction(600 * MiB, low, high, 3, 456, 3 * slab, null, slab, 1 * std.time.ns_per_s, 1 * std.time.ns_per_s, cd),
+    );
+    // Below low watermark with 0 slabs -> none (cannot shrink below 0)
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.none,
+        HotExpertCache.decideElasticAction(200 * MiB, low, high, 0, 0, 0, null, slab, 5 * std.time.ns_per_s, 0, cd),
+    );
+    // Inside deadband [low, high) -> none (no oscillation)
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.none,
+        HotExpertCache.decideElasticAction(1000 * MiB, low, high, 3, 456, 3 * slab, null, slab, 20 * std.time.ns_per_s, 1 * std.time.ns_per_s, cd),
+    );
+    // Above high watermark inside cooldown -> none
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.none,
+        HotExpertCache.decideElasticAction(1600 * MiB, low, high, 3, 456, 3 * slab, null, slab, 8 * std.time.ns_per_s, 2 * std.time.ns_per_s, cd),
+    );
+    // Above high watermark after cooldown -> grow
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.grow,
+        HotExpertCache.decideElasticAction(1600 * MiB, low, high, 3, 456, 3 * slab, null, slab, 15 * std.time.ns_per_s, 2 * std.time.ns_per_s, cd),
+    );
+    // Above high watermark from 0 slabs (startup under heavy load -> later freed) -> grow
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.grow,
+        HotExpertCache.decideElasticAction(1600 * MiB, low, high, 0, 0, 0, null, slab, 15 * std.time.ns_per_s, 0, cd),
+    );
+    // Explicit max_vram cap blocks further growth
+    try std.testing.expectEqual(
+        HotExpertCache.ElasticAction.none,
+        HotExpertCache.decideElasticAction(2000 * MiB, low, high, 3, 456, 3 * slab, 3 * slab + 64 * MiB, slab, 30 * std.time.ns_per_s, 0, cd),
+    );
 }
