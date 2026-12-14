@@ -2008,6 +2008,8 @@ pub const Qwen4Model = struct {
     kv_slot_stride: u64 = 0,
     num_slots: u32 = 1,
     slot_pos: [MAX_SLOTS]u32 = [_]u32{0} ** MAX_SLOTS,
+    slot_high_water: [MAX_SLOTS]u32 = [_]u32{0} ** MAX_SLOTS,
+    mtp_high_water: u32 = 0,
     slot_ple_prev: [MAX_SLOTS][2]u32 = [_][2]u32{.{ EOS_TOKEN_ID, EOS_TOKEN_ID }} ** MAX_SLOTS,
     one_kv_data_sz: u64, // byte size of K or V data per layer
     one_kv_sc_sz: u64, // byte size of K or V f32 scales per layer (0 if BF16)
@@ -2608,12 +2610,13 @@ pub const Qwen4Model = struct {
         return gc.state_addr + @as(u64, self.gdn_state_buf_idx) * self.gdn_state_stride;
     }
 
-    /// Zeroes ONLY slot `slot`'s isolated VRAM KV rows (0..slot_pos), GDN state, GDN conv, and PLE conv state.
+    /// Zeroes ONLY slot `slot`'s isolated VRAM KV rows (0..high_water), GDN state, GDN conv, and PLE conv state.
     /// Leaves all other concurrent slots untouched (for stateless/PHI isolation during continuous micro-batching).
     pub fn scrubSlot(self: *Qwen4Model, slot: u32) void {
         if (slot >= self.num_slots) return;
         const cur_p = if (slot == 0) @max(self.pos, self.slot_pos[0]) else self.slot_pos[slot];
-        const clear_pos: u32 = @min(self.max_ctx, cur_p + MAX_BATCH);
+        const hw_p = @max(cur_p, self.slot_high_water[slot]);
+        const clear_pos: u32 = @min(self.max_ctx, hw_p + MAX_BATCH);
         const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
         const head_stride: u64 = @as(u64, self.max_ctx) * vec_bytes;
         const scale_head_stride: u64 = @as(u64, self.max_ctx) * 4;
@@ -2648,7 +2651,7 @@ pub const Qwen4Model = struct {
             }
             if (slot == 0) {
                 if (self.mtp_kv_slab) |mkv| {
-                    const clear_mtp: u32 = @min(self.max_ctx, self.mtp_pos + MAX_BATCH);
+                    const clear_mtp: u32 = @min(self.max_ctx, @max(self.mtp_pos, self.mtp_high_water) + MAX_BATCH);
                     const mtp_data_clear: u64 = @as(u64, clear_mtp) * vec_bytes;
                     const mtp_sc_clear: u64 = @as(u64, clear_mtp) * 4;
                     for (0..2) |bi| {
@@ -2669,13 +2672,30 @@ pub const Qwen4Model = struct {
         const ple_off: usize = @intCast(self.sl.ple_conv_state + @as(u64, slot) * 9 * HC_DIM * 2);
         std.crypto.secureZero(u8, self.scratch.mapped[ple_off .. ple_off + 9 * HC_DIM * 2]);
         self.slot_pos[slot] = 0;
+        self.slot_high_water[slot] = 0;
         self.slot_ple_prev[slot] = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         if (slot == 0) {
+            const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+            std.crypto.secureZero(u8, self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2]);
             self.gdn_state_buf_idx = 0;
             self.pos = 0;
             self.mtp_pos = 0;
+            self.mtp_high_water = 0;
             self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
         }
+    }
+
+    /// Scrubs every slot's VRAM state plus all scratch/prefill buffers (for clean shutdown / zero-residue exit).
+    pub fn scrubAllSlots(self: *Qwen4Model) void {
+        for (0..self.num_slots) |s| self.scrubSlot(@intCast(s));
+        var b = self.ctx.batch();
+        if (b.begin()) |_| {
+            if (self.vram_scratch) |vs| b.fillZero(vs, 0, vs.size);
+            if (self.prefill_scratch) |ps| b.fillZero(ps, 0, ps.size);
+            b.submitAndWait() catch {};
+        } else |_| {}
+        std.crypto.secureZero(u8, self.scratch.slice());
+        if (self.prefill_io) |pio| std.crypto.secureZero(u8, pio.slice());
     }
 
     pub const PrefillSlotResult = struct {
@@ -2684,16 +2704,19 @@ pub const Qwen4Model = struct {
         last_chunk_len: usize,
     };
 
-    /// Prefills `tokens` directly into isolated slot `slot` (`0..num_slots-1`) using full coopmat prefill,
-    /// leaving all other concurrent slots untouched. Returns the first predicted next token + logit buffer location.
-    pub fn prefillSlotFull(
+    /// Prefills one chunk (`1..512` tokens) directly into isolated slot `slot` (`0..num_slots-1`)
+    /// without disturbing any other concurrent slot. Caller must have scrubbed or restored a prefix into `slot`.
+    /// When `slot == 0 and observe_mtp`, feeds the chunk into the 1-layer MTP KV cache as well.
+    pub fn prefillSlotChunk(
         self: *Qwen4Model,
         slot: u32,
-        tokens: []const u32,
+        chunk: []const u32,
+        is_first_chunk: bool,
+        is_last: bool,
+        observe_mtp: bool,
         ane_se: ?*const qwen4_ane.AneSharedExpertBank,
     ) !PrefillSlotResult {
-        std.debug.assert(slot < self.num_slots and tokens.len > 0);
-        self.scrubSlot(slot);
+        std.debug.assert(slot < self.num_slots and chunk.len >= 1 and chunk.len <= 512);
 
         const saved_pos = self.pos;
         const saved_ple_prev = self.ple_prev_toks;
@@ -2705,8 +2728,8 @@ pub const Qwen4Model = struct {
         const ple_off: u64 = @as(u64, slot) * 9 * HC_DIM * 2;
 
         if (slot > 0) {
-            self.pos = 0;
-            self.ple_prev_toks = .{ EOS_TOKEN_ID, EOS_TOKEN_ID };
+            self.pos = self.slot_pos[slot];
+            self.ple_prev_toks = self.slot_ple_prev[slot];
             self.sl.ple_conv_state = saved_ple_st + ple_off;
             self.gdn_state_override_off = (@as(u64, slot) + 1) * self.gdn_state_stride;
             for (0..NUM_ATTN_LAYERS) |l| {
@@ -2739,33 +2762,57 @@ pub const Qwen4Model = struct {
             self.gdn_state_override_off = saved_gdn_ov;
         };
 
-        var off: usize = 0;
         var last_tok: u32 = 0;
-        var last_used_prefill = false;
-        var last_chunk_len: usize = 1;
+        var used_prefill = false;
+        const do_mtp = (slot == 0 and observe_mtp and self.mtp != null);
+        if (chunk.len <= MAX_BATCH) {
+            const br = try self.stepBatch(chunk, is_last, false, false);
+            used_prefill = false;
+            if (is_last) last_tok = br.next_toks[chunk.len - 1];
+            if (do_mtp) {
+                try self.mtpObservePromptBatch(chunk, is_first_chunk);
+                if (self.mtp_pos > self.mtp_high_water) self.mtp_high_water = self.mtp_pos;
+            }
+        } else {
+            const pr = try self.prefillChunk(chunk, is_last, false, ane_se);
+            used_prefill = true;
+            if (is_last) last_tok = pr.next_tok;
+            if (do_mtp) {
+                try self.mtpObservePrefillChunk(chunk, is_first_chunk);
+                if (self.mtp_pos > self.mtp_high_water) self.mtp_high_water = self.mtp_pos;
+            }
+        }
+        self.slot_pos[slot] = self.pos;
+        if (self.pos > self.slot_high_water[slot]) self.slot_high_water[slot] = self.pos;
+        self.slot_ple_prev[slot] = self.ple_prev_toks;
+        return .{
+            .next_tok = last_tok,
+            .logits_from_prefill_buf = used_prefill,
+            .last_chunk_len = chunk.len,
+        };
+    }
+
+    /// Prefills `tokens` directly into isolated slot `slot` (`0..num_slots-1`) using full coopmat prefill,
+    /// leaving all other concurrent slots untouched. Returns the first predicted next token + logit buffer location.
+    pub fn prefillSlotFull(
+        self: *Qwen4Model,
+        slot: u32,
+        tokens: []const u32,
+        ane_se: ?*const qwen4_ane.AneSharedExpertBank,
+    ) !PrefillSlotResult {
+        std.debug.assert(slot < self.num_slots and tokens.len > 0);
+        self.scrubSlot(slot);
+
+        var off: usize = 0;
+        var res: PrefillSlotResult = .{ .next_tok = 0, .logits_from_prefill_buf = false, .last_chunk_len = 1 };
         while (off < tokens.len) {
             const rem = tokens.len - off;
             const take = @min(rem, 512);
             const is_last = (off + take == tokens.len);
-            last_chunk_len = take;
-            if (take <= MAX_BATCH) {
-                const br = try self.stepBatch(tokens[off .. off + take], is_last, false, false);
-                last_used_prefill = false;
-                if (is_last) last_tok = br.next_toks[take - 1];
-            } else {
-                const pr = try self.prefillChunk(tokens[off .. off + take], is_last, false, ane_se);
-                last_used_prefill = true;
-                if (is_last) last_tok = pr.next_tok;
-            }
+            res = try self.prefillSlotChunk(slot, tokens[off .. off + take], off == 0, is_last, false, ane_se);
             off += take;
         }
-        self.slot_pos[slot] = self.pos;
-        self.slot_ple_prev[slot] = self.ple_prev_toks;
-        return .{
-            .next_tok = last_tok,
-            .logits_from_prefill_buf = last_used_prefill,
-            .last_chunk_len = last_chunk_len,
-        };
+        return res;
     }
 
     pub fn prefillSlot(
@@ -2832,6 +2879,7 @@ pub const Qwen4Model = struct {
 
         for (slots) |sl_id| {
             self.slot_pos[sl_id] += 1;
+            if (self.slot_pos[sl_id] > self.slot_high_water[sl_id]) self.slot_high_water[sl_id] = self.slot_pos[sl_id];
             if (sl_id == 0) {
                 self.pos = self.slot_pos[0];
                 self.ple_prev_toks = self.slot_ple_prev[0];
@@ -4056,6 +4104,9 @@ pub const Qwen4Model = struct {
 
     pub fn commitFastAccept(self: *Qwen4Model, pos0: u32, S: u32) void {
         self.pos = pos0 + S;
+        self.slot_pos[0] = self.pos;
+        if (self.pos > self.slot_high_water[0]) self.slot_high_water[0] = self.pos;
+        self.slot_ple_prev[0] = self.ple_prev_toks;
         self.gdn_state_buf_idx ^= 1;
     }
 
@@ -4202,6 +4253,11 @@ pub const Qwen4Model = struct {
         mtp_pos: u32,
 
         pub fn deinit(self: *PrefixSnapshot, allocator: std.mem.Allocator) void {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.tokens));
+            std.crypto.secureZero(u8, self.gdn_state);
+            std.crypto.secureZero(u8, self.gdn_conv);
+            std.crypto.secureZero(u8, self.ple_conv);
+            std.crypto.secureZero(u8, &self.mtp_prev_tail);
             allocator.free(self.tokens);
             allocator.free(self.gdn_state);
             allocator.free(self.gdn_conv);
@@ -4209,45 +4265,69 @@ pub const Qwen4Model = struct {
         }
     };
 
-    pub fn capturePrefixSnapshot(self: *const Qwen4Model, allocator: std.mem.Allocator, tokens: []const u32) !PrefixSnapshot {
+    pub fn capturePrefixSnapshotSlot(self: *const Qwen4Model, allocator: std.mem.Allocator, slot: u32, tokens: []const u32) !PrefixSnapshot {
+        std.debug.assert(slot < self.num_slots);
         const ple_sz: usize = 9 * HC_DIM * 2;
-        const ple_off: usize = @intCast(self.sl.ple_conv_state);
+        const ple_off: usize = @intCast(self.sl.ple_conv_state + @as(u64, slot) * ple_sz);
         const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
         const stride_usize: usize = @intCast(self.gdn_state_stride);
-        const cur_off: u64 = @as(u64, self.gdn_state_buf_idx) * self.gdn_state_stride;
+        const cur_off: u64 = if (slot == 0)
+            @as(u64, self.gdn_state_buf_idx) * self.gdn_state_stride
+        else
+            (@as(u64, slot) + 1) * self.gdn_state_stride;
+        const conv_off: u64 = @as(u64, slot) * self.conv_slot_stride;
+        const conv_sz: usize = @intCast(self.conv_slot_stride);
+
         const gdn_state = try allocator.alloc(u8, stride_usize);
-        errdefer allocator.free(gdn_state);
+        errdefer {
+            std.crypto.secureZero(u8, gdn_state);
+            allocator.free(gdn_state);
+        }
         try self.ctx.downloadBuf(self.gdn_state_slab, cur_off, gdn_state);
-        const gdn_conv = try allocator.alloc(u8, @intCast(self.gdn_conv_slab.size));
-        errdefer allocator.free(gdn_conv);
-        try self.ctx.downloadBuf(self.gdn_conv_slab, 0, gdn_conv);
+        const gdn_conv = try allocator.alloc(u8, conv_sz);
+        errdefer {
+            std.crypto.secureZero(u8, gdn_conv);
+            allocator.free(gdn_conv);
+        }
+        try self.ctx.downloadBuf(self.gdn_conv_slab, conv_off, gdn_conv);
         var snap = PrefixSnapshot{
             .tokens = try allocator.dupe(u32, tokens),
             .gdn_state = gdn_state,
             .gdn_conv = gdn_conv,
             .ple_conv = try allocator.dupe(u8, self.scratch.mapped[ple_off .. ple_off + ple_sz]),
-            .mtp_prev_tail = undefined,
-            .ple_prev_toks = self.ple_prev_toks,
-            .pos = self.pos,
-            .mtp_pos = self.mtp_pos,
+            .mtp_prev_tail = [_]u8{0} ** (HC_DIM * 2),
+            .ple_prev_toks = if (slot == 0) self.ple_prev_toks else self.slot_ple_prev[slot],
+            .pos = if (slot == 0) self.pos else self.slot_pos[slot],
+            .mtp_pos = if (slot == 0) self.mtp_pos else 0,
         };
-        @memcpy(&snap.mtp_prev_tail, self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2]);
+        if (slot == 0) {
+            @memcpy(&snap.mtp_prev_tail, self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2]);
+        }
         return snap;
+    }
+
+    pub fn capturePrefixSnapshot(self: *const Qwen4Model, allocator: std.mem.Allocator, tokens: []const u32) !PrefixSnapshot {
+        return self.capturePrefixSnapshotSlot(allocator, 0, tokens);
     }
 
     pub const KvBackup = struct {
         buf: vk_ctx.GpuBuf,
         pos: u32,
         mtp_pos: u32,
+        has_mtp: bool = true,
 
         pub fn deinit(self: *const KvBackup, ctx: *const vk_ctx.VkCtx) void {
+            if (self.buf.is_host_visible and self.buf.size > 0) {
+                std.crypto.secureZero(u8, self.buf.slice());
+            }
             ctx.freeBuf(self.buf);
         }
     };
 
-    fn recordKvTransfer(
+    fn recordKvTransferSlot(
         self: *const Qwen4Model,
         b: *vk_ctx.VkCtx.CmdBatch,
+        slot: u32,
         backup: *const KvBackup,
         is_upload: bool,
         copy_pos: u32,
@@ -4256,6 +4336,7 @@ pub const Qwen4Model = struct {
         const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
         const head_stride: u64 = @as(u64, self.max_ctx) * vec_bytes;
         const scale_head_stride: u64 = @as(u64, self.max_ctx) * 4;
+        const kv_base: u64 = @as(u64, slot) * self.kv_slot_stride;
         var packed_off: u64 = 0;
 
         // Helper for transferring 1 layer's [K, V (+ K_sc, V_sc if Q8_0)] using v0.4.0 per_layer_kv_sz layout!
@@ -4307,57 +4388,91 @@ pub const Qwen4Model = struct {
             }
         }.run;
 
-        // 1. 10 FullAttention layers
+        // 1. 10 FullAttention layers for `slot`
         for (0..NUM_ATTN_LAYERS) |l| {
-            xferLayer(self.kv_q8, self.one_kv_data_sz, self.one_kv_sc_sz, head_stride, scale_head_stride, vec_bytes, b, self.attn_kv_slab, @as(u64, l) * self.per_layer_kv_sz, backup.buf, &packed_off, is_upload, copy_pos, backup.pos);
+            xferLayer(self.kv_q8, self.one_kv_data_sz, self.one_kv_sc_sz, head_stride, scale_head_stride, vec_bytes, b, self.attn_kv_slab, kv_base + @as(u64, l) * self.per_layer_kv_sz, backup.buf, &packed_off, is_upload, copy_pos, backup.pos);
         }
-        // 2. 1 MTP FullAttention layer (if loaded)
-        if (self.mtp_kv_slab) |mkv| {
-            xferLayer(self.kv_q8, self.one_kv_data_sz, self.one_kv_sc_sz, head_stride, scale_head_stride, vec_bytes, b, mkv, 0, backup.buf, &packed_off, is_upload, copy_mtp_pos, backup.mtp_pos);
+        // 2. 1 MTP FullAttention layer (slot 0 only, if loaded and present in backup)
+        if (slot == 0 and backup.has_mtp) {
+            if (self.mtp_kv_slab) |mkv| {
+                xferLayer(self.kv_q8, self.one_kv_data_sz, self.one_kv_sc_sz, head_stride, scale_head_stride, vec_bytes, b, mkv, 0, backup.buf, &packed_off, is_upload, copy_mtp_pos, backup.mtp_pos);
+            }
         }
     }
 
-    /// Snapshot live FullAttn + MTP KV caches [0..pos) into ONE pinned host-RAM Vulkan buffer via ONE DMA batch!
-    pub fn captureKvBackup(self: *const Qwen4Model, pos: u32, mtp_pos: u32) !KvBackup {
+    /// Snapshot slot `slot`'s FullAttn (+ MTP on slot 0) KV caches [0..pos) into ONE pinned host-RAM Vulkan buffer!
+    pub fn captureKvBackupSlot(self: *const Qwen4Model, slot: u32, pos: u32, mtp_pos: u32) !KvBackup {
+        std.debug.assert(slot < self.num_slots);
+        const include_mtp = (slot == 0 and self.mtp_kv_slab != null and mtp_pos > 0);
+        const eff_mtp_pos: u32 = if (include_mtp) mtp_pos else 0;
         const vec_bytes: u64 = if (self.kv_q8) ATTN_HD else (ATTN_HD * 2);
         const per_tok_per_buf: u64 = @as(u64, ATTN_NKV) * (vec_bytes + if (self.kv_q8) @as(u64, 4) else 0);
         const attn_bytes: u64 = (NUM_ATTN_LAYERS * 2) * @as(u64, pos) * per_tok_per_buf;
-        const mtp_bytes: u64 = if (self.mtp_kv_slab != null) (2 * @as(u64, mtp_pos) * per_tok_per_buf) else 0;
+        const mtp_bytes: u64 = if (include_mtp) (2 * @as(u64, eff_mtp_pos) * per_tok_per_buf) else 0;
         const total_bytes: u64 = @max(@as(u64, 256), (attn_bytes + mtp_bytes + 255) & ~@as(u64, 255));
 
         const buf = try self.ctx.allocBuf(total_bytes);
-        errdefer self.ctx.freeBuf(buf);
-        const backup = KvBackup{ .buf = buf, .pos = pos, .mtp_pos = mtp_pos };
+        errdefer {
+            if (buf.is_host_visible and buf.size > 0) std.crypto.secureZero(u8, buf.slice());
+            self.ctx.freeBuf(buf);
+        }
+        const backup = KvBackup{ .buf = buf, .pos = pos, .mtp_pos = eff_mtp_pos, .has_mtp = include_mtp };
 
         var b = self.ctx.batch();
         try b.begin();
-        self.recordKvTransfer(&b, &backup, false, pos, mtp_pos);
+        self.recordKvTransferSlot(&b, slot, &backup, false, pos, eff_mtp_pos);
         try b.submitAndWait();
         return backup;
     }
 
-    /// Restore FullAttn + MTP KV caches [0..restore_pos) from pinned host-RAM backup in ONE DMA batch!
-    pub fn restoreKvBackup(self: *Qwen4Model, backup: *const KvBackup, restore_pos: u32, restore_mtp_pos: u32) !void {
+    /// Snapshot live FullAttn + MTP KV caches [0..pos) into ONE pinned host-RAM Vulkan buffer via ONE DMA batch!
+    pub fn captureKvBackup(self: *const Qwen4Model, pos: u32, mtp_pos: u32) !KvBackup {
+        return self.captureKvBackupSlot(0, pos, mtp_pos);
+    }
+
+    /// Restore slot `slot`'s FullAttn (+ MTP on slot 0) KV caches [0..restore_pos) from pinned host-RAM backup!
+    pub fn restoreKvBackupSlot(self: *Qwen4Model, slot: u32, backup: *const KvBackup, restore_pos: u32, restore_mtp_pos: u32) !void {
+        std.debug.assert(slot < self.num_slots);
         const p = @min(restore_pos, backup.pos);
-        const mp = @min(restore_mtp_pos, backup.mtp_pos);
+        const mp = if (slot == 0 and backup.has_mtp) @min(restore_mtp_pos, backup.mtp_pos) else 0;
         var b = self.ctx.batch();
         try b.begin();
-        self.recordKvTransfer(&b, backup, true, p, mp);
+        self.recordKvTransferSlot(&b, slot, backup, true, p, mp);
         try b.submitAndWait();
+        if (p > self.slot_high_water[slot]) self.slot_high_water[slot] = p;
+        if (slot == 0 and mp > self.mtp_high_water) self.mtp_high_water = mp;
+    }
+
+    /// Restore FullAttn + MTP KV caches [0..restore_pos) from pinned host-RAM backup in ONE DMA batch!
+    pub fn restoreKvBackup(self: *Qwen4Model, backup: *const KvBackup, restore_pos: u32, restore_mtp_pos: u32) !void {
+        return self.restoreKvBackupSlot(0, backup, restore_pos, restore_mtp_pos);
+    }
+
+    pub fn restorePrefixSnapshotSlot(self: *Qwen4Model, slot: u32, snap: *const PrefixSnapshot) void {
+        std.debug.assert(slot < self.num_slots);
+        const ple_sz: usize = 9 * HC_DIM * 2;
+        const ple_off: usize = @intCast(self.sl.ple_conv_state + @as(u64, slot) * ple_sz);
+        const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
+        const gdn_off: u64 = if (slot == 0) 0 else (@as(u64, slot) + 1) * self.gdn_state_stride;
+        const conv_off: u64 = @as(u64, slot) * self.conv_slot_stride;
+        self.ctx.uploadBuf(self.gdn_state_slab, gdn_off, snap.gdn_state) catch {};
+        self.ctx.uploadBuf(self.gdn_conv_slab, conv_off, snap.gdn_conv) catch {};
+        @memcpy(self.scratch.mapped[ple_off .. ple_off + ple_sz], snap.ple_conv);
+        self.slot_pos[slot] = snap.pos;
+        if (snap.pos > self.slot_high_water[slot]) self.slot_high_water[slot] = snap.pos;
+        self.slot_ple_prev[slot] = snap.ple_prev_toks;
+        if (slot == 0) {
+            self.gdn_state_buf_idx = 0;
+            @memcpy(self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2], &snap.mtp_prev_tail);
+            self.ple_prev_toks = snap.ple_prev_toks;
+            self.pos = snap.pos;
+            self.mtp_pos = snap.mtp_pos;
+            if (snap.mtp_pos > self.mtp_high_water) self.mtp_high_water = snap.mtp_pos;
+        }
     }
 
     pub fn restorePrefixSnapshot(self: *Qwen4Model, snap: *const PrefixSnapshot) void {
-        const ple_sz: usize = 9 * HC_DIM * 2;
-        const ple_off: usize = @intCast(self.sl.ple_conv_state);
-        const tail_off: usize = @intCast(self.sl.mtp_prev_tail);
-        self.ctx.uploadBuf(self.gdn_state_slab, 0, snap.gdn_state) catch {};
-        self.gdn_state_buf_idx = 0;
-        self.ctx.uploadBuf(self.gdn_conv_slab, 0, snap.gdn_conv) catch {};
-        @memcpy(self.scratch.mapped[ple_off .. ple_off + ple_sz], snap.ple_conv);
-        @memcpy(self.scratch.mapped[tail_off .. tail_off + HC_DIM * 2], &snap.mtp_prev_tail);
-        self.ple_prev_toks = snap.ple_prev_toks;
-        self.pos = snap.pos;
-        self.mtp_pos = snap.mtp_pos;
+        self.restorePrefixSnapshotSlot(0, snap);
     }
 
     /// Observe `tokens[0..S]` paired with `mtp_hidden_in[0..S]` (prefill catchup, no logits).
@@ -4663,6 +4778,11 @@ pub const Qwen4Model = struct {
             barriers = b.barriers;
         }
         self.pos += S;
+        if (self.gdn_state_override_off == 0) {
+            self.slot_pos[0] = self.pos;
+            if (self.pos > self.slot_high_water[0]) self.slot_high_water[0] = self.pos;
+            self.slot_ple_prev[0] = self.ple_prev_toks;
+        }
 
         var res: BatchResult = .{
             .next_toks = [_]u32{0} ** MAX_BATCH,
@@ -5113,10 +5233,13 @@ pub const Qwen4Model = struct {
     /// and rewinds PLE n-gram tokens + PLE conv state + all 30 GDN conv states on UMA in <0.1 ms!
     pub fn recordCommitSpec(self: *Qwen4Model, b: *vk_ctx.VkCtx.CmdBatch, pos0: u32, S: u32, keep: u32) void {
         self.pos = pos0 + keep;
+        self.slot_pos[0] = self.pos;
+        if (pos0 + S > self.slot_high_water[0]) self.slot_high_water[0] = pos0 + S;
 
         // O(1) zero-cost ping-pong commit on full speculative accept (keep == S, ~88-90% of MTP rounds!):
         // verify already wrote the post-S state into the alt half, and conv states are already at S!
         if (keep == S) {
+            self.slot_ple_prev[0] = self.ple_prev_toks;
             self.gdn_state_buf_idx ^= 1;
             return;
         }
@@ -5124,6 +5247,7 @@ pub const Qwen4Model = struct {
         // 1. Rewind PLE prev tokens & conv states when keep < S
         self.ple_prev_toks[0] = self.ple_tok_hist[keep];
         self.ple_prev_toks[1] = self.ple_tok_hist[keep + 1];
+        self.slot_ple_prev[0] = self.ple_prev_toks;
 
         const ple_row_bytes: usize = HC_DIM * 2;
         const ple_dst_off: usize = @intCast(self.sl.ple_conv_state);
@@ -6173,6 +6297,11 @@ pub const Qwen4Model = struct {
         }
 
         self.pos += S;
+        if (self.gdn_state_override_off == 0) {
+            self.slot_pos[0] = self.pos;
+            if (self.pos > self.slot_high_water[0]) self.slot_high_water[0] = self.pos;
+            self.slot_ple_prev[0] = self.ple_prev_toks;
+        }
         const tok_out: [*]const u32 = if (ps.is_host_visible)
             @ptrCast(@alignCast(ps.mapped + @as(usize, @intCast(pl.out_tok))))
         else

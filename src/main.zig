@@ -1772,6 +1772,7 @@ pub fn main(init: std.process.Init) !void {
             \\  ane-info                                           Probe Dual-ANE devices and kernel stats
             \\  ane-bench <program.anec> [iters=50] [gflops=0]     Dual-ANE + Borealis GPU contention benchmark
             \\  qwen4-prefill-bench <model_dir> <anec_dir>         Compare Qwen4 512-tok prefill: GPU-only vs GPU+Dual-ANE
+            \\  keygen [--add <keys_file>] [--label <name>]        Generate a 256-bit API token (optionally append to keys file)
             \\
         , .{});
         return;
@@ -1780,6 +1781,61 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "info")) {
         try cmdInfo();
+    } else if (std.mem.eql(u8, cmd, "keygen")) {
+        var add_path: ?[]const u8 = null;
+        var label: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--add") and i + 1 < args.len) {
+                i += 1;
+                add_path = args[i];
+            } else if (std.mem.eql(u8, args[i], "--label") and i + 1 < args.len) {
+                i += 1;
+                label = args[i];
+            }
+        }
+        var rand_bytes: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &rand_bytes);
+        const ufd = c.open("/dev/urandom", c.O_RDONLY);
+        if (ufd < 0) return error.UrandomOpenFailed;
+        defer _ = c.close(ufd);
+        var filled: usize = 0;
+        while (filled < rand_bytes.len) {
+            const n = c.read(ufd, rand_bytes[filled..].ptr, rand_bytes.len - filled);
+            if (n <= 0) return error.UrandomReadFailed;
+            filled += @intCast(n);
+        }
+        const hex_chars = "0123456789abcdef";
+        var tok_buf: [68]u8 = undefined; // "nvk_" + 64 hex chars
+        defer std.crypto.secureZero(u8, &tok_buf);
+        @memcpy(tok_buf[0..4], "nvk_");
+        for (rand_bytes, 0..) |b, idx| {
+            tok_buf[4 + idx * 2] = hex_chars[b >> 4];
+            tok_buf[4 + idx * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        if (add_path) |path| {
+            const path_z = try allocator.dupeZ(u8, path);
+            const kfd = c.open(path_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_uint, 0o600));
+            if (kfd < 0) return error.ApiKeysFileOpenFailed;
+            defer _ = c.close(kfd);
+            if (label) |lbl| {
+                var lbuf: [256]u8 = undefined;
+                const comment = try std.fmt.bufPrint(&lbuf, "# {s}\n", .{lbl});
+                _ = c.write(kfd, comment.ptr, comment.len);
+            }
+            var line_buf: [69]u8 = undefined;
+            defer std.crypto.secureZero(u8, &line_buf);
+            @memcpy(line_buf[0..68], &tok_buf);
+            line_buf[68] = '\n';
+            if (c.write(kfd, &line_buf, line_buf.len) != @as(isize, @intCast(line_buf.len))) {
+                return error.ApiKeysFileWriteFailed;
+            }
+        }
+        var out_buf: [69]u8 = undefined;
+        defer std.crypto.secureZero(u8, &out_buf);
+        @memcpy(out_buf[0..68], &tok_buf);
+        out_buf[68] = '\n';
+        _ = c.write(c.STDOUT_FILENO, &out_buf, out_buf.len);
     } else if (std.mem.eql(u8, cmd, "membw")) {
         const mb: u64 = if (args.len >= 3) try std.fmt.parseInt(u64, args[2], 10) else 256;
         const iters: u32 = if (args.len >= 4) try std.fmt.parseInt(u32, args[3], 10) else 20;
@@ -2002,6 +2058,25 @@ pub fn main(init: std.process.Init) !void {
                 cfg.kv_q8 = true;
             } else if (std.mem.eql(u8, a, "--no-prefix-cache")) {
                 cfg.enable_prefix_cache = false;
+            } else if (std.mem.eql(u8, a, "--per-user-cache")) {
+                cfg.per_user_cache = true;
+            } else if (std.mem.eql(u8, a, "--api-key") and i + 1 < args.len) {
+                i += 1;
+                cfg.api_key = args[i];
+            } else if (std.mem.eql(u8, a, "--api-keys-file") and i + 1 < args.len) {
+                i += 1;
+                cfg.api_keys_file = args[i];
+            } else if (std.mem.eql(u8, a, "--cache-ttl") and i + 1 < args.len) {
+                i += 1;
+                cfg.cache_ttl_sec = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, a, "--kv-archives") and i + 1 < args.len) {
+                i += 1;
+                const n_arch = try std.fmt.parseInt(u32, args[i], 10);
+                if (n_arch > 16) {
+                    std.debug.print("Invalid --kv-archives {d} (must be 0..16)\n", .{n_arch});
+                    return error.InvalidArgs;
+                }
+                cfg.max_kv_archives = n_arch;
             } else if (std.mem.eql(u8, a, "--cors-origin") and i + 1 < args.len) {
                 i += 1;
                 cfg.cors_origin = args[i];
